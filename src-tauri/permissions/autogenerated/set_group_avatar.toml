@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-group-avatar"
+description = "Enables the set_group_avatar command without any pre-configured scope."
+commands.allow = ["set_group_avatar"]
+
+[[permission]]
+identifier = "deny-set-group-avatar"
+description = "Denies the set_group_avatar command without any pre-configured scope."
+commands.deny = ["set_group_avatar"]

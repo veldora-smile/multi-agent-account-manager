@@ -1,0 +1,98 @@
+
+> multi-agent-account-manager@0.5.0 tauri
+> tauri android build --apk --ci -t aarch64
+
+        Info Using installed NDK: /home/hatch/android-sdk/ndk/28.2.13676358
+        Info Looking up installed tauri packages to check mismatched versions...
+     Running beforeBuildCommand `node scripts/sync-android-resources.mjs && npm run build`
+
+> multi-agent-account-manager@0.5.0 build
+> tsc && vite build
+
+vite v6.4.6 building for production...
+transforming...
+✓ 9 modules transformed.
+rendering chunks...
+computing gzip size...
+dist/index.html                   0.52 kB │ gzip:   0.34 kB
+dist/assets/index-CUaaAm9y.css  151.05 kB │ gzip:  25.74 kB
+dist/assets/index-D53RPfJw.js   475.74 kB │ gzip: 127.77 kB
+✓ built in 1.57s
+[1m[92m   Compiling[0m tauri v2.12.6
+[1m[92m   Compiling[0m wry v0.57.2
+[1m[92m   Compiling[0m tauri-plugin-account-session v0.1.0 (/home/hatch/maam-build/src-tauri/plugins/account-session)
+[1m[92m   Compiling[0m tauri-plugin-notification v2.8.1
+[1m[92m   Compiling[0m multi-agent-account-manager v0.5.0 (/home/hatch/maam-build/src-tauri)
+[1m[92m   Compiling[0m tauri-runtime-wry v2.12.4
+[1m[33mwarning[0m[1m: function `check_session` is never used[0m
+  [1m[94m--> [0msrc/protocol_hark.rs:55:14
+   [1m[94m|[0m
+[1m[94m55[0m [1m[94m|[0m pub async fn check_session(
+   [1m[94m|[0m              [1m[33m^^^^^^^^^^^^^[0m
+   [1m[94m|[0m
+   [1m[94m= [0m[1mnote[0m: `#[warn(dead_code)]` (part of `#[warn(unused)]`) on by default
+
+[1m[33mwarning[0m[1m: function `is_verified_callback_origin` is never used[0m
+   [1m[94m--> [0msrc/providers.rs:456:8
+    [1m[94m|[0m
+[1m[94m456[0m [1m[94m|[0m pub fn is_verified_callback_origin(spec: &ProviderSpec, url: &Url) -> bool {
+    [1m[94m|[0m        [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: methods `ui_zoom_factor` and `switch_account_by_index` are never used[0m
+     [1m[94m--> [0msrc/session_manager.rs:15516:10
+      [1m[94m|[0m
+[1m[94m 5010[0m [1m[94m|[0m impl SessionManager {
+      [1m[94m|[0m [1m[94m-------------------[0m [1m[94mmethods in this implementation[0m
+[1m[94m...[0m
+[1m[94m15516[0m [1m[94m|[0m   pub fn ui_zoom_factor(&self) -> f64 {
+      [1m[94m|[0m          [1m[33m^^^^^^^^^^^^^^[0m
+[1m[94m...[0m
+[1m[94m16060[0m [1m[94m|[0m   pub async fn switch_account_by_index(
+      [1m[94m|[0m                [1m[33m^^^^^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: constant `MAX_ACTIVE_NODES_PER_POOL` is never used[0m
+  [1m[94m--> [0msrc/singbox_sidecar.rs:10:7
+   [1m[94m|[0m
+[1m[94m10[0m [1m[94m|[0m const MAX_ACTIVE_NODES_PER_POOL: usize = 40;
+   [1m[94m|[0m       [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: function `collect_active_pool_nodes` is never used[0m
+    [1m[94m--> [0msrc/singbox_sidecar.rs:1413:8
+     [1m[94m|[0m
+[1m[94m1413[0m [1m[94m|[0m pub fn collect_active_pool_nodes<'a>(pool: &'a ProxyPool) -> Vec<&'a SubscriptionNode> {
+     [1m[94m|[0m        [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: function `host_matches_pattern` is never used[0m
+   [1m[94m--> [0msrc/site_adapters.rs:329:4
+    [1m[94m|[0m
+[1m[94m329[0m [1m[94m|[0m fn host_matches_pattern(host: &str, pattern: &str) -> bool {
+    [1m[94m|[0m    [1m[33m^^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[33mwarning[0m[1m: function `resolve_adapter_for_host` is never used[0m
+   [1m[94m--> [0msrc/site_adapters.rs:344:8
+    [1m[94m|[0m
+[1m[94m344[0m [1m[94m|[0m pub fn resolve_adapter_for_host(app_data_dir: &Path, host: &str) -> SiteAdapterConfig {
+    [1m[94m|[0m        [1m[33m^^^^^^^^^^^^^^^^^^^^^^^^[0m
+
+[1m[33mwarning[0m: `multi-agent-account-manager` (lib) generated 7 warnings
+[1m[92m    Finished[0m `release` profile [optimized] target(s) in 4m 02s
+        Info symlinking lib "/home/hatch/maam-build/src-tauri/target/aarch64-linux-android/release/libmulti_agent_account_manager_lib.so" in jniLibs dir "/home/hatch/maam-build/src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a"
+        Info "/home/hatch/maam-build/src-tauri/target/aarch64-linux-android/release/libmulti_agent_account_manager_lib.so" requires shared lib "libandroid.so"
+        Info "/home/hatch/maam-build/src-tauri/target/aarch64-linux-android/release/libmulti_agent_account_manager_lib.so" requires shared lib "libdl.so"
+        Info "/home/hatch/maam-build/src-tauri/target/aarch64-linux-android/release/libmulti_agent_account_manager_lib.so" requires shared lib "liblog.so"
+        Info "/home/hatch/maam-build/src-tauri/target/aarch64-linux-android/release/libmulti_agent_account_manager_lib.so" requires shared lib "libm.so"
+        Info "/home/hatch/maam-build/src-tauri/target/aarch64-linux-android/release/libmulti_agent_account_manager_lib.so" requires shared lib "libc.so"
+        Info symlink at "/home/hatch/maam-build/src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/libmulti_agent_account_manager_lib.so" points to "/home/hatch/maam-build/src-tauri/target/aarch64-linux-android/release/libmulti_agent_account_manager_lib.so"
+
+FAILURE: Build failed with an exception.
+
+* What went wrong:
+Could not dispatch a message to the daemon.
+
+* Try:
+> Run with --stacktrace option to get the stack trace.
+> Run with --info or --debug option to get more log output.
+> Run with --scan to get full insights from a Build Scan (powered by Develocity).
+> Get more help at https://help.gradle.org.
+failed to build APK: Failed to assemble APK with Io(BeforeSpawn(<closure>), Io(StderrFile(OwnedFd { fd: 24 }), Io(StdoutFile(OwnedFd { fd: 22 }), Io(StdinFile(OwnedFd { fd: 21 }), Io(Env("NDK_HOME", "/home/hatch/android-sdk/ndk/28.2.13676358"), Io(Env("WRY_ANDROID_LIBRARY", "multi_agent_account_manager_lib"), Io(Env("WRY_ANDROID_KOTLIN_FILES_OUT_DIR", "/home/hatch/maam-build/src-tauri/gen/android/app/src/main/java/com/ldjx/accountmanager/generated"), Io(Env("TAURI_ANDROID_PACKAGE_UNESCAPED", "com.ldjx.accountmanager"), Io(Env("ANDROID_HOME", "/home/hatch/android-sdk"), Io(Env("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", "-Clink-arg=-landroid -Clink-arg=-llog -Clink-arg=-lOpenSLES"), Io(Env("CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS", "-Clink-arg=-landroid -Clink-arg=-llog -Clink-arg=-lOpenSLES"), Io(Env("RUST_LOG_STYLE", "always"), Io(Env("PATH", "/home/hatch/maam-build/node_modules/.bin:/home/hatch/node_modules/.bin:/home/node_modules/.bin:/node_modules/.bin:/opt/hatch-image/bin/npm-package/node_modules/@npmcli/run-script/lib/node-gyp-bin:/home/hatch/.cargo/bin:/home/hatch/jdk17/bin:/home/hatch/android-sdk/cmdline-tools/latest/bin:/home/hatch/android-sdk/build-tools/37.0.0:/opt/hatch/bin:/opt/hatch-image/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"), Io(Env("CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER", "/home/hatch/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android24-clang"), Io(Env("WRY_ANDROID_PACKAGE", "com.ldjx.accountmanager"), Io(Env("HOME", "/home/hatch"), Io(Env("CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER", "/home/hatch/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi24-clang"), Io(Env("CARGO_BUILD_JOBS", "2"), Io(Env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", "/home/hatch/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"), Io(Env("CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS", "-Clink-arg=-landroid -Clink-arg=-llog -Clink-arg=-lOpenSLES"), Io(Env("CARGO_TARGET_I686_LINUX_ANDROID_RUSTFLAGS", "-Clink-arg=-landroid -Clink-arg=-llog -Clink-arg=-lOpenSLES"), Io(Env("CARGO_TARGET_I686_LINUX_ANDROID_LINKER", "/home/hatch/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/i686-linux-android24-clang"), Io(Env("TAURI_CLI_VERBOSITY", "0"), Io(Env("TAURI_ANDROID_PROJECT_PATH", "/home/hatch/maam-build/src-tauri/gen/android"), Cmd(["/home/hatch/maam-build/src-tauri/gen/android/gradlew", "--project-dir", "/home/hatch/maam-build/src-tauri/gen/android"]))))))))))))))))))))))))): command ["/home/hatch/maam-build/src-tauri/gen/android/gradlew", "--project-dir", "/home/hatch/maam-build/src-tauri/gen/android"] exited with code 1
+       Error failed to build APK: Failed to assemble APK with Io(BeforeSpawn(<closure>), Io(StderrFile(OwnedFd { fd: 24 }), Io(StdoutFile(OwnedFd { fd: 22 }), Io(StdinFile(OwnedFd { fd: 21 }), Io(Env("NDK_HOME", "/home/hatch/android-sdk/ndk/28.2.13676358"), Io(Env("WRY_ANDROID_LIBRARY", "multi_agent_account_manager_lib"), Io(Env("WRY_ANDROID_KOTLIN_FILES_OUT_DIR", "/home/hatch/maam-build/src-tauri/gen/android/app/src/main/java/com/ldjx/accountmanager/generated"), Io(Env("TAURI_ANDROID_PACKAGE_UNESCAPED", "com.ldjx.accountmanager"), Io(Env("ANDROID_HOME", "/home/hatch/android-sdk"), Io(Env("CARGO_TARGET_AARCH64_LINUX_ANDROID_RUSTFLAGS", "-Clink-arg=-landroid -Clink-arg=-llog -Clink-arg=-lOpenSLES"), Io(Env("CARGO_TARGET_X86_64_LINUX_ANDROID_RUSTFLAGS", "-Clink-arg=-landroid -Clink-arg=-llog -Clink-arg=-lOpenSLES"), Io(Env("RUST_LOG_STYLE", "always"), Io(Env("PATH", "/home/hatch/maam-build/node_modules/.bin:/home/hatch/node_modules/.bin:/home/node_modules/.bin:/node_modules/.bin:/opt/hatch-image/bin/npm-package/node_modules/@npmcli/run-script/lib/node-gyp-bin:/home/hatch/.cargo/bin:/home/hatch/jdk17/bin:/home/hatch/android-sdk/cmdline-tools/latest/bin:/home/hatch/android-sdk/build-tools/37.0.0:/opt/hatch/bin:/opt/hatch-image/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"), Io(Env("CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER", "/home/hatch/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android24-clang"), Io(Env("WRY_ANDROID_PACKAGE", "com.ldjx.accountmanager"), Io(Env("HOME", "/home/hatch"), Io(Env("CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_LINKER", "/home/hatch/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi24-clang"), Io(Env("CARGO_BUILD_JOBS", "2"), Io(Env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", "/home/hatch/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"), Io(Env("CARGO_TARGET_ARMV7_LINUX_ANDROIDEABI_RUSTFLAGS", "-Clink-arg=-landroid -Clink-arg=-llog -Clink-arg=-lOpenSLES"), Io(Env("CARGO_TARGET_I686_LINUX_ANDROID_RUSTFLAGS", "-Clink-arg=-landroid -Clink-arg=-llog -Clink-arg=-lOpenSLES"), Io(Env("CARGO_TARGET_I686_LINUX_ANDROID_LINKER", "/home/hatch/android-sdk/ndk/28.2.13676358/toolchains/llvm/prebuilt/linux-x86_64/bin/i686-linux-android24-clang"), Io(Env("TAURI_CLI_VERBOSITY", "0"), Io(Env("TAURI_ANDROID_PROJECT_PATH", "/home/hatch/maam-build/src-tauri/gen/android"), Cmd(["/home/hatch/maam-build/src-tauri/gen/android/gradlew", "--project-dir", "/home/hatch/maam-build/src-tauri/gen/android"]))))))))))))))))))))))))): command ["/home/hatch/maam-build/src-tauri/gen/android/gradlew", "--project-dir", "/home/hatch/maam-build/src-tauri/gen/android"] exited with code 1

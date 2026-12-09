@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-group-summarizers"
+description = "Enables the set_group_summarizers command without any pre-configured scope."
+commands.allow = ["set_group_summarizers"]
+
+[[permission]]
+identifier = "deny-set-group-summarizers"
+description = "Denies the set_group_summarizers command without any pre-configured scope."
+commands.deny = ["set_group_summarizers"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-group-review-short-all"
+description = "Enables the set_group_review_short_all command without any pre-configured scope."
+commands.allow = ["set_group_review_short_all"]
+
+[[permission]]
+identifier = "deny-set-group-review-short-all"
+description = "Denies the set_group_review_short_all command without any pre-configured scope."
+commands.deny = ["set_group_review_short_all"]

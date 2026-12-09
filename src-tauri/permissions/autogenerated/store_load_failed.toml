@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-store-load-failed"
+description = "Enables the store_load_failed command without any pre-configured scope."
+commands.allow = ["store_load_failed"]
+
+[[permission]]
+identifier = "deny-store-load-failed"
+description = "Denies the store_load_failed command without any pre-configured scope."
+commands.deny = ["store_load_failed"]

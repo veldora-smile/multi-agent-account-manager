@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-append-upload-chunk"
+description = "Enables the append_upload_chunk command without any pre-configured scope."
+commands.allow = ["append_upload_chunk"]
+
+[[permission]]
+identifier = "deny-append-upload-chunk"
+description = "Denies the append_upload_chunk command without any pre-configured scope."
+commands.deny = ["append_upload_chunk"]

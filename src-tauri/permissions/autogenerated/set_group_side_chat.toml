@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-set-group-side-chat"
+description = "Enables the set_group_side_chat command without any pre-configured scope."
+commands.allow = ["set_group_side_chat"]
+
+[[permission]]
+identifier = "deny-set-group-side-chat"
+description = "Denies the set_group_side_chat command without any pre-configured scope."
+commands.deny = ["set_group_side_chat"]

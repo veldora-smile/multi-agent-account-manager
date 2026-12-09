@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-get-pending-shared-text"
+description = "Enables the get_pending_shared_text command without any pre-configured scope."
+commands.allow = ["get_pending_shared_text"]
+
+[[permission]]
+identifier = "deny-get-pending-shared-text"
+description = "Denies the get_pending_shared_text command without any pre-configured scope."
+commands.deny = ["get_pending_shared_text"]
