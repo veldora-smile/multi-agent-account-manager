@@ -23993,7 +23993,22 @@ impl SessionManager {
                     auto_ch.as_ref(),
                   )
                   .await;
-                let _ = res;
+                // Stack v0.5.29 (F1): the turn ended with no result —
+                // run the same B6/B7 watchdog the retry paths use, so
+                // a bubble left Queued/Streaming by a path that never
+                // stamped a terminal state clears its pill and offers
+                // a Retry instead of staying "Typing..." forever.
+                // Guarded by the still-open check inside the watchdog.
+                if res.is_none() {
+                  let _ = mgr
+                    .mark_stale_group_reply_error(
+                      &app_handle,
+                      &gid,
+                      &msg_id,
+                      "turn selesai tanpa hasil — coba Retry",
+                    )
+                    .await;
+                }
                 // Stack v0.5.9 (F-2): rotating summarizers — when the round
                 // is complete, the on-duty summarizer posts the final summary.
                 mgr.maybe_run_group_summary(&app_handle, &gid).await;
@@ -24559,6 +24574,20 @@ impl SessionManager {
             }
           }
         }
+        // Stack v0.5.29 (F1): a subtask turn that ended with no
+        // result must not leave its bubble Queued/Streaming — same
+        // B6/B7 watchdog as the other dispatch paths, so the pill
+        // clears and the user gets a Retry.
+        if reply_opt.is_none() {
+          let _ = mgr
+            .mark_stale_group_reply_error(
+              &app_handle,
+              &gid,
+              &msg_id,
+              "subtask selesai tanpa hasil — coba Retry",
+            )
+            .await;
+        }
         results.push((
           alias,
           subtask,
@@ -24612,7 +24641,10 @@ impl SessionManager {
             }
           }
         };
-        let _ = mgr
+        // Stack v0.5.29 (F1): same watchdog as the regular subtasks
+        // — a summary turn that ended with no result must not leave
+        // its bubble Queued/Streaming with a stuck pill.
+        let summary_reply_opt = mgr
           .run_group_member_turn_with_failover(
             &app_handle,
             &gid,
@@ -24627,6 +24659,16 @@ impl SessionManager {
             None,
           )
           .await;
+        if summary_reply_opt.is_none() {
+          let _ = mgr
+            .mark_stale_group_reply_error(
+              &app_handle,
+              &gid,
+              &msg_id,
+              "subtask selesai tanpa hasil — coba Retry",
+            )
+            .await;
+        }
       }
     });
   }
@@ -24782,6 +24824,112 @@ impl SessionManager {
     }
 
     None
+  }
+
+  /// Stack v0.5.29 (F1): pure decision — is a still-open group reply
+  /// (Streaming/Sending) finalizable to Done? True only when the
+  /// message already holds final-looking content (non-empty text, or
+  /// media) AND it is older than the longest possible turn window.
+  /// The window is 660 s on purpose: the longest review stage runs
+  /// 600 s + 30 s grace (review_stage_timeout_secs) and the per-member
+  /// lock queue gives up at 660 s — a message still Streaming past
+  /// that cannot be a live turn, so its text is the final text and the
+  /// "Typing..." pill must clear. Younger messages are never touched
+  /// here: their turn may still be streaming. The 660 s literal lives
+  /// inside this fn (not a module const) so the dry-test harness can
+  /// extract the fn verbatim.
+  fn should_finalize_stale_streaming(
+    status: GroupReplyStatus,
+    content: &str,
+    has_media: bool,
+    age_ms: u64,
+  ) -> bool {
+    const STALE_STREAMING_FINALIZE_MS: u64 = 660_000;
+    matches!(
+      status,
+      GroupReplyStatus::Streaming | GroupReplyStatus::Sending
+    ) && (!content.trim().is_empty() || has_media)
+      && age_ms > STALE_STREAMING_FINALIZE_MS
+  }
+
+  /// Stack v0.5.29 (F1): reconcile stale open replies to Done. A
+  /// message whose turn ended without stamping a terminal state keeps
+  /// its "Typing..." pill forever (the frontend shows the pill for ANY
+  /// Streaming message, even with complete text) and blocks the
+  /// summary hook, which requires every round reply Done/Error. The
+  /// sweep (S7) only finalizes when late media arrives, and the
+  /// B6/B7 watchdog only runs on retry paths — so a stuck bubble from
+  /// an earlier round, or from a turn task that died (panic → the
+  /// stage wrapper's join-error arm), had no fixer at all. This runs
+  /// at round boundaries (pipeline start + summary hook): only
+  /// messages the pure decision above proves stale are flipped, the
+  /// flip is re-checked under the write lock, and it deliberately
+  /// does NOT fire a reply notification — the reply is old, not new.
+  async fn finalize_stale_streaming_messages(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+  ) {
+    let now = now_ms();
+    let stale: Vec<(String, String)> = {
+      let locked = self.inner.lock().await;
+      let Some(g) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
+        return;
+      };
+      g.messages
+        .iter()
+        .filter(|m| {
+          m.role == "assistant"
+            && Self::should_finalize_stale_streaming(
+              m.status,
+              &m.content,
+              !m.media.is_empty(),
+              now.saturating_sub(m.created_at_ms),
+            )
+        })
+        .map(|m| (m.id.clone(), m.sender_name.clone()))
+        .collect()
+    };
+    if stale.is_empty() {
+      return;
+    }
+    let mut snap_opt = None;
+    {
+      let mut locked = self.inner.lock().await;
+      if let Some(g) = locked
+        .store
+        .group_chats
+        .iter_mut()
+        .find(|g| g.id == group_id)
+      {
+        for (mid, _) in &stale {
+          if let Some(m) = g.messages.iter_mut().find(|m| &m.id == mid) {
+            // Re-check under the write lock: the turn may have
+            // finished (and stamped its own terminal state) since the
+            // read above — never overwrite a newer state.
+            if matches!(
+              m.status,
+              GroupReplyStatus::Streaming | GroupReplyStatus::Sending
+            ) && (!m.content.trim().is_empty() || !m.media.is_empty())
+            {
+              m.status = GroupReplyStatus::Done;
+            }
+          }
+        }
+        if save_store_atomic(&locked.store_path, &locked.store).is_ok() {
+          self.mark_store_dirty();
+          snap_opt = Some(Self::snapshot_from_locked(&locked));
+        }
+      }
+    }
+    for (mid, sender) in &stale {
+      crate::diag_log::diag_log(&format!(
+        "[muse-sidechat] stale streaming finalized Done group={group_id} msg_id={mid} sender={sender} (complete text, turn window over)"
+      ));
+    }
+    if let Some(snap) = snap_opt {
+      self.emit_snapshot(app, &snap);
+    }
   }
 
   /// Stack v0.5.26 (B6/B7): watchdog for a background turn that ended
@@ -31592,8 +31740,43 @@ impl SessionManager {
           .await;
         None
       }
-      Ok(Ok(res)) => res,
-      Ok(Err(_join_err)) => None,
+      Ok(Ok(res)) => {
+        // Stack v0.5.29 (F1): the stage fn returned None — the turn
+        // ended without a result. On mobile every failure arm stamps
+        // a terminal state inside the turn, so this watchdog is
+        // normally a no-op; it only fires when a path returned None
+        // without stamping (leaving the bubble Queued/Streaming with
+        // a stuck "Typing..." pill and no Retry). Guarded by the
+        // still-open check inside the watchdog itself.
+        if res.is_none() {
+          let _ = mgr
+            .mark_stale_group_reply_error(
+              app,
+              group_id,
+              msg_id,
+              "tahap review selesai tanpa hasil — coba Retry",
+            )
+            .await;
+        }
+        res
+      }
+      Ok(Err(_join_err)) => {
+        // Stack v0.5.29 (F1): the stage task panicked — its reply (if
+        // the poller already streamed one) sits in the bubble as
+        // Streaming text with no terminal state, and the old bare
+        // None left the "Typing..." pill stuck forever. Stamp Error
+        // (the text is unconfirmed — a panic means it may be partial)
+        // so the pill clears and the user gets a Retry.
+        let _ = mgr
+          .mark_stale_group_reply_error(
+            app,
+            group_id,
+            msg_id,
+            "tahap review selesai tanpa hasil — coba Retry",
+          )
+          .await;
+        None
+      }
       Err(_elapsed) => {
         handle.abort();
         let _ = handle.await;
@@ -31657,6 +31840,14 @@ impl SessionManager {
   /// "Task plan" messages are excluded from the summary input (the plan
   /// itself is not an answer); subtask replies are included.
   async fn maybe_run_group_summary(self: &Arc<Self>, app: &AppHandle, group_id: &str) {
+    // Stack v0.5.29 (F1): reconcile stale open replies first — a
+    // bubble left Streaming by an earlier round would otherwise keep
+    // its "Typing..." pill forever AND block this hook (it requires
+    // every round reply Done/Error). Age-gated, so a live turn is
+    // never touched.
+    self
+      .finalize_stale_streaming_messages(app, group_id)
+      .await;
     // Stack v0.5.28 (S12/B12): the block returns a 4-tuple — the
     // summary job (if any), the prompts, the snapshot (if a summary
     // placeholder was created), and a notice to post (if a round
@@ -31961,6 +32152,11 @@ impl SessionManager {
     Box::pin(async move {
       let gid = group_id.clone();
       let uid = user_msg_id.clone();
+      // Stack v0.5.29 (F1): clear any stale "Typing..." pill left by
+      // a previous round before this round's bubbles render.
+      self
+        .finalize_stale_streaming_messages(&app, &group_id)
+        .await;
       self
         .clone()
         .run_group_review_pipeline_inner(
