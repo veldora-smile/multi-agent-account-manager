@@ -1043,6 +1043,21 @@ async function checkStoreLoadFailed(): Promise<void> {
   if (storeLoadFailed) rerenderPreservingScroll();
 }
 
+/** Stack v0.5.30 (D4): in-app video fullscreen overlay (same pattern as
+ * the image lightbox below). The native path is dead: the generated
+ * RustWebChromeClient.onShowCustomView immediately calls
+ * onCustomViewHidden, so video.requestFullscreen() can never show
+ * anything in this WebView — the old requestVideoFullscreen fell back
+ * to a silent play(). The overlay instead renders a second <video>
+ * with the same source; startAt/paused survive re-renders (a render
+ * rebuilds #app, which also resets the inline player to its poster). */
+let videoFullscreen: {
+  url: string;
+  name: string;
+  startAt: number;
+  paused: boolean;
+} | null = null;
+
 /** Stack v0.5.26 (W4/D4): in-app media lightbox. Items are the images
  * currently on screen (group or direct), in DOM order. Stack v0.5.27
  * (V4): each item also carries its cache identity so the Unduh/Bagikan
@@ -6273,6 +6288,24 @@ function renderMediaLightbox(): string {
       <div class="media-lightbox-actions">
         <button class="media-lightbox-action-btn ${usable ? "" : "is-disabled"}" id="media-lightbox-download-btn" type="button" ${usable ? "" : `aria-disabled="true"`}>${tHtml("下载图片")}</button>
         <button class="media-lightbox-action-btn ${usable ? "" : "is-disabled"}" id="media-lightbox-share-btn" type="button" ${usable ? "" : `aria-disabled="true"`}>${tHtml("分享图片")}</button>
+      </div>
+    </div>`;
+}
+
+/** Stack v0.5.30 (D4): video fullscreen overlay — a second <video>
+ * with the same source, filling the screen. Rendered next to the
+ * image lightbox in every render() branch. */
+function renderVideoFullscreenOverlay(): string {
+  const vf = videoFullscreen;
+  if (!vf) return "";
+  return `
+    <div class="media-video-fullscreen-overlay" id="media-video-fullscreen-overlay" role="dialog" aria-modal="true">
+      <div class="media-video-fullscreen-top">
+        <span class="media-video-fullscreen-name">${escapeHtml(vf.name)}</span>
+        <button class="media-lightbox-close" id="media-video-fullscreen-close-btn" type="button" aria-label="${tHtml("关闭")}">×</button>
+      </div>
+      <div class="media-video-fullscreen-stage">
+        <video class="media-video-fullscreen-video" src="${escapeHtml(vf.url)}" controls playsinline${vf.paused ? "" : " autoplay"}></video>
       </div>
     </div>`;
 }
@@ -12420,6 +12453,7 @@ function render(): void {
           ${renderModal(snapshot, provider)}
           ${renderGroupActionSheet()}
           ${renderMediaLightbox()}
+          ${renderVideoFullscreenOverlay()}
         </div>
       `;
     } else {
@@ -12451,6 +12485,7 @@ function render(): void {
           ${renderModal(snapshot, provider)}
           ${renderGroupActionSheet()}
           ${renderMediaLightbox()}
+          ${renderVideoFullscreenOverlay()}
         </div>
       `;
     }
@@ -12466,6 +12501,7 @@ function render(): void {
         ${renderModal(snapshot, provider)}
         ${renderGroupActionSheet()}
         ${renderMediaLightbox()}
+        ${renderVideoFullscreenOverlay()}
       </div>
     `;
     applyDesktopSidebarDom(false);
@@ -13978,17 +14014,43 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
-  // Stack v0.5.26 (W4/D4): image tap → in-app lightbox (all images
-  // currently on screen, DOM order, deduped by URL); video fullscreen
-  // button; failed media → "gagal dimuat, ketuk untuk coba lagi".
-  const requestVideoFullscreen = async (video: HTMLVideoElement): Promise<void> => {
-    try {
-      if (document.fullscreenElement) await document.exitFullscreen();
-      else await video.requestFullscreen();
-    } catch {
-      void video.play().catch(() => {});
-    }
+  // Stack v0.5.30 (D4): video fullscreen is a frontend overlay (same
+  // pattern as the image lightbox) — the native requestFullscreen path
+  // is dead in this WebView (generated RustWebChromeClient.onShowCustomView
+  // immediately calls onCustomViewHidden), so the old requestVideoFullscreen
+  // silently fell back to play(). Close via × / overlay tap / back button.
+  const closeVideoFullscreen = (): void => {
+    if (!videoFullscreen) return;
+    videoFullscreen = null;
+    render();
   };
+  document.querySelector("#media-video-fullscreen-close-btn")?.addEventListener("click", closeVideoFullscreen);
+  document.querySelector("#media-video-fullscreen-overlay")?.addEventListener("click", (e) => {
+    if ((e.target as HTMLElement).id === "media-video-fullscreen-overlay") {
+      closeVideoFullscreen();
+    }
+  });
+  // Stack v0.5.30 (D4): keep the overlay's position across re-renders —
+  // render() rebuilds #app, so a fresh <video> resumes where the old one
+  // was instead of restarting from 0.
+  const overlayVideo = document.querySelector<HTMLVideoElement>(".media-video-fullscreen-video");
+  if (overlayVideo && videoFullscreen) {
+    const vf = videoFullscreen;
+    overlayVideo.addEventListener("loadedmetadata", () => {
+      if (vf.startAt > 0 && overlayVideo.currentTime < vf.startAt - 0.5) {
+        overlayVideo.currentTime = vf.startAt;
+      }
+    });
+    overlayVideo.addEventListener("timeupdate", () => {
+      vf.startAt = overlayVideo.currentTime;
+    });
+    overlayVideo.addEventListener("pause", () => {
+      vf.paused = true;
+    });
+    overlayVideo.addEventListener("play", () => {
+      vf.paused = false;
+    });
+  }
   document.querySelectorAll<HTMLButtonElement>("[data-media-lightbox-url]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const rawUrl = btn.dataset.mediaLightboxUrl;
@@ -14039,12 +14101,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       );
       mediaLightbox = { items, index, zoomed: false };
       render();
-    });
-  });
-  document.querySelectorAll<HTMLButtonElement>("[data-media-fullscreen]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const video = btn.closest(".group-media-video-wrap")?.querySelector("video");
-      if (video) await requestVideoFullscreen(video);
     });
   });
   document.querySelector("#media-lightbox-close-btn")?.addEventListener("click", () => {
@@ -14228,7 +14284,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     assetUrl: string,
     key: string,
     msgId: string,
-    mediaIndex: number
+    mediaIndex: number,
+    name: string
   ): void => {
     const video = document.createElement("video");
     video.className = "group-media-video";
@@ -14241,7 +14298,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     fsBtn.className = "mini-btn group-media-fullscreen-btn";
     fsBtn.dataset.mediaFullscreen = "1";
     fsBtn.textContent = t("全屏");
-    fsBtn.addEventListener("click", () => void requestVideoFullscreen(video));
+    // Stack v0.5.30 (D4): opens the frontend fullscreen overlay (see
+    // bindEvents above) — the native requestFullscreen path is dead.
+    fsBtn.addEventListener("click", () => {
+      videoFullscreen = {
+        url: video.currentSrc || video.src,
+        name,
+        startAt: video.currentTime || 0,
+        paused: video.paused,
+      };
+      render();
+    });
     video.addEventListener("error", () => {
       failedVideoKeys.add(key);
       // Stack v0.5.28 (S6): log once per key + retry attempt.
@@ -14278,7 +14345,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       return;
     }
     if (!wrap) return;
-    createVideoInWrap(wrap, assetUrl, key, msgId, mediaIndex);
+    createVideoInWrap(wrap, assetUrl, key, msgId, mediaIndex, found.m.name || t("视频"));
   };
   const retryFailedVideo = async (btn: HTMLButtonElement): Promise<void> => {
     const msgId = btn.dataset.mediaVideoMsgId;
@@ -14312,7 +14379,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       return;
     }
     failedVideoKeys.delete(key);
-    createVideoInWrap(wrap, assetUrl, key, msgId, mediaIndex);
+    createVideoInWrap(wrap, assetUrl, key, msgId, mediaIndex, found.m.name || t("视频"));
   };
   document.querySelectorAll<HTMLButtonElement>("[data-media-video-poster]").forEach((btn) => {
     btn.addEventListener("click", () => void playVideoPoster(btn));
@@ -19884,6 +19951,12 @@ function handleAndroidBackPress(): "handled" | "exit" {
   }
   if (mediaLightbox) {
     mediaLightbox = null;
+    render();
+    return "handled";
+  }
+  // Stack v0.5.30 (D4): back closes the video fullscreen overlay.
+  if (videoFullscreen) {
+    videoFullscreen = null;
     render();
     return "handled";
   }

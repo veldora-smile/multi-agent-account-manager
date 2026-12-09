@@ -13207,6 +13207,51 @@ body.wx-col-resizing * {
   opacity: 0.4;
 }
 
+/* Stack v0.5.30 (D4): video fullscreen overlay — same pattern as the
+   image lightbox above (fixed, topmost, fade-in). The video fills the
+   stage; × / overlay tap / back closes. The native requestFullscreen
+   path is dead in this WebView, so this is the fullscreen. */
+.media-video-fullscreen-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  background: #000000;
+  animation: maam-fade-in 0.14s ease-out;
+}
+.media-video-fullscreen-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: calc(10px + env(safe-area-inset-top, 0px)) 12px 4px;
+  flex-shrink: 0;
+}
+.media-video-fullscreen-name {
+  color: rgba(255, 255, 255, 0.85);
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.media-video-fullscreen-stage {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 8px calc(12px + env(safe-area-inset-bottom, 0px));
+}
+.media-video-fullscreen-video {
+  max-width: 100%;
+  max-height: 100%;
+  width: 100%;
+  border-radius: 8px;
+  background: #000000;
+}
+
 /* Stack v0.5.27 (V9): A3 store load-failed banner in the Me tab —
    recover from backup / discard and start fresh. */
 .store-load-failed-banner {
