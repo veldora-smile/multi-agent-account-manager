@@ -4356,6 +4356,95 @@ function renderGroupMediaFile(
   return `<a class="group-media-file" href="${escapeHtml(m.url)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(name)}"${idAttrs}><span class="group-media-file-icon">${ICON_FILE}</span><span class="group-media-file-body"><span class="group-media-file-name">${escapeHtml(name)}</span>${meta ? `<span class="group-media-file-meta">${escapeHtml(meta)}</span>` : ""}</span></a>`;
 }
 
+/** Stack v0.5.30 (D3/D6): collapsed media groups (web references /
+ * files) — one row per message + kind; tap the row to expand, tap
+ * again to collapse. Kept in a module set (like expandedReviewMsgIds)
+ * because render() rebuilds #app wholesale. */
+const expandedMediaGroups = new Set<string>();
+
+/** Stack v0.5.30 (D3): is this "file" attachment really a web
+ * reference from browsing, not a file the member deliberately sent?
+ * Verified against the Rust extractor (protocol_muse.rs, read-only):
+ * browsing references arrive as kind "file" with mime text/html
+ * (muse_mime_for_filename maps html/htm -> text/html) or as "link"
+ * preview parts routed into file cards; a deliberately sent file
+ * carries a real MIME (text/plain, application/pdf, text/markdown,
+ * ...) and/or a filename extension, usually with a cache_file. */
+function mediaIsWebReference(m: GroupMediaAttachment): boolean {
+  if (m.kind !== "file") return false;
+  const mime = (m.mimeType ?? "").trim().toLowerCase();
+  if (mime === "text/html" || mime.startsWith("text/html;")) return true;
+  const name = (m.name ?? "").trim().toLowerCase();
+  if (name.endsWith(".html") || name.endsWith(".htm")) return true;
+  const path = (m.url || "").split(/[?#]/)[0]?.toLowerCase() ?? "";
+  return path.endsWith(".html") || path.endsWith(".htm");
+}
+
+/** Stack v0.5.30 (D3): one media attachment as it appears inside a
+ * bubble — image button (lightbox), lazy video poster, or file card.
+ * Extracted verbatim from the two group-bubble render sites so the
+ * D3/D6 grouping below applies to both. */
+function renderGroupMediaItem(
+  m: GroupMediaAttachment,
+  msgId: string,
+  mediaIndex: number
+): string {
+  if (m.kind === "image") {
+    const cacheFile = mediaCacheFile(m);
+    const imgSrc = groupMediaImageSrc(m);
+    return `<button class="group-media-img-btn" type="button" data-media-lightbox-url="${escapeHtml(m.url)}" data-media-lightbox-name="${escapeHtml(m.name || t("生成图片"))}" title="${escapeHtml(m.name || t("点击查看大图"))}" aria-label="${escapeHtml(m.name || t("点击查看大图"))}"${mediaImageButtonAttrs(m, msgId, mediaIndex)}><img class="group-media-img" src="${escapeHtml(imgSrc)}" alt="${escapeHtml(m.name || t("生成图片"))}" loading="lazy"${cacheFile && !mediaCacheAssetUrl(m) ? ` data-media-cache-file="${escapeHtml(cacheFile)}"` : ""} /></button>`;
+  }
+  if (m.kind === "video") {
+    return renderGroupMediaVideo(m, msgId, mediaIndex);
+  }
+  return renderGroupMediaFile(m, msgId, mediaIndex);
+}
+
+/** Stack v0.5.30 (D3): the collapse toggle row for a folded media
+ * group — one row, tap to expand, tap again to collapse. */
+function renderMediaCollapseRow(
+  msgId: string,
+  group: "web",
+  count: number,
+  expanded: boolean
+): string {
+  const label = t("共 {0} 个网页参考", String(count));
+  return `<button class="group-media-collapse-btn" type="button" data-media-collapse="${escapeHtml(msgId)}:${group}"><span>${escapeHtml(label)}</span><span class="group-media-collapse-chev">${expanded ? "▾" : "▸"}</span></button>`;
+}
+
+/** Stack v0.5.30 (D3): a message's media attachments — images, videos
+ * and deliberate files render as before; web-reference cards fold into
+ * one "N referensi web" row once there are WEB_REF_COLLAPSE_MIN or
+ * more (the answer text stays visible above them; only the cards hide).
+ * Below the threshold the cards render normally. Folded references
+ * move after the other media (they are noise, not the reply's content). */
+const WEB_REF_COLLAPSE_MIN = 3;
+function renderGroupMessageMedia(
+  mediaItems: GroupMediaAttachment[],
+  msgId: string
+): string {
+  if (mediaItems.length === 0) return "";
+  const webRefs: Array<{ m: GroupMediaAttachment; mediaIndex: number }> = [];
+  const rest: string[] = [];
+  mediaItems.forEach((m, mediaIndex) => {
+    if (mediaIsWebReference(m)) webRefs.push({ m, mediaIndex });
+    else rest.push(renderGroupMediaItem(m, msgId, mediaIndex));
+  });
+  const key = `${msgId}:web`;
+  let webHtml = "";
+  if (webRefs.length >= WEB_REF_COLLAPSE_MIN) {
+    const expanded = expandedMediaGroups.has(key);
+    webHtml = expanded
+      ? `<div class="group-media-collapse">${renderMediaCollapseRow(msgId, "web", webRefs.length, true)}<div class="group-media-collapse-items">${webRefs.map(({ m, mediaIndex }) => renderGroupMediaItem(m, msgId, mediaIndex)).join("")}</div></div>`
+      : renderMediaCollapseRow(msgId, "web", webRefs.length, false);
+  } else {
+    webHtml = webRefs
+      .map(({ m, mediaIndex }) => renderGroupMediaItem(m, msgId, mediaIndex))
+      .join("");
+  }
+  return `<div class="group-msg-media">${rest.join("")}${webHtml}</div>`;
+}
+
 /** Stack v0.5.27 (V1): media attachments may carry `cache_file` (R1,
  * Rust) — the file name inside the native media cache. The frontend
  * type in types.ts does not declare it yet (R1 owns the Rust shape),
@@ -9315,25 +9404,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                         : msg.status === "error"
                           ? `<span class="group-status-pill err">${tHtml("发送失败")}</span>`
                           : "";
-              const mediaItems = msg.media ?? [];
-              const mediaHtml =
-                mediaItems.length > 0
-                  ? `<div class="group-msg-media">
-                      ${mediaItems
-                        .map((m, mediaIndex) => {
-                          if (m.kind === "image") {
-                            const cacheFile = mediaCacheFile(m);
-                            const imgSrc = groupMediaImageSrc(m);
-                            return `<button class="group-media-img-btn" type="button" data-media-lightbox-url="${escapeHtml(m.url)}" data-media-lightbox-name="${escapeHtml(m.name || t("生成图片"))}" title="${escapeHtml(m.name || t("点击查看大图"))}" aria-label="${escapeHtml(m.name || t("点击查看大图"))}"${mediaImageButtonAttrs(m, msg.id, mediaIndex)}><img class="group-media-img" src="${escapeHtml(imgSrc)}" alt="${escapeHtml(m.name || t("生成图片"))}" loading="lazy"${cacheFile && !mediaCacheAssetUrl(m) ? ` data-media-cache-file="${escapeHtml(cacheFile)}"` : ""} /></button>`;
-                          }
-                          if (m.kind === "video") {
-                            return renderGroupMediaVideo(m, msg.id, mediaIndex);
-                          }
-                          return renderGroupMediaFile(m, msg.id, mediaIndex);
-                        })
-                        .join("")}
-                    </div>`
-                  : "";
+              const mediaHtml = renderGroupMessageMedia(msg.media ?? [], msg.id);
               const bodyContent =
                 msg.content.trim() || mediaHtml
                   ? `${msg.content.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, [])}</div>` : ""}${mediaHtml}`
@@ -11604,25 +11675,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               ? `<span class="group-stage-pill">${escapeHtml(msg.stageLabel)}</span>`
               : "";
 
-            const mediaItems = msg.media ?? [];
-            const mediaHtml =
-              mediaItems.length > 0
-                ? `<div class="group-msg-media">
-                    ${mediaItems
-                      .map((m, mediaIndex) => {
-                        if (m.kind === "image") {
-                          const cacheFile = mediaCacheFile(m);
-                          const imgSrc = groupMediaImageSrc(m);
-                          return `<button class="group-media-img-btn" type="button" data-media-lightbox-url="${escapeHtml(m.url)}" data-media-lightbox-name="${escapeHtml(m.name || t("生成图片"))}" title="${escapeHtml(m.name || t("点击查看大图"))}" aria-label="${escapeHtml(m.name || t("点击查看大图"))}"${mediaImageButtonAttrs(m, msg.id, mediaIndex)}><img class="group-media-img" src="${escapeHtml(imgSrc)}" alt="${escapeHtml(m.name || t("生成图片"))}" loading="lazy"${cacheFile && !mediaCacheAssetUrl(m) ? ` data-media-cache-file="${escapeHtml(cacheFile)}"` : ""} /></button>`;
-                        }
-                        if (m.kind === "video") {
-                          return renderGroupMediaVideo(m, msg.id, mediaIndex);
-                        }
-                        return renderGroupMediaFile(m, msg.id, mediaIndex);
-                      })
-                      .join("")}
-                  </div>`
-                : "";
+            const mediaHtml = renderGroupMessageMedia(msg.media ?? [], msg.id);
 
             // Stack v0.5.7 (item 11a): per-member typing indicator with
             // stage progress, e.g. "Amelia sedang mengetik… · Tahap 2/3".
@@ -14306,6 +14359,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         expandedReviewMsgIds.delete(id);
         rerenderPreservingScroll();
       }
+    });
+  });
+  // Stack v0.5.30 (D3/D6): expand/collapse a folded media group
+  // ("N referensi web" / "N file" row) — same pattern as the review
+  // expand/collapse above.
+  document.querySelectorAll<HTMLElement>("[data-media-collapse]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.mediaCollapse;
+      if (!key) return;
+      if (expandedMediaGroups.has(key)) expandedMediaGroups.delete(key);
+      else expandedMediaGroups.add(key);
+      rerenderPreservingScroll();
     });
   });
   const toggleReviewStages = () => {

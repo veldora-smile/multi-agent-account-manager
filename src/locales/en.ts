@@ -1360,4 +1360,5 @@ export const english = {
   "文件保存失败": "Failed to save the file",
   "文件分享失败": "Failed to share the file",
   "文件不存在": "File not found",
+  "共 {0} 个网页参考": "{0} web references",
 } as const;

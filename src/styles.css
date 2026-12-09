@@ -906,6 +906,40 @@ body,
   color: var(--text-muted);
 }
 
+/* Stack v0.5.30 (D3/D6): folded media groups — one row per collapsed
+   group ("N referensi web" / "N file"); tap expands, tap again
+   collapses. The row spans the media area; expanded cards stack below. */
+.group-media-collapse {
+  flex-basis: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.group-media-collapse-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--bg-soft, rgba(148, 163, 184, 0.14));
+  color: var(--text-sub);
+  font-size: 13px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+.group-media-collapse-chev {
+  color: var(--text-muted);
+}
+.group-media-collapse-items {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 .shortcut-pill {
   display: inline-flex;
   align-items: center;

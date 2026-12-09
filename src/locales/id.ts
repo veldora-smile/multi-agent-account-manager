@@ -1360,4 +1360,5 @@ export const indonesian: Readonly<Record<string, string>> = {
   "文件保存失败": "Gagal menyimpan file",
   "文件分享失败": "Gagal membagikan file",
   "文件不存在": "File tidak ditemukan",
+  "共 {0} 个网页参考": "{0} referensi web",
 };
