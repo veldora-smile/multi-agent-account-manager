@@ -107,6 +107,7 @@
     "allow-open-media-file",
     "allow-share-text-file",
     "allow-materialize-media-attachment",
+    "allow-repair-media-attachment",
     "allow-store-load-failed",
     "allow-clear-store-load-failed",
     "allow-export-sync-bundle",

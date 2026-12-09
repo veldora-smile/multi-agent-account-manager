@@ -7876,6 +7876,7 @@ fn muse_plain_link_file_attachment(p: &Value) -> Option<GroupMediaAttachment> {
     mime_type: None,
     name: Some(name),
     cache_file: None,
+    origin_url: None,
   })
 }
 
@@ -7935,6 +7936,7 @@ async fn muse_resolve_daemon_markdown_media(
             mime_type: Some(mime),
             name: Some(name),
             cache_file: None,
+            origin_url: Some(item.url.clone()),
           });
         }
         resolved.push(item.url.clone());
@@ -7970,6 +7972,9 @@ fn muse_daemon_bytes_to_attachment(
   detected_mime: Option<String>,
   name: String,
   mime_hint: Option<String>,
+  // Stack v0.5.31: the daemon ref / URL the bytes were fetched from,
+  // kept so a wiped cache file can be rebuilt (origin_url).
+  origin_url: Option<String>,
 ) -> GroupMediaAttachment {
   let mime = detected_mime
     .or(mime_hint)
@@ -7989,6 +7994,7 @@ fn muse_daemon_bytes_to_attachment(
     mime_type: Some(mime),
     name: Some(name),
     cache_file: None,
+    origin_url,
   }
 }
 
@@ -8079,6 +8085,7 @@ async fn extract_muse_media_from_parts(
           mime_type: Some(mime),
           name: Some(name),
           cache_file: None,
+          origin_url: None,
         });
       }
       continue;
@@ -8152,6 +8159,7 @@ async fn extract_muse_media_from_parts(
               mime_type: Some(mime),
               name: Some(name),
               cache_file: None,
+              origin_url: Some(daemon_path.clone()),
             });
           }
           continue;
@@ -8217,7 +8225,13 @@ async fn extract_muse_media_from_parts(
             .and_then(|v| v.as_str())
             .map(|s| s.to_string());
           let att =
-            muse_daemon_bytes_to_attachment(&bytes, detected_mime, name, mime_hint);
+            muse_daemon_bytes_to_attachment(
+              &bytes,
+              detected_mime,
+              name,
+              mime_hint,
+              Some(raw_url.clone()),
+            );
           // Stack v0.5.25 (F3): dedup by file identity, not only by
           // exact URL — the same file can also arrive as a twin part
           // with a different URL spelling in this same call.
@@ -8321,7 +8335,7 @@ async fn extract_muse_media_from_parts(
                 .unwrap_or_else(|| "image.png".to_string())
             });
             let att =
-              muse_daemon_bytes_to_attachment(&bytes, detected_mime, iname, mime.clone());
+              muse_daemon_bytes_to_attachment(&bytes, detected_mime, iname, mime.clone(), None);
             mime = att.mime_type.clone();
             Some(att.url)
           }
@@ -8503,6 +8517,13 @@ async fn extract_muse_media_from_parts(
     // not, so its attachments had no name to match on).
     let name =
       name.or_else(|| crate::protocol_client::media_filename_from_url(&url));
+    // Stack v0.5.31: when the bytes were inlined (data: URL, later
+    // cached and the url cleared), remember where they came from.
+    let origin_url = if final_url.starts_with("data:") {
+      Some(url.clone())
+    } else {
+      None
+    };
     if !muse_attachment_is_duplicate(&out, kind, &final_url, name.as_deref()) {
       out.push(GroupMediaAttachment {
         kind: kind.to_string(),
@@ -8510,6 +8531,7 @@ async fn extract_muse_media_from_parts(
         mime_type: mime,
         name,
         cache_file: None,
+        origin_url,
       });
     }
   }
@@ -8860,6 +8882,7 @@ pub fn extract_plain_url_media(text: &str) -> Vec<GroupMediaAttachment> {
       mime_type: None,
       name: Some(name),
       cache_file: None,
+      origin_url: None,
     });
   }
   out

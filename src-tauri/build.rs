@@ -99,6 +99,7 @@ const APP_COMMANDS: &[&str] = &[
   "open_media_file",
   "share_text_file",
   "materialize_media_attachment",
+  "repair_media_attachment",
   "store_load_failed",
   "clear_store_load_failed",
   "export_sync_bundle",

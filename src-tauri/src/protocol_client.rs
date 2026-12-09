@@ -496,6 +496,7 @@ pub fn extract_markdown_media(text: &str) -> Vec<GroupMediaAttachment> {
               mime_type: None,
               name: if alt.is_empty() { None } else { Some(alt.to_string()) },
               cache_file: None,
+              origin_url: None,
             });
           }
           i = url_start + close_paren + 1;

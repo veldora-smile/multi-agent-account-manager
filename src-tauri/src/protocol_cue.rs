@@ -1227,6 +1227,7 @@ pub async fn convert_attachments_to_media(
       mime_type: mime,
       name,
       cache_file: None,
+      origin_url: None,
     });
   }
   for item in extract_markdown_media(text) {

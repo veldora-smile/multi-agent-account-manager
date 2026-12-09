@@ -1321,6 +1321,8 @@ export const english = {
   "搜索日志…": "Search logs…",
   "全屏查看": "Fullscreen",
   "图片加载失败，点击重试": "Image failed to load, tap to retry",
+  "图片尚未就绪": "The image is not ready yet",
+  "媒体已不在此设备上，请让成员重新发送": "This media is no longer on this device. Ask the member to send it again.",
   "视频加载失败，点击重试": "Video failed to load, tap to retry",
   "全屏": "Fullscreen",
   "上一张图片": "Previous image",

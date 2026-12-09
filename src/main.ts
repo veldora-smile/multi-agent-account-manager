@@ -1015,6 +1015,11 @@ type MediaRef = {
  * never auto-decodes them again; the failed button may still retry,
  * at most MAX_VIDEO_RETRIES times per group view. */
 const failedVideoKeys = new Set<string>();
+/** Stack v0.5.31: media (image or video) whose cache file is gone and
+ * cannot be rebuilt (repair_media_attachment → "gone"): keyed like
+ * videoKey (msgId:index), session-scoped. Rendered as an honest
+ * placeholder instead of a retry button that can only fail again. */
+const lostMediaKeys = new Set<string>();
 const videoRetryCounts = new Map<string, number>();
 /** Stack v0.5.28 (S6): render failures already written to the Diagnosis
  * log, keyed by media src / video key (+ retry attempt for video).
@@ -1025,6 +1030,14 @@ const MAX_VIDEO_RETRIES = 2;
 let lastVideoGroupId: string | null = null;
 function videoKey(msgId: string, mediaIndex: number): string {
   return `${msgId}:${mediaIndex}`;
+}
+
+/** Stack v0.5.31: "this media is gone for good" placeholder (system
+ * Clear cache / eviction wiped the file and nothing can rebuild it). */
+function renderLostMediaPlaceholder(key: string): string {
+  return `<div class="group-media-lost" data-media-lost="${escapeHtml(key)}">${escapeHtml(
+    t("媒体已不在此设备上，请让成员重新发送")
+  )}</div>`;
 }
 
 /** Stack v0.5.27 (V9): A3 store load-failed state (backend flag from
@@ -4451,6 +4464,9 @@ function renderGroupMediaItem(
   mediaIndex: number
 ): string {
   if (m.kind === "image") {
+    if (lostMediaKeys.has(videoKey(msgId, mediaIndex))) {
+      return renderLostMediaPlaceholder(videoKey(msgId, mediaIndex));
+    }
     const cacheFile = mediaCacheFile(m);
     const imgSrc = groupMediaImageSrc(m);
     return `<button class="group-media-img-btn" type="button" data-media-lightbox-url="${escapeHtml(m.url)}" data-media-lightbox-name="${escapeHtml(m.name || t("生成图片"))}" title="${escapeHtml(m.name || t("点击查看大图"))}" aria-label="${escapeHtml(m.name || t("点击查看大图"))}"${mediaImageButtonAttrs(m, msgId, mediaIndex)}><img class="group-media-img" src="${escapeHtml(imgSrc)}" alt="${escapeHtml(m.name || t("生成图片"))}" loading="lazy"${cacheFile && !mediaCacheAssetUrl(m) ? ` data-media-cache-file="${escapeHtml(cacheFile)}"` : ""} /></button>`;
@@ -4620,6 +4636,36 @@ function getMediaCacheDir(): Promise<string | null> {
   return mediaCacheDirPromise;
 }
 
+/** Stack v0.5.31: ask Rust to rebuild a media cache file that went
+ * missing. "ok" = the file is on disk (cacheFile is its name); "gone"
+ * = nothing to rebuild from; "failed" = a download was tried / the
+ * command threw — retrying later may work. */
+async function repairCachedMedia(
+  groupId: string | null,
+  msgId: string,
+  mediaIndex: number
+): Promise<{ status: "ok" | "failed" | "gone"; cacheFile: string | null }> {
+  if (!groupId) return { status: "failed", cacheFile: null };
+  try {
+    const res = await invoke<{ status?: string; cacheFile?: string | null }>(
+      "repair_media_attachment",
+      { groupId, msgId, mediaIndex }
+    );
+    const status = res?.status === "ok" || res?.status === "gone" ? res.status : "failed";
+    logFeatureFailure(
+      "repair-media",
+      `group=${groupId} msg=${msgId} index=${mediaIndex} status=${res?.status ?? "null"}`
+    );
+    return { status, cacheFile: res?.cacheFile ?? null };
+  } catch (err) {
+    logFeatureFailure(
+      "repair-media",
+      `group=${groupId} msg=${msgId} index=${mediaIndex} threw: ${String(err)}`
+    );
+    return { status: "failed", cacheFile: null };
+  }
+}
+
 /** Asset URL for a cached attachment, or null when the cache dir is
  * not known yet / the command is unavailable. Never builds asset://
  * URLs by hand. */
@@ -4687,6 +4733,9 @@ function renderGroupMediaVideo(
 ): string {
   const key = videoKey(msgId, mediaIndex);
   const name = m.name || t("视频");
+  if (lostMediaKeys.has(key)) {
+    return `<div class="group-media-video-wrap">${renderLostMediaPlaceholder(key)}</div>`;
+  }
   if (failedVideoKeys.has(key) || (!mediaCacheFile(m) && mediaIsDataUrl(m))) {
     if (!mediaCacheFile(m) && mediaIsDataUrl(m)) failedVideoKeys.add(key);
     return `<div class="group-media-video-wrap"><button class="group-media-failed" type="button" data-media-video-failed="${escapeHtml(key)}" data-media-video-msg-id="${escapeHtml(msgId)}" data-media-video-index="${mediaIndex}">${escapeHtml(t("视频加载失败，点击重试"))}</button></div>`;
@@ -4764,12 +4813,21 @@ async function resolveMediaCacheFile(ref: MediaRef): Promise<string | null> {
   if (ref.cacheFile) return ref.cacheFile;
   if (ref.groupId && ref.msgId && ref.mediaIndex !== null) {
     try {
-      const res = await invoke<{ ok: boolean; cache_file?: string | null }>(
+      const res = await invoke<{
+        ok: boolean;
+        cacheFile?: string | null;
+        cache_file?: string | null;
+      }>(
         "materialize_media_attachment",
         // Stack v0.5.28 (S4): Tauri 2.12 expects camelCase keys from JS.
         { groupId: ref.groupId, msgId: ref.msgId, mediaIndex: ref.mediaIndex }
       );
-      if (res?.ok && res.cache_file) return res.cache_file;
+      // Stack v0.5.31: MaterializeMediaResult serializes camelCase
+      // (#[serde(rename_all = "camelCase")] in lib.rs) — the old code
+      // read cache_file, which is always undefined, so a successful
+      // materialize was reported as a failure.
+      const materialized = res?.cacheFile ?? res?.cache_file ?? null;
+      if (res?.ok && materialized) return materialized;
       // Stack v0.5.28 (S6): materialize was attempted and failed.
       logFeatureFailure(
         "materialize",
@@ -14458,16 +14516,55 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       failed.type = "button";
       failed.className = "group-media-failed";
       failed.textContent = t("图片加载失败，点击重试");
-      failed.addEventListener("click", () => {
+      const holder = img.closest<HTMLButtonElement>(".group-media-img-btn");
+      const failedSrc = img.currentSrc || img.src;
+      failed.addEventListener("click", async () => {
+        // Stack v0.5.31: the old retry only reloaded the same dead
+        // asset URL. Ask Rust to rebuild the cache file first; when it
+        // cannot, say so honestly instead of failing again.
+        const msgId = holder?.dataset.mediaMsgId;
+        const mediaIndex = Number(holder?.dataset.mediaIndex ?? "");
+        let src = failedSrc;
+        if (msgId && Number.isFinite(mediaIndex)) {
+          failed.disabled = true;
+          const rep = await repairCachedMedia(state.activeGroupId, msgId, mediaIndex);
+          failed.disabled = false;
+          if (rep.status === "gone") {
+            const key = videoKey(msgId, mediaIndex);
+            lostMediaKeys.add(key);
+            logFeatureFailure("render-media", `image ${key}: cache file gone, cannot be rebuilt`);
+            const tpl = document.createElement("template");
+            tpl.innerHTML = renderLostMediaPlaceholder(key);
+            const lost = tpl.content.firstElementChild;
+            if (lost) failed.replaceWith(lost);
+            return;
+          }
+          if (rep.status === "failed") {
+            logFeatureFailure("render-media", `image ${videoKey(msgId, mediaIndex)}: rebuild failed, retry later`);
+            return;
+          }
+          if (rep.cacheFile) {
+            const dir = await getMediaCacheDir();
+            if (dir) src = convertFileSrc(`${dir}/${rep.cacheFile}`);
+          }
+          // New URL query so the webview does not reuse the failed load.
+          src = `${src}${src.includes("?") ? "&" : "?"}r=${Date.now()}`;
+        }
         const fresh = document.createElement("img");
         fresh.className = "group-media-img";
         fresh.alt = img.alt;
         fresh.loading = "lazy";
-        fresh.src = img.currentSrc || img.src;
+        fresh.src = src;
         armMediaImg(fresh);
-        failed.replaceWith(fresh);
+        if (holder) {
+          // Put the original lightbox button back (its click handler
+          // is still bound) around the fresh <img>.
+          holder.querySelector("img")?.replaceWith(fresh);
+          failed.replaceWith(holder);
+        } else {
+          failed.replaceWith(fresh);
+        }
       });
-      const holder = img.closest(".group-media-img-btn");
       if (holder) holder.replaceWith(failed);
       else img.replaceWith(failed);
     };
@@ -14601,6 +14698,27 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       logFeatureFailure("render-media", `video retry ${key}: no cache file, download failed`);
       setSnapshotNotice(t("视频文件尚未就绪"));
       return;
+    }
+    // Stack v0.5.31: the cache file may have been wiped (system Clear
+    // cache) — ask Rust to rebuild it before playing; "gone" gets the
+    // honest placeholder instead of a retry that can only fail again.
+    {
+      const rep = await repairCachedMedia(
+        found.groupId ?? state.activeGroupId,
+        msgId,
+        mediaIndex
+      );
+      if (rep.status === "gone") {
+        lostMediaKeys.add(key);
+        failedVideoKeys.delete(key);
+        logFeatureFailure("render-media", `video ${key}: cache file gone, cannot be rebuilt`);
+        rerenderPreservingScroll();
+        return;
+      }
+      if (rep.status === "failed") {
+        setSnapshotNotice(t("视频文件尚未就绪"));
+        return;
+      }
     }
     const attempts = videoRetryCounts.get(key) ?? 0;
     if (attempts >= MAX_VIDEO_RETRIES) {

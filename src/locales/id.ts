@@ -1321,6 +1321,8 @@ export const indonesian: Readonly<Record<string, string>> = {
   "搜索日志…": "Cari log…",
   "全屏查看": "Layar penuh",
   "图片加载失败，点击重试": "Gambar gagal dimuat, ketuk untuk coba lagi",
+  "图片尚未就绪": "Gambar belum siap",
+  "媒体已不在此设备上，请让成员重新发送": "Media ini sudah tidak ada di perangkat ini. Minta anggota mengirimnya lagi.",
   "视频加载失败，点击重试": "Video gagal dimuat, ketuk untuk coba lagi",
   "全屏": "Layar penuh",
   "上一张图片": "Gambar sebelumnya",

@@ -534,14 +534,23 @@ pub struct GroupMediaAttachment {
   pub name: Option<String>,
   /// Stack v0.5.27 (V1): the media file's name inside
   /// `<app_cache_dir>/stack-media` (file name only, never a path).
-  /// When set, the frontend renders the media from the cache file
-  /// and `url` is the remote origin URL (or empty when the file only
-  /// ever existed as a legacy data: URL). When None and `url` is a
-  /// data: URL, the attachment was never cached (small legacy image
-  /// fallback) or caching failed (url cleared to "" — see
-  /// migrate_attachment_to_cache — so it is never decoded again).
+  /// When set, the frontend renders the media from the cache file.
+  /// NOTE (v0.5.31): `url` is "" for downloaded image/video once the
+  /// bytes are cached (see migrate_attachment_to_cache) — it is NOT
+  /// the remote origin. Where the bytes came from lives in
+  /// `origin_url`. When cache_file is None and `url` is a data: URL,
+  /// the attachment was never cached (small legacy image fallback) or
+  /// caching failed (url cleared to "" so it is never decoded again).
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub cache_file: Option<String>,
+  /// Stack v0.5.31: where the cached bytes were downloaded from — an
+  /// http(s) URL, or a daemon ref / path (`sandbox://…`, `/fs/raw/…`)
+  /// that only a live Noise connection can fetch. Used to rebuild a
+  /// cache file the OS or the user wiped (repair_media_attachment).
+  /// Never rendered directly. None for media that arrived as a data:
+  /// URL with no known origin (old attachments, inline content).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub origin_url: Option<String>,
 }
 
 /// Stack v0.5.27 (V1): media is stored as FILES in the app cache,
@@ -839,6 +848,22 @@ pub fn migrate_attachment_to_cache(media_dir: &Path, att: &mut GroupMediaAttachm
   if let Some(file) = att.cache_file.clone() {
     let path = media_dir.join(&file);
     if path.is_file() {
+      return false;
+    }
+    // Stack v0.5.31: only drop the name when the bytes can be rebuilt
+    // right here (a data: URL is still on the attachment). Otherwise
+    // KEEP cache_file (and origin_url): the name is what the
+    // frontend placeholder and repair_media_attachment key off, and
+    // nulling it at load time (the old behaviour) made every media
+    // the OS/user cache-wipe touched permanently unrecoverable.
+    if !att.url.starts_with("data:") {
+      crate::diag_log::diag_log(&format!(
+        "[muse-media] cache file missing on disk, kept for repair (kind={} name={} path={} origin={})",
+        att.kind,
+        att.name.as_deref().unwrap_or("?"),
+        path.display(),
+        att.origin_url.is_some()
+      ));
       return false;
     }
     crate::diag_log::diag_log(&format!(
@@ -3803,6 +3828,54 @@ mod tests {
       !dir.join("stack-media").exists(),
       "no nested stack-media dir may be created"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn migrate_keeps_cache_file_and_origin_when_file_is_gone() {
+    // Stack v0.5.31: a cache file wiped by the OS / "Clear cache" with
+    // no data: URL left to rebuild from must NOT lose its name (the old
+    // code nulled cache_file at load, making the media unrecoverable);
+    // origin_url must survive for repair_media_attachment.
+    use super::{migrate_attachment_to_cache, GroupMediaAttachment};
+    let dir = std::env::temp_dir().join("stack-v0531-migrate-stale-kept");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut att = GroupMediaAttachment {
+      kind: "image".to_string(),
+      url: String::new(),
+      mime_type: Some("image/png".to_string()),
+      name: Some("a.png".to_string()),
+      cache_file: Some("deadbeef00000000-a.png".to_string()),
+      origin_url: Some("https://example.com/a.png".to_string()),
+    };
+    assert!(!migrate_attachment_to_cache(&dir, &mut att));
+    assert_eq!(att.cache_file.as_deref(), Some("deadbeef00000000-a.png"));
+    assert_eq!(att.origin_url.as_deref(), Some("https://example.com/a.png"));
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn migrate_still_rebuilds_from_data_url_when_file_is_gone() {
+    // The data: URL path is unchanged: a missing file with a data: URL
+    // still on the attachment re-migrates (cache_file renewed, url
+    // cleared).
+    use super::{migrate_attachment_to_cache, GroupMediaAttachment};
+    let dir = std::env::temp_dir().join("stack-v0531-migrate-stale-data");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut att = GroupMediaAttachment {
+      kind: "image".to_string(),
+      url: "data:image/png;base64,eA==".to_string(),
+      mime_type: Some("image/png".to_string()),
+      name: Some("a.png".to_string()),
+      cache_file: Some("deadbeef00000000-a.png".to_string()),
+      origin_url: None,
+    };
+    assert!(migrate_attachment_to_cache(&dir, &mut att));
+    let file = att.cache_file.clone().expect("rebuilt cache_file");
+    assert!(dir.join(&file).is_file());
+    assert!(att.url.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
   }
 }

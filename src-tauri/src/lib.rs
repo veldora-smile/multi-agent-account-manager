@@ -2239,6 +2239,33 @@ async fn materialize_media_attachment(
   })
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairMediaResult {
+  /// "ok" | "failed" | "gone" — see SessionManager::repair_media_attachment.
+  status: String,
+  cache_file: Option<String>,
+}
+
+// Stack v0.5.31: rebuild a media cache file that the OS or the user
+// wiped (frontend retry button on a failed image/video).
+#[tauri::command]
+async fn repair_media_attachment(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  group_id: String,
+  msg_id: String,
+  media_index: usize,
+) -> Result<RepairMediaResult, String> {
+  let (status, cache_file) = mgr
+    .repair_media_attachment(&app, &group_id, &msg_id, media_index)
+    .await;
+  Ok(RepairMediaResult {
+    status: status.to_string(),
+    cache_file,
+  })
+}
+
 // Stack v0.5.27 (V9): the A3 store-load-failed flag (0.5.26 backend) as
 // frontend-readable commands so the Me banner can offer
 // recover/discard. "Pulihkan" only unblocks saves; the .bak was
@@ -2693,6 +2720,7 @@ pub fn run() {
       open_media_file,
       share_text_file,
       materialize_media_attachment,
+      repair_media_attachment,
       store_load_failed,
       clear_store_load_failed,
       export_sync_bundle,

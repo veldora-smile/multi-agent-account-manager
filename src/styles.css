@@ -803,6 +803,22 @@ body,
   cursor: pointer;
 }
 
+/* Stack v0.5.31: media whose cache file is gone for good — an honest,
+   non-interactive placeholder (no retry button that can only fail). */
+.group-media-lost {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  border: 1px dashed var(--border-strong);
+  background: var(--stage-bg);
+  color: var(--text-sub);
+  font-size: 13px;
+  text-align: center;
+}
+
 /* Stack v0.5.27 (V1): lazy video poster — the only thing rendered when
    a group opens. No <video> element exists until the poster is tapped,
    so a failed video can never be decoded again by a re-render. */

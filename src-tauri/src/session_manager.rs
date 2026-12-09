@@ -12582,6 +12582,7 @@ impl SessionManager {
           mime_type: Some(att.mime_type.clone()),
           name: Some(att.name.clone()),
           cache_file: None,
+          origin_url: None,
         });
       } else {
         user_media.push(GroupMediaAttachment {
@@ -12590,6 +12591,7 @@ impl SessionManager {
           mime_type: Some(att.mime_type.clone()),
           name: Some(att.name.clone()),
           cache_file: None,
+          origin_url: None,
         });
       }
     }
@@ -28588,6 +28590,14 @@ impl SessionManager {
       if self.media_cache_dir().join(&f).is_file() {
         return (true, f);
       }
+      if !att.url.starts_with("data:") {
+        // Stack v0.5.31: nothing to rebuild from here — keep the name
+        // (repair_media_attachment / the placeholder key off it).
+        crate::diag_log::diag_log(&format!(
+          "[muse-media] materialize: cache file missing, no data: URL to rebuild from, kept for repair (msg_id={msg_id} index={media_index} file={f})"
+        ));
+        return (false, String::new());
+      }
       crate::diag_log::diag_log(&format!(
         "[muse-media] materialize: stale cache_file, file missing on disk, clearing and re-migrating (msg_id={msg_id} index={media_index} file={f})"
       ));
@@ -28614,6 +28624,153 @@ impl SessionManager {
       self.mark_store_dirty();
     }
     (true, f)
+  }
+
+  /// Stack v0.5.31: rebuild a media cache file that went missing (the
+  /// system "Clear cache", Android cache eviction). Returns
+  /// (status, cache_file):
+  ///   "ok"     — the file is on disk (it was, or it was just rebuilt)
+  ///   "failed" — an origin exists but the download failed; a retry
+  ///              later may work
+  ///   "gone"   — nothing to rebuild from: no origin, or the origin is
+  ///              a daemon ref / Muse media URL that only a live
+  ///              /fs/raw Noise connection can fetch (this path holds
+  ///              none; direct HTTP PROVEN-fails for those, see
+  ///              resolve_group_media_attachments). The frontend shows
+  ///              an honest "ask the member to resend" placeholder.
+  pub async fn repair_media_attachment(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    media_index: usize,
+  ) -> (&'static str, Option<String>) {
+    let media_dir = self.media_cache_dir();
+    // Copy out what is needed, then release the lock before any await
+    // on the network.
+    let (cache_file, origin, url, kind, name, sender) = {
+      let locked = self.inner.lock().await;
+      let Some(msg) = locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+      else {
+        return ("gone", None);
+      };
+      let Some(att) = msg.media.get(media_index) else {
+        return ("gone", None);
+      };
+      (
+        att.cache_file.clone(),
+        att.origin_url.clone(),
+        att.url.clone(),
+        att.kind.clone(),
+        att.name.clone(),
+        msg.sender.clone(),
+      )
+    };
+    if let Some(f) = cache_file.as_ref() {
+      if media_dir.join(f).is_file() {
+        return ("ok", Some(f.clone()));
+      }
+    }
+    // A data: URL still on the attachment: the legacy path rebuilds it.
+    if url.starts_with("data:") {
+      let (ok, f) = self
+        .materialize_media_attachment(group_id, msg_id, media_index)
+        .await;
+      return if ok { ("ok", Some(f)) } else { ("gone", None) };
+    }
+    let origin = origin.or_else(|| {
+      if url.starts_with("http://") || url.starts_with("https://") {
+        Some(url.clone())
+      } else {
+        None
+      }
+    });
+    let Some(origin) = origin else {
+      crate::diag_log::diag_log(&format!(
+        "[muse-media] repair: no origin to rebuild from (msg_id={msg_id} index={media_index} kind={kind})"
+      ));
+      return ("gone", None);
+    };
+    let direct_http = (origin.starts_with("http://") || origin.starts_with("https://"))
+      && !crate::protocol_client::muse_is_daemon_ref_str(&origin)
+      && crate::protocol_muse::muse_media_url_daemon_rel(&origin).is_none();
+    if !direct_http {
+      crate::diag_log::diag_log(&format!(
+        "[muse-media] repair: origin needs /fs/raw, no Noise connection on this path (msg_id={msg_id} index={media_index} origin={origin})"
+      ));
+      return ("gone", None);
+    }
+    let Some(sender) = sender else {
+      return ("gone", None);
+    };
+    let (client, cookie) = self.group_media_fetch_context(app, &sender).await;
+    let Some(client) = client else {
+      return ("failed", None);
+    };
+    let (fallback_mime, cap) = if kind == "video" {
+      ("video/mp4", crate::protocol_muse::MUSE_DAEMON_DOWNLOAD_MAX_BYTES)
+    } else if kind == "image" {
+      ("image/png", 16 * 1024 * 1024)
+    } else {
+      ("application/octet-stream", 16 * 1024 * 1024)
+    };
+    let Some(fetched) =
+      crate::protocol_client::fetch_media_bytes(&client, &cookie, &origin, fallback_mime, cap)
+        .await
+    else {
+      crate::diag_log::diag_log(&format!(
+        "[muse-media] repair: re-download failed (msg_id={msg_id} index={media_index} origin={origin})"
+      ));
+      return ("failed", None);
+    };
+    let file_name = name.unwrap_or_else(|| "file".to_string());
+    let Some(new_file) = crate::storage::cache_media_bytes(&media_dir, &fetched.bytes, &file_name)
+    else {
+      return ("failed", None);
+    };
+    // Point the attachment at the rebuilt file. The name is a content
+    // hash, so it normally equals the old one (no snapshot needed);
+    // when the server now returns different bytes it differs and the
+    // frontend must be told.
+    let changed = cache_file.as_deref() != Some(new_file.as_str());
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let Some(att) = locked
+        .store
+        .group_chats
+        .iter_mut()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.messages.iter_mut().find(|m| m.id == msg_id))
+        .and_then(|m| m.media.get_mut(media_index))
+      else {
+        return ("failed", None);
+      };
+      att.cache_file = Some(new_file.clone());
+      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+        crate::diag_log::diag_log(&format!(
+          "[muse-media] repair: save failed (cache file {new_file} still usable this run): {err}"
+        ));
+      } else {
+        self.mark_store_dirty();
+      }
+      if changed {
+        Some(Self::snapshot_from_locked(&locked))
+      } else {
+        None
+      }
+    };
+    if let Some(snap) = snap {
+      self.emit_snapshot(app, &snap);
+    }
+    crate::diag_log::diag_log(&format!(
+      "[muse-media] repair: rebuilt cache file {new_file} from origin (msg_id={msg_id} index={media_index})"
+    ));
+    ("ok", Some(new_file))
   }
 
   async fn update_group_message_media(
@@ -28777,6 +28934,7 @@ impl SessionManager {
           mime_type: None,
           name: None,
           cache_file: None,
+          origin_url: None,
         });
       }
     }
@@ -28928,6 +29086,12 @@ impl SessionManager {
             )
             .await
             {
+              // Stack v0.5.31: remember the origin before the data:
+              // URL overwrites it (the cache migration below clears
+              // url entirely), so a wiped cache file can be rebuilt.
+              if item.origin_url.is_none() {
+                item.origin_url = Some(item.url.clone());
+              }
               item.url = data_url;
             }
           }

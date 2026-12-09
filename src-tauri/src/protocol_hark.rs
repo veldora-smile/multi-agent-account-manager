@@ -1317,6 +1317,7 @@ async fn poll_hark_reply(
               mime_type: mime,
               name,
               cache_file: None,
+              origin_url: None,
             });
           }
           return ProtocolOutcome::Ok(ProtocolReply {
