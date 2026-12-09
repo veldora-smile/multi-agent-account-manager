@@ -28078,6 +28078,45 @@ impl SessionManager {
     if a.kind != b.kind {
       return false;
     }
+    // Stack v0.5.30 (D1): content-hash identity, same rule as
+    // muse_attachment_is_duplicate in protocol_muse.rs — the SHA-256
+    // first-16-hex of media_cache_file_name, i.e. the cache_file
+    // first segment, or the hash of a data: URL decoded payload.
+    // This is what lets a cached item meet its not-yet-cached twin
+    // (same bytes, different name or MIME spelling) in the sweep
+    // retain and the resolve V7 dedup. Empty payloads hash nothing.
+    // Re-encoded bytes hash differently and are NOT caught.
+    {
+      use sha2::{Digest, Sha256};
+      let content_hash = |item: &crate::storage::GroupMediaAttachment| -> Option<String> {
+        if let Some(cf) = item.cache_file.as_deref() {
+          let prefix = cf.split('-').next().unwrap_or("");
+          if prefix.len() == 16 && prefix.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(prefix.to_string());
+          }
+          return None;
+        }
+        let payload = item.url.strip_prefix("data:")?.split(',').nth(1)?;
+        if payload.is_empty() {
+          return None;
+        }
+        use base64::Engine;
+        let bytes = base64::engine::general_purpose::STANDARD
+          .decode(payload)
+          .ok()?;
+        if bytes.is_empty() {
+          return None;
+        }
+        let mut hasher = Sha256::new();
+        hasher.update(&bytes);
+        Some(format!("{:x}", hasher.finalize())[..16].to_string())
+      };
+      if let (Some(ah), Some(bh)) = (content_hash(a), content_hash(b)) {
+        if ah == bh {
+          return true;
+        }
+      }
+    }
     let (Some(an), Some(bn)) = (Self::media_item_filename(a), Self::media_item_filename(b))
     else {
       return false;

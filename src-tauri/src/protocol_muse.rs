@@ -3789,8 +3789,67 @@ fn muse_attachment_is_duplicate(
   url: &str,
   name: Option<&str>,
 ) -> bool {
+  // Stack v0.5.30 (D1): inside the fn so the harness extraction
+  // carries it (the file-top import does not travel with it).
+  use sha2::{Digest, Sha256};
   if out.iter().any(|e| e.url == url) {
     return true;
+  }
+  // Stack v0.5.30 (D1): content-hash identity. The same bytes under
+  // a different MIME spelling arrive as different data: URLs, and
+  // the same bytes under a different name get a different cache_file
+  // (media_cache_file_name appends the name), so neither the exact
+  // URL check above nor the name key below catches them. The hash is
+  // the SHA-256 first-16-hex of media_cache_file_name: the cache_file
+  // first segment, or the hash of a data: URL decoded payload. Empty
+  // payloads hash nothing: two different empty files must not merge.
+  // Re-encoded bytes hash differently and are NOT caught; see the
+  // v0.5.30 build report. Runs before the rel/name early return, so
+  // a nameless data: URL still dedups by content.
+  let content_hash = |u: &str, cache_file: Option<&str>| -> Option<String> {
+    if let Some(cf) = cache_file {
+      let prefix = cf.split('-').next().unwrap_or("");
+      if prefix.len() == 16 && prefix.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Some(prefix.to_string());
+      }
+      return None;
+    }
+    let payload = u.strip_prefix("data:")?.split(',').nth(1)?;
+    if payload.is_empty() {
+      return None;
+    }
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::STANDARD
+      .decode(payload)
+      .ok()?;
+    if bytes.is_empty() {
+      return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Some(format!("{:x}", hasher.finalize())[..16].to_string())
+  };
+  let data_payload_len = |u: &str| -> Option<usize> {
+    u.strip_prefix("data:")?.split(',').nth(1).map(|p| p.len())
+  };
+  if let Some(candidate_hash) = content_hash(url, None) {
+    let candidate_len = data_payload_len(url);
+    for e in out {
+      if e.kind != kind {
+        continue;
+      }
+      // Two data: URLs with different payload lengths cannot hold
+      // the same bytes; skip the decode and hash for those pairs.
+      if let (Some(cl), Some(el)) = (candidate_len, data_payload_len(&e.url)) {
+        if cl != el {
+          continue;
+        }
+      }
+      if content_hash(&e.url, e.cache_file.as_deref()).as_deref() == Some(candidate_hash.as_str())
+      {
+        return true;
+      }
+    }
   }
   let (rel_key, name_key) = muse_attachment_media_keys(kind, url, name);
   if rel_key.is_none() && name_key.is_none() {
