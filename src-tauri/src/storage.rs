@@ -2295,7 +2295,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
                 // generations). Sending/Streaming keep the old
                 // message: their generation really was cut off.
                 if raw_status == GroupReplyStatus::Queued {
-                  error.get_or_insert_with(|| "Belum sempat dikirim sebelum aplikasi ditutup — coba Retry".to_string());
+                  error.get_or_insert_with(|| "__STACK_ERR_NOT_DISPATCHED__".to_string());
                 } else {
                   error.get_or_insert_with(|| "The previous generation didn't finish before the app closed".to_string());
                 }
@@ -2792,7 +2792,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
           // group-chat site above) — honest message, not "the
           // previous generation didn't finish".
           if msg.status == GroupReplyStatus::Queued {
-            msg.error.get_or_insert_with(|| "Belum sempat dikirim sebelum aplikasi ditutup — coba Retry".to_string());
+            msg.error.get_or_insert_with(|| "__STACK_ERR_NOT_DISPATCHED__".to_string());
           } else {
             msg.error.get_or_insert_with(|| "The previous generation didn't finish before the app closed".to_string());
           }
@@ -2823,7 +2823,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             // group-chat site above) — honest message, not "the
             // previous generation didn't finish".
             if msg.status == GroupReplyStatus::Queued {
-              msg.error.get_or_insert_with(|| "Belum sempat dikirim sebelum aplikasi ditutup — coba Retry".to_string());
+              msg.error.get_or_insert_with(|| "__STACK_ERR_NOT_DISPATCHED__".to_string());
             } else {
               msg.error.get_or_insert_with(|| "The previous generation didn't finish before the app closed".to_string());
             }

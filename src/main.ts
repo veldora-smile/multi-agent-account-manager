@@ -11493,6 +11493,11 @@ function localizeGroupError(err: string): string {
   if (e === "__STACK_ERR_STAGE_TIMEOUT__") {
     return t("该阶段回复超时，已跳过");
   }
+  // Stack v0.5.33 (R2): Queued-at-restart is "never dispatched", not a
+  // cut-off generation — localized through the locale table.
+  if (e === "__STACK_ERR_NOT_DISPATCHED__") {
+    return t("尚未发送，应用在发送前已关闭 — 请重试");
+  }
   // Stack v0.5.8: safety net for Chinese errors stored by older builds (or
   // from a path the Rust table missed) — exact-match only, then raw passthrough.
   if (KNOWN_CHINESE_GROUP_ERRORS.has(e)) {

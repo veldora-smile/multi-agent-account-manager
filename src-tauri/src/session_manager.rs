@@ -42,6 +42,13 @@ pub const APP_TITLE: &str = "Stack";
 const MAX_GROUP_MEMBERS: usize = 30;
 const REVIEW_INLINE_CHAR_LIMIT: usize = 1200;
 const REVIEW_FALLBACK_CHAR_LIMIT: usize = 4500;
+
+/// Stack v0.5.33 (R2): dependency/artifact material is a work product, not
+/// review prose — the 4500-char cap truncated code and the member "saw only
+/// the beginning" (HP 2026-12-09). Up to 12k chars ride inline; longer
+/// material rides as the attachment with a 12k inline fallback.
+const ARTIFACT_INLINE_CHAR_LIMIT: usize = 12_000;
+const ARTIFACT_FALLBACK_CHAR_LIMIT: usize = 12_000;
 /// Stack v0.5.28 (S1): max subtasks per plan — raised from 6. A plan
 /// with more lines than this still drops the excess, but the drop is
 /// reported to the user as a notice (see plan_dropped_lines), never
@@ -23743,6 +23750,17 @@ impl SessionManager {
                     reply_to_msg_id: reply_to_msg_id.clone(),
                     attachments: attachments.clone(),
                   });
+                if let Some(q) = locked.group_round_queue.get(&group_id) {
+                  crate::diag_log::diag_log(&format!(
+                    "[muse-round] queued send group={group_id} round={} queued={}",
+                    locked
+                      .group_round_active
+                      .get(&group_id)
+                      .map(|(uid, _)| uid.clone())
+                      .unwrap_or_default(),
+                    q.len()
+                  ));
+                }
                 locked.notice = Some(
                   "Ronde sebelumnya masih jalan — pesanmu antre dan akan dikirim setelah ronde ini selesai."
                     .to_string(),
@@ -24660,7 +24678,13 @@ impl SessionManager {
             let full_dep =
               GroupPromptStrings::fill(&dependency_results_fmt, &lines.join("\n"));
             let (inline_dep, att_full) =
-              Self::split_text_for_attachment(&full_dep, REVIEW_INLINE_CHAR_LIMIT, REVIEW_FALLBACK_CHAR_LIMIT);
+              Self::split_text_for_attachment(&full_dep, ARTIFACT_INLINE_CHAR_LIMIT, ARTIFACT_FALLBACK_CHAR_LIMIT);
+            crate::diag_log::diag_log(&format!(
+              "[muse-round] dependency injected group={gid} refs={} chars={} attach={}",
+              dep_indices.len(),
+              full_dep.chars().count(),
+              att_full.is_some()
+            ));
             match att_full {
               None => (
                 format!("{subtask_prompt}\n\n{inline_dep}"),
@@ -24828,7 +24852,12 @@ impl SessionManager {
           let full =
             GroupPromptStrings::fill(&subtask_results_fmt, &lines.join("\n"));
           let (inline_full, att_full) =
-            Self::split_text_for_attachment(&full, REVIEW_INLINE_CHAR_LIMIT, REVIEW_FALLBACK_CHAR_LIMIT);
+            Self::split_text_for_attachment(&full, ARTIFACT_INLINE_CHAR_LIMIT, ARTIFACT_FALLBACK_CHAR_LIMIT);
+          crate::diag_log::diag_log(&format!(
+            "[muse-round] summary input group={gid} chars={} attach={}",
+            full.chars().count(),
+            att_full.is_some()
+          ));
           match att_full {
             None => (format!("{subtask_prompt}\n\n{inline_full}"), None, None),
             Some(full_text) => {
@@ -24922,6 +24951,12 @@ impl SessionManager {
     hop_depth: u8,
     auto_channel: Option<&ProviderId>,
   ) -> Option<(AccountKey, String)> {
+    // Stack v0.5.33 (R2): spawn/return trace — a turn that hung after its
+    // reply landed used to leave no line naming the member.
+    crate::diag_log::diag_log(&format!(
+      "[muse-turn] turn start group={group_id} member={} msg_id={msg_id} hop={hop_depth}",
+      member_key.uuid
+    ));
     if let Some(reply) = self
       .run_group_member_turn(
         app,
@@ -24943,6 +24978,10 @@ impl SessionManager {
         member_key.clone(),
       );
       locked.account_cooldown_until_ms.remove(member_key);
+      crate::diag_log::diag_log(&format!(
+        "[muse-turn] turn done group={group_id} member={} msg_id={msg_id} ok=true",
+        member_key.uuid
+      ));
       return Some((member_key.clone(), reply));
     }
 
@@ -25048,6 +25087,10 @@ impl SessionManager {
           next_key.clone(),
         );
         locked.account_cooldown_until_ms.remove(&next_key);
+        crate::diag_log::diag_log(&format!(
+          "[muse-turn] turn done group={group_id} member={} msg_id={msg_id} ok=true (failover)",
+          next_key.uuid
+        ));
         return Some((next_key, reply));
       } else {
         let mut locked = self.inner.lock().await;
@@ -25057,6 +25100,10 @@ impl SessionManager {
       }
     }
 
+    crate::diag_log::diag_log(&format!(
+      "[muse-turn] turn done group={group_id} member={} msg_id={msg_id} ok=false",
+      member_key.uuid
+    ));
     None
   }
 
@@ -27136,13 +27183,17 @@ impl SessionManager {
         GroupPromptStrings::fill2(prompts.group_ctx_fmt, &group.name, &member_list)
       );
       // Stack v0.5.11 (item 7): name the leader in the group context,
-      // so every member knows who splits the tasks.
-      if let Some(leader_key) = &group.leader {
-        if let Some(alias) = Self::resolve_member_alias_locked(&locked, leader_key) {
-          ctx.push_str(&format!(
-            " {}",
-            GroupPromptStrings::fill(prompts.leader_ctx_fmt, &alias)
-          ));
+      // so every member knows who splits the tasks. Stack v0.5.33 (R2):
+      // NOT in Parallel — that mode's own text says the leader has no
+      // influence, and the old unconditional line contradicted it.
+      if group.workflow_mode != GroupWorkflowMode::Parallel {
+        if let Some(leader_key) = &group.leader {
+          if let Some(alias) = Self::resolve_member_alias_locked(&locked, leader_key) {
+            ctx.push_str(&format!(
+              " {}",
+              GroupPromptStrings::fill(prompts.leader_ctx_fmt, &alias)
+            ));
+          }
         }
       }
       ctx
@@ -27248,6 +27299,26 @@ impl SessionManager {
       let legacy_binding = (!was_sent || old_hash == 0) && has_prior_turns;
       let is_first = (!was_sent || old_hash == 0) && !legacy_binding;
       side_ctx_is_first = is_first;
+      // Stack v0.5.33 (R2): fixed per-turn header — group + mode + leader on
+      // the first message AND every refresh. The memory instruction is model
+      // behaviour the app cannot verify; this line is the mechanical guard
+      // against carrying another group's context (Q9).
+      let mode_name = match group.workflow_mode {
+        GroupWorkflowMode::Parallel => prompts.side_ctx_mode_name_parallel,
+        GroupWorkflowMode::Review => prompts.side_ctx_mode_name_review,
+        GroupWorkflowMode::A2aRelay => prompts.side_ctx_mode_name_relay,
+      };
+      let leader_header = group
+        .leader
+        .as_ref()
+        .and_then(|lk| Self::resolve_member_alias_locked(&locked, lk))
+        .unwrap_or_else(|| prompts.side_ctx_no_leader.to_string());
+      let group_key_line = GroupPromptStrings::fill3(
+        prompts.group_key_line_fmt,
+        &group.name,
+        mode_name,
+        &leader_header,
+      );
       // Change notifications, diffed from the stored snapshot.
       let notif_lines = Self::group_context_notif_lines(
         prompts,
@@ -27318,17 +27389,9 @@ impl SessionManager {
           .as_ref()
           .and_then(|lk| Self::resolve_member_alias_locked(&locked, lk))
           .unwrap_or_else(|| prompts.side_ctx_no_leader.to_string());
-        let active_mode_text = match group.workflow_mode {
-          GroupWorkflowMode::Parallel => {
-            GroupPromptStrings::fill(prompts.side_ctx_mode_parallel_fmt, "")
-          }
-          GroupWorkflowMode::Review => {
-            GroupPromptStrings::fill(prompts.side_ctx_mode_review_fmt, "")
-          }
-          GroupWorkflowMode::A2aRelay => {
-            GroupPromptStrings::fill(prompts.side_ctx_mode_relay_fmt, "")
-          }
-        };
+        // Stack v0.5.33 (R2): the active mode text was already sent in the
+        // three-mode list above; the memory line carries the short name only.
+        let active_mode_text = mode_name.to_string();
         let memory_section = GroupPromptStrings::fill5(
           prompts.side_ctx_memory_fmt,
           &group.name,
@@ -27362,7 +27425,7 @@ impl SessionManager {
             notif_lines.join("\n")
           ));
         }
-        side_ctx_section = full;
+        side_ctx_section = format!("{group_key_line}\n\n{full}");
       } else {
         // REFRESH: one line per member with their latest answer.
         // Stack v0.5.29 (F4b): in Relay mode the refresh is scoped to
@@ -27409,7 +27472,11 @@ impl SessionManager {
           }
           refresh.push_str(prompts.side_ctx_notif_legacy);
         }
-        side_ctx_section = refresh;
+        side_ctx_section = if refresh.is_empty() {
+          group_key_line
+        } else {
+          format!("{group_key_line}\n\n{refresh}")
+        };
       }
       // Stack v0.5.18 (F1): record WHAT was built (hash/snapshot) but
       // do NOT mark the context sent here — that was mark-before-send:
@@ -29610,7 +29677,15 @@ impl SessionManager {
     let inlined_stage = match attachment {
       Some(att) => {
         if let Some(fb) = fallback_stage_instruction.filter(|s| !s.trim().is_empty()) {
-          Some(fb.to_string())
+          let att_chars = att.content.chars().count();
+          crate::diag_log::diag_log(&format!(
+            "[muse-round] artifact fallback group={group_id} file={} chars={} (attachment is authoritative)",
+            att.filename, att_chars
+          ));
+          Some(format!(
+            "[Attachment `{}` holds {} chars — read that file first; the text below is only a fallback and does not replace it.]\n\n{}",
+            att.filename, att_chars, fb
+          ))
         } else {
           let clipped: String = att.content.trim().chars().take(6000).collect();
           let header = stage_instruction.unwrap_or(crate::ui_strings::tr_static("请完整阅读以下附加资料并给出回答："));
@@ -30774,6 +30849,10 @@ impl SessionManager {
     // waited on, so the user gets a Retry instead of a frozen queue
     // pill. The in-flight turn is untouched — only this queued job
     // gives up.
+    crate::diag_log::diag_log(&format!(
+      "[muse-turn] member lock wait group={group_id} member={} msg_id={msg_id}",
+      member_key.uuid
+    ));
     let _member_guard = match tokio::time::timeout(
       std::time::Duration::from_secs(660),
       member_lock.lock_owned(),
@@ -32125,13 +32204,29 @@ impl SessionManager {
         out.push(i);
       }
     }
-    if out.is_empty() {
-      let reviewish = ["review", "tinjau", "periksa", "cek", "lanjut", "cross"]
-        .iter()
-        .any(|k| lower.contains(k));
-      if reviewish {
-        out = (0..prior_aliases.len()).collect();
-      }
+    // Stack v0.5.33 (R2): a test/verify subtask that names nobody still
+    // needs the work product it is supposed to test — the proven HP miss
+    // was "uji bot final", which matched neither an alias nor the old
+    // review-only keyword list, so the reviewer tested without the bot.
+    let reviewish = [
+      "review", "tinjau", "periksa", "cek", "lanjut", "cross", "uji", "test",
+      "verifikasi", "validasi", "repro", "eksekusi", "jalankan",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    if reviewish && out.is_empty() {
+      out = (0..prior_aliases.len()).collect();
+    }
+    // An artifact/task that names the work product also needs its producer's
+    // result, even when the owner alias is not written (planner = index 0).
+    let artifactish = [
+      "artefak", "artifact", "kode", "code", "bot", "dokumen", "document",
+      "config", "konfigurasi",
+    ]
+    .iter()
+    .any(|k| lower.contains(k));
+    if artifactish && !prior_aliases.is_empty() && !out.contains(&0) {
+      out.insert(0, 0);
     }
     out
   }
@@ -33486,12 +33581,24 @@ impl SessionManager {
         .unwrap_or(false);
       if matches {
         locked.group_round_active.remove(group_id);
+      } else if locked.group_round_active.contains_key(group_id) {
+        // Stack v0.5.33 (R2): a newer round owns the lock — never drain its
+        // queue from this stale pipeline. The owning round drains on exit;
+        // the old pipeline just finishes its task.
+        crate::diag_log::diag_log(&format!(
+          "[muse-round] skip drain group={group_id} round={round_user_msg_id} (lock belongs to another round)"
+        ));
+        return;
       }
       if locked.group_round_queue.get(group_id).is_none_or(|q| q.is_empty()) {
         return;
       }
       locked.group_round_queue.get_mut(group_id).map(std::mem::take).unwrap_or_default()
     };
+    crate::diag_log::diag_log(&format!(
+      "[muse-round] drain start group={group_id} sends={}",
+      queued.len()
+    ));
     for send in queued {
       let res = self
         .send_group_message(
@@ -33720,6 +33827,12 @@ impl SessionManager {
     frozen_mode: Option<GroupWorkflowMode>,
   ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
+    // Stack v0.5.33 (R2): relay hop dispatch line — a chain that stopped
+    // early used to leave no trace in the Diagnosis log.
+    crate::diag_log::diag_log(&format!(
+      "[muse-relay] hop dispatch group={group_id} member={} msg_id={msg_id} hop={hop_depth} moderator={is_moderator} closing={is_closing}",
+      member_key.uuid
+    ));
     // Stack v0.5.28 (B1): freeze leader + mode once, at chain
     // creation (hop_depth 0 resolves live; later hops inherit).
     let (frozen_mode, frozen_leader) = {
@@ -33905,6 +34018,12 @@ impl SessionManager {
       }
       return;
     };
+
+    crate::diag_log::diag_log(&format!(
+      "[muse-relay] hop done group={group_id} member={} hop={hop_depth} chars={}",
+      actual_key.uuid,
+      reply_text.chars().count()
+    ));
 
     // Stack v0.5.27 (V6, option b): the closing turn never continues
     // the chain, even when its reply @mentions someone — it is the
@@ -34335,10 +34454,11 @@ impl SessionManager {
   /// Stack v0.5.27 (V6, option b): spawn the ONE closing turn for a
   /// relay chain that ended. The leader gets a closing prompt
   /// (summary + next steps, no @mentions) and the placeholder's stage
-  /// label carries the end reason for the UI. Returns false when the
-  /// closing turn cannot run (no leader, leader ineligible, leader
-  /// just spoke, workflow changed) — the chain then ends silently as
-  /// before. The closing hop counts against the moderator budget
+  /// label carries the end reason for the UI. Returns false only when the
+  /// closing turn cannot run (no leader, leader ineligible, workflow
+  /// changed); a leader who spoke last still closes the chain — the round
+  /// must never end without a summary (Stack v0.5.33 R2). The closing hop
+  /// counts against the moderator budget
   /// (max 2x/chain) but NOT against max_relay_hops: it is a summary,
   /// not a relay hop, and it never continues the chain.
   async fn try_spawn_relay_closing_turn(
@@ -34346,7 +34466,7 @@ impl SessionManager {
     app: &AppHandle,
     group_id: &str,
     user_msg_id: &str,
-    last_speaker: &AccountKey,
+    _last_speaker: &AccountKey,
     last_reply: &str,
     visited: &[AccountKey],
     hop_depth: u8,
@@ -34380,9 +34500,10 @@ impl SessionManager {
       else {
         return false;
       };
-      if leader_key == *last_speaker {
-        return false;
-      }
+      // Stack v0.5.33 (R2): a chain whose last speaker IS the leader still
+      // gets its closing turn — the closing is a separate summary turn and
+      // the member lock already serializes it. Suppressing it left the round
+      // with no summary at all (notice-only).
       let eligible = Self::relay_eligible_members_locked(&locked, g_idx);
       if !eligible.iter().any(|(k, _)| *k == leader_key) {
         return false;
