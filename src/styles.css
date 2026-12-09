@@ -10728,6 +10728,22 @@ body,
   animation: maam-drawer-in 0.18s ease-out;
 }
 
+/* Stack v0.5.30 (D9): the drawer could never scroll — it is a flex
+   column whose .group-settings-list cards are overflow: hidden with an
+   automatic minimum size of 0, and no drawer child had flex-shrink: 0,
+   so the cards SHRANK instead of the drawer overflowing (overflow-y:
+   auto never activated; member row 10 cut mid-glyph, "收起"/"Show
+   stages"/"Mute" clipped inside the shrunken cards). Every direct
+   child keeps its natural height now, so the drawer genuinely
+   overflows and scrolls. */
+.wx-mobile .wx-mob-group-tools-drawer > * {
+  flex-shrink: 0;
+}
+.wx-mobile .wx-mob-group-tools-drawer .group-settings-list {
+  flex-shrink: 0;
+  min-height: 0;
+}
+
 /* Stack v0.5.28 (S8): close button inside the full drawer — the drawer
    now covers the header (and its "..." toggle) while open, so closing
    needs an in-drawer control as well as the scrim edge tap. */

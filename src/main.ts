@@ -1661,6 +1661,11 @@ function resolveElementProviderId(el: HTMLElement | null, fallback: ProviderId):
   return (pid as ProviderId) || fallback;
 }
 let lastGroupListScroll = 0;
+/** Stack v0.5.30 (D9): saved scrollTop of the mobile group-settings
+ * drawer — secondary to the flex-shrink fix above; keeps the drawer
+ * from snapping back to the top when render() rebuilds #app. Reset to
+ * 0 while the drawer is closed so a fresh open starts at the top. */
+let mobileGroupDrawerScrollTop = 0;
 let shouldAnimateModal = false;
 /** Stack v0.5.25 (F10): ids of group messages already painted, so only
  * newly arrived bubbles play the entrance animation — render() rebuilds
@@ -5612,6 +5617,15 @@ function saveScrollPosition(): void {
   if (modalCardEl) {
     modalCardScrollTop = modalCardEl.scrollTop;
   }
+  // Stack v0.5.30 (D9): save the group-settings drawer's scrollTop
+  // (secondary to the flex-shrink fix); no drawer on screen means the
+  // next open starts at the top.
+  const groupDrawerEl = document.querySelector<HTMLElement>(".wx-mob-group-tools-drawer");
+  if (groupDrawerEl) {
+    mobileGroupDrawerScrollTop = groupDrawerEl.scrollTop;
+  } else {
+    mobileGroupDrawerScrollTop = 0;
+  }
 }
 
 function restoreScrollPosition(): void {
@@ -5650,6 +5664,11 @@ function restoreScrollPosition(): void {
     if (modalCardEl) {
       modalCardEl.scrollTop = modalCardScrollTop;
     }
+  }
+  // Stack v0.5.30 (D9): restore the group-settings drawer's scrollTop.
+  const groupDrawerEl = document.querySelector<HTMLElement>(".wx-mob-group-tools-drawer");
+  if (groupDrawerEl) {
+    groupDrawerEl.scrollTop = mobileGroupDrawerScrollTop;
   }
 }
 
