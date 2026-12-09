@@ -8412,7 +8412,11 @@ async fn extract_muse_media_from_parts(
                   .unwrap_or_else(|| "video.mp4".to_string())
               });
               let att =
-                muse_daemon_bytes_to_attachment(&bytes, detected_mime, vname, mime.clone());
+                muse_daemon_bytes_to_attachment(&bytes, detected_mime, vname, mime.clone(), None);
+              // Stack v0.5.31 (builder fix): ahli menambah argumen ke-5
+              // origin_url tapi lupa 2 call site ini — diisi None seperti
+              // cabang gambar di :8338 (attachment di sini sementara;
+              // hanya att.url + att.mime_type yang dipakai).
               mime = att.mime_type.clone();
               Some(att.url)
             }
@@ -8472,7 +8476,9 @@ async fn extract_muse_media_from_parts(
                 .unwrap_or_else(|| "file".to_string())
             });
             let att =
-              muse_daemon_bytes_to_attachment(&bytes, detected_mime, fname, mime.clone());
+              muse_daemon_bytes_to_attachment(&bytes, detected_mime, fname, mime.clone(), None);
+            // Stack v0.5.31 (builder fix): sama seperti di atas — argumen
+            // origin_url ke-5 dari ahli, diisi None (attachment sementara).
             mime = att.mime_type.clone();
             Some(att.url)
           }
