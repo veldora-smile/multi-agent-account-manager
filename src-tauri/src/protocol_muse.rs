@@ -3754,10 +3754,20 @@ fn muse_normalize_payload_media_entry(entry: &Value, default_kind: &str) -> Opti
 /// risk (F3 0.5.25) is closed for that case; the name key still
 /// merges twins where at least one side has no rel key. Pure, so the
 /// harness can test it.
-fn muse_attachment_media_keys(
+/// Stack v0.5.32 (F1): origin-aware media keys. A downloaded
+/// attachment's `url` is a data: URL — its rel path is gone from
+/// `url`, but the remote URL survives in `origin_url` (patch B /
+/// M1). Derive the rel key from the origin through the SAME daemon
+/// branch, so the E1 guard finally fires for downloaded media:
+/// different origin rel paths are different files even when the
+/// display name matches (Allen's 4 "gambar"). A plain http(s)
+/// origin with no daemon marker yields no rel key, exactly as
+/// before — only daemon refs carry file identity.
+fn muse_attachment_media_keys_with_origin(
   kind: &str,
   url: &str,
   name: Option<&str>,
+  origin_url: Option<&str>,
 ) -> (Option<String>, Option<String>) {
   let name_key = name
     .map(str::trim)
@@ -3772,10 +3782,30 @@ fn muse_attachment_media_keys(
     let rel_key = normalize_muse_daemon_rel_path(url).map(|rel| format!("{kind}:{rel}"));
     (rel_key, name_key)
   } else if url.starts_with("data:") {
-    (None, name_key)
+    let rel_key = origin_url.and_then(|o| {
+      if o.contains("sandbox://")
+        || o.contains("/fs/raw/")
+        || o.contains("/media/raw/")
+        || o.starts_with("workspace/")
+        || o.starts_with("/home/hatch/")
+      {
+        normalize_muse_daemon_rel_path(o).map(|rel| format!("{kind}:{rel}"))
+      } else {
+        None
+      }
+    });
+    (rel_key, name_key)
   } else {
     (None, None)
   }
+}
+
+fn muse_attachment_media_keys(
+  kind: &str,
+  url: &str,
+  name: Option<&str>,
+) -> (Option<String>, Option<String>) {
+  muse_attachment_media_keys_with_origin(kind, url, name, None)
 }
 
 /// Stack v0.5.25 (F3): is this attachment already in `out` — by
@@ -3785,11 +3815,19 @@ fn muse_attachment_media_keys(
 /// and the other did not (raw URL kept). Plain web links carry no
 /// identity, so only an exact URL matches them. Pure, so the
 /// harness can test it.
+///
+/// Stack v0.5.32 (F1): `origin_url` is the candidate's origin
+/// (where the bytes came from when `url` is a data: URL). The rel
+/// key is derived from (url OR origin_url) on BOTH sides — each
+/// existing entry's own `origin_url` is read too — so downloaded
+/// twins with different origin rel paths are no longer merged by
+/// display name alone.
 fn muse_attachment_is_duplicate(
   out: &[GroupMediaAttachment],
   kind: &str,
   url: &str,
   name: Option<&str>,
+  origin_url: Option<&str>,
 ) -> bool {
   // Stack v0.5.30 (D1): inside the fn so the harness extraction
   // carries it (the file-top import does not travel with it).
@@ -3853,12 +3891,18 @@ fn muse_attachment_is_duplicate(
       }
     }
   }
-  let (rel_key, name_key) = muse_attachment_media_keys(kind, url, name);
+  let (rel_key, name_key) =
+    muse_attachment_media_keys_with_origin(kind, url, name, origin_url);
   if rel_key.is_none() && name_key.is_none() {
     return false;
   }
   out.iter().any(|e| {
-    let (erel, ename) = muse_attachment_media_keys(&e.kind, &e.url, e.name.as_deref());
+    let (erel, ename) = muse_attachment_media_keys_with_origin(
+      &e.kind,
+      &e.url,
+      e.name.as_deref(),
+      e.origin_url.as_deref(),
+    );
     if rel_key.is_some() && erel == rel_key {
       return true;
     }
@@ -6460,7 +6504,7 @@ async fn poll_muse_side_chat_reply(
         // that already arrived as a downloaded part must not attach
         // again as a raw link.
         for item in extract_plain_url_media(&stream_state.reply_text) {
-          if !muse_attachment_is_duplicate(&media, &item.kind, &item.url, item.name.as_deref()) {
+          if !muse_attachment_is_duplicate(&media, &item.kind, &item.url, item.name.as_deref(), item.origin_url.as_deref()) {
             media.push(item);
           }
         }
@@ -6660,9 +6704,9 @@ async fn poll_muse_side_chat_reply(
         let (md_items, md_resolved) =
           muse_resolve_daemon_markdown_media(conn, md_raw).await;
         for item in md_items {
-          if !muse_attachment_is_duplicate(&bmedia, &item.kind, &item.url, item.name.as_deref())
+          if !muse_attachment_is_duplicate(&bmedia, &item.kind, &item.url, item.name.as_deref(), item.origin_url.as_deref())
             && !muse_attachment_is_duplicate(
-              &seen_media, &item.kind, &item.url, item.name.as_deref(),
+              &seen_media, &item.kind, &item.url, item.name.as_deref(), item.origin_url.as_deref(),
             )
           {
             bmedia.push(item);
@@ -6680,9 +6724,9 @@ async fn poll_muse_side_chat_reply(
         };
         // Plain URLs in THIS bubble's text become file links on it.
         for item in extract_plain_url_media(btext) {
-          if !muse_attachment_is_duplicate(&bmedia, &item.kind, &item.url, item.name.as_deref())
+          if !muse_attachment_is_duplicate(&bmedia, &item.kind, &item.url, item.name.as_deref(), item.origin_url.as_deref())
             && !muse_attachment_is_duplicate(
-              &seen_media, &item.kind, &item.url, item.name.as_deref(),
+              &seen_media, &item.kind, &item.url, item.name.as_deref(), item.origin_url.as_deref(),
             )
           {
             bmedia.push(item);
@@ -6694,7 +6738,7 @@ async fn poll_muse_side_chat_reply(
         // exact URL (the old retain let a downloaded twin and its
         // raw twin through as "render + link rusak" in one reply).
         bmedia.retain(|m| {
-          if muse_attachment_is_duplicate(&seen_media, &m.kind, &m.url, m.name.as_deref()) {
+          if muse_attachment_is_duplicate(&seen_media, &m.kind, &m.url, m.name.as_deref(), m.origin_url.as_deref()) {
             return false;
           }
           seen_media.push(m.clone());
@@ -6776,7 +6820,7 @@ async fn poll_muse_side_chat_reply(
     let (md_items, md_resolved) =
       muse_resolve_daemon_markdown_media(conn, md_raw).await;
     for item in md_items {
-      if !muse_attachment_is_duplicate(&media, &item.kind, &item.url, item.name.as_deref()) {
+      if !muse_attachment_is_duplicate(&media, &item.kind, &item.url, item.name.as_deref(), item.origin_url.as_deref()) {
         media.push(item);
       }
     }
@@ -6794,7 +6838,7 @@ async fn poll_muse_side_chat_reply(
       .chain(last_extra_texts.iter().map(|s| s.as_str()))
     {
       for item in extract_plain_url_media(text) {
-        if !muse_attachment_is_duplicate(&media, &item.kind, &item.url, item.name.as_deref()) {
+        if !muse_attachment_is_duplicate(&media, &item.kind, &item.url, item.name.as_deref(), item.origin_url.as_deref()) {
           media.push(item);
           plain_added += 1;
         }
@@ -7120,7 +7164,7 @@ pub async fn fetch_muse_side_chat_reply_once(
   let (md_items, md_resolved) =
     muse_resolve_daemon_markdown_media(&mut conn, md_raw).await;
   for item in md_items {
-    if !muse_attachment_is_duplicate(&media, &item.kind, &item.url, item.name.as_deref()) {
+    if !muse_attachment_is_duplicate(&media, &item.kind, &item.url, item.name.as_deref(), item.origin_url.as_deref()) {
       media.push(item);
     }
   }
@@ -7137,7 +7181,7 @@ pub async fn fetch_muse_side_chat_reply_once(
   let mut plain_added = 0usize;
   for text in std::iter::once(m.text.as_str()).chain(extra_texts.iter().map(|s| s.as_str())) {
     for item in extract_plain_url_media(text) {
-      if !muse_attachment_is_duplicate(&media, &item.kind, &item.url, item.name.as_deref()) {
+      if !muse_attachment_is_duplicate(&media, &item.kind, &item.url, item.name.as_deref(), item.origin_url.as_deref()) {
         media.push(item);
         plain_added += 1;
       }
@@ -7398,12 +7442,12 @@ async fn sweep_late_side_chat_media_with_conn(
     let (md_items, md_resolved) =
       muse_resolve_daemon_markdown_media(conn, md_raw).await;
     for item in md_items {
-      if !muse_attachment_is_duplicate(&media, &item.kind, &item.url, item.name.as_deref()) {
+      if !muse_attachment_is_duplicate(&media, &item.kind, &item.url, item.name.as_deref(), item.origin_url.as_deref()) {
         media.push(item);
       }
     }
     for item in extract_plain_url_media(text) {
-      if !muse_attachment_is_duplicate(&media, &item.kind, &item.url, item.name.as_deref()) {
+      if !muse_attachment_is_duplicate(&media, &item.kind, &item.url, item.name.as_deref(), item.origin_url.as_deref()) {
         media.push(item);
       }
     }
@@ -8167,7 +8211,7 @@ async fn extract_muse_media_from_parts(
           // Stack v0.5.25 (F3): dedup by file identity, not only by
           // exact URL — the same file can also arrive as a twin part
           // with a different URL spelling in this same call.
-          if !muse_attachment_is_duplicate(&out, kind, &data_url, Some(&name)) {
+          if !muse_attachment_is_duplicate(&out, kind, &data_url, Some(&name), Some(&daemon_path)) {
             out.push(GroupMediaAttachment {
               kind: kind.to_string(),
               url: data_url,
@@ -8250,7 +8294,7 @@ async fn extract_muse_media_from_parts(
           // Stack v0.5.25 (F3): dedup by file identity, not only by
           // exact URL — the same file can also arrive as a twin part
           // with a different URL spelling in this same call.
-          if !muse_attachment_is_duplicate(&out, &att.kind, &att.url, att.name.as_deref()) {
+          if !muse_attachment_is_duplicate(&out, &att.kind, &att.url, att.name.as_deref(), att.origin_url.as_deref()) {
             out.push(att);
           }
         }
@@ -8281,7 +8325,7 @@ async fn extract_muse_media_from_parts(
         // Stack v0.5.25 (F3): same identity guard as the media
         // branches (a plain link carries no file identity, so this
         // still reduces to the exact-URL check for it).
-        if !muse_attachment_is_duplicate(&out, &att.kind, &att.url, att.name.as_deref()) {
+        if !muse_attachment_is_duplicate(&out, &att.kind, &att.url, att.name.as_deref(), att.origin_url.as_deref()) {
           out.push(att);
         }
         continue;
@@ -8545,7 +8589,7 @@ async fn extract_muse_media_from_parts(
     } else {
       None
     };
-    if !muse_attachment_is_duplicate(&out, kind, &final_url, name.as_deref()) {
+    if !muse_attachment_is_duplicate(&out, kind, &final_url, name.as_deref(), origin_url.as_deref()) {
       out.push(GroupMediaAttachment {
         kind: kind.to_string(),
         url: final_url,
