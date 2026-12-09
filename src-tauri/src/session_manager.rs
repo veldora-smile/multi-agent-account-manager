@@ -31482,10 +31482,10 @@ impl SessionManager {
     // this round only) and for the first-ever round of a group.
     prev_final: Option<&(String, String)>,
     // Stack v0.5.28 (B11): the stages that FAILED in this round
-    // ("- alias (stage) gagal" lines). The Final (and the backup
-    // Final) gets them explicitly — "sebutkan bagian yang hilang"
-    // can only work when the Final knows what is missing. The draft
-    // gets none (nothing has failed yet when it runs).
+    // ("- alias (stage) gagal" lines). The Final gets them explicitly
+    // — "sebutkan bagian yang hilang" can only work when the Final
+    // knows what is missing. The draft gets none (nothing has failed
+    // yet when it runs).
     failed: &[String],
     pos: usize,
     plan_mode: bool,
@@ -32271,11 +32271,10 @@ impl SessionManager {
     let mut draft_pos: Option<usize> = None;
     let mut draft_planner_key: Option<AccountKey> = None;
     // Stack v0.5.28 (B11): stages that failed in this round, as
-    // "- alias (stage) gagal" lines for the Final / backup Final, and
-    // the position of the last stage that DID succeed (the backup
-    // Final runs there when the Final member fails).
+    // "- alias (stage) gagal" lines for the Final. (Stack v0.5.29
+    // F3: the backup Final that used to run on the last successful
+    // member is gone — one member, one role per round.)
     let mut failed_stages: Vec<String> = Vec::new();
-    let mut last_success_pos: Option<usize> = None;
     for pos in 0..last_non_final {
       let (_, member_key, msg_id, stage_label, auto_ch) = &jobs[pos];
       let (stage_inst, fallback_stage_inst, attachment) = Self::build_review_stage_args(
@@ -32315,7 +32314,6 @@ impl SessionManager {
         completed.push((msg_id.clone(), alias, reply_text));
         draft_pos = Some(pos);
         draft_planner_key = Some(actual_key);
-        last_success_pos = Some(pos);
         break;
       }
       // Draft candidate failed (timeout / suspended / error): its bubble
@@ -32401,7 +32399,6 @@ impl SessionManager {
             .unwrap_or_else(|| actual_key.uuid.chars().take(6).collect())
         };
         completed.push((msg_id.clone(), alias, reply_text));
-        last_success_pos = Some(pos);
       } else {
         let alias = {
           let locked = self.inner.lock().await;
@@ -32417,11 +32414,11 @@ impl SessionManager {
     // last successful draft/review already visible (item 11c).
     // Plan mode has no Final slot (final_pos is None above).
     // Stack v0.5.28 (B11): the Final gets the explicit failed-stages
-    // list, and when it fails a BACKUP Final runs once — the last
-    // member that succeeded synthesizes from the same completed
-    // work (its own new bubble, labelled Final). Only when that
-    // fails too does the round end without a synthesis (noticed at
-    // the end of the pipeline).
+    // list. When it fails there is NO backup Final turn (Stack
+    // v0.5.29 F3: one member, one role per round) — the round ends
+    // with the completed work visible, and the rotating summarizer
+    // (maybe_run_group_summary, below) or the no-synthesis notice at
+    // the end of the pipeline covers the missing synthesis.
     let mut final_done = false;
     if let Some(fpos) = final_pos {
       let (_, member_key, msg_id, stage_label, auto_ch) = &jobs[fpos];
@@ -32483,105 +32480,16 @@ impl SessionManager {
             .unwrap_or_else(|| member_key.uuid.chars().take(6).collect())
         };
         failed_stages.push(format!("- {alias} (final) gagal"));
-        // Backup Final: last successful member synthesizes once.
-        if let Some(bpos) = last_success_pos {
-          let (_, bkey, _, _, bauto) = &jobs[bpos];
-          let bkey = bkey.clone();
-          let bauto = bauto.clone();
-          let backup_msg_id = Uuid::new_v4().hyphenated().to_string();
-          let backup_label = prompts.stage_final.to_string();
-          let backup_alias = {
-            let locked = self.inner.lock().await;
-            Self::resolve_member_alias_locked(&locked, &bkey)
-              .unwrap_or_else(|| bkey.uuid.chars().take(6).collect())
-          };
-          let mut backup_created = false;
-          {
-            let mut locked = self.inner.lock().await;
-            if let Some(g) = locked
-              .store
-              .group_chats
-              .iter_mut()
-              .find(|g| g.id == group_id)
-            {
-              g.messages.push(GroupChatMessage {
-                id: backup_msg_id.clone(),
-                role: "assistant".to_string(),
-                sender: Some(bkey.clone()),
-                sender_name: backup_alias,
-                content: String::new(),
-                created_at_ms: now_ms(),
-                status: GroupReplyStatus::Queued,
-                targets: Vec::new(),
-                error: None,
-                stage_label: Some(backup_label),
-                hop_depth: 0,
-                auto_routed_channel: None,
-                media: Vec::new(),
-                attachments: Vec::new(),
-                pending_approval: None,
-                remote_id: None,
-                reply_to_msg_id: None,
-                reply_to_sender_name: String::new(),
-                reply_to_snippet: String::new(),
-              });
-              if save_store_atomic(&locked.store_path, &locked.store).is_ok() {
-                self.mark_store_dirty();
-                backup_created = true;
-              }
-            }
-          }
-          if backup_created {
-            let prev2: Vec<(String, String)> = completed
-              .iter()
-              .map(|(_, alias, text)| (alias.clone(), text.clone()))
-              .collect();
-            let (bstage, bfallback, battachment) = Self::build_review_stage_args(
-              prompts,
-              &bkey,
-              Some(prompts.stage_final),
-              false,
-              &prev2,
-              prev_final.as_ref(),
-              &failed_stages,
-              bpos,
-              false,
-              None,
-              None,
-            );
-            if let Some((actual_key, reply_text)) =
-              Self::run_review_stage_with_timeout(
-                Arc::clone(&self),
-                &app,
-                &group_id,
-                &bkey,
-                &backup_msg_id,
-                &user_msg_id,
-                &raw_user_content,
-                bstage,
-                bfallback,
-                battachment,
-                bauto.as_ref(),
-                round_has_large_attachment,
-              )
-              .await
-            {
-              let alias = {
-                let locked = self.inner.lock().await;
-                Self::resolve_member_alias_locked(&locked, &actual_key)
-                  .unwrap_or_else(|| actual_key.uuid.chars().take(6).collect())
-              };
-              {
-                let mut locked = self.inner.lock().await;
-                locked
-                  .review_last_final_draft
-                  .insert(group_id.clone(), (alias.clone(), reply_text.clone()));
-              }
-              completed.push((backup_msg_id.clone(), alias, reply_text));
-              final_done = true;
-            }
-          }
-        }
+        // Stack v0.5.29 (F3): NO backup Final. The old backup gave
+        // the last successful member a SECOND turn in the same round
+        // with the Final label (proven HP case: Amelia spoke as
+        // Cross-review and again as Final draft, and its prompt told
+        // her to "do your last part first" — a part she never had,
+        // so her Final bubble reported a missing part). One member,
+        // one role per round: when the Final member fails, the round
+        // ends with the completed work visible and the rotating
+        // summarizer (maybe_run_group_summary, below) or the B11
+        // no-synthesis notice covers the missing synthesis.
       }
     }
 
@@ -32646,10 +32554,10 @@ impl SessionManager {
     // no-ops for it.
     self.maybe_run_group_summary(&app, &group_id).await;
     // Stack v0.5.28 (B11): a round that ends with answers but no
-    // synthesis at all (Final failed + backup failed + no summary
-    // turn started) must SAY so — the user otherwise assumes a
-    // conclusion exists. The summary hook creates its placeholder
-    // synchronously, so checking right after the await is valid.
+    // synthesis at all (Final failed + no summary turn started) must
+    // SAY so — the user otherwise assumes a conclusion exists. The
+    // summary hook creates its placeholder synchronously, so checking
+    // right after the await is valid.
     if final_pos.is_some() && !final_done && !completed.is_empty() {
       let has_summary = {
         let locked = self.inner.lock().await;
