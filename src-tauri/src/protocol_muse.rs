@@ -9441,53 +9441,75 @@ pub async fn fetch_muse_pending_approval_with_snapshot_log(
   cookie_header: &str,
   account_tag: &str,
 ) -> Option<DirectApprovalRequest> {
+  // Stack v0.5.31 (R1): every line below is throttled (change or
+  // 5-min heartbeat per account+reason) — this fn runs every monitor
+  // sweep (2 s) per account, and the unthrottled snapshot line used
+  // to fill the shared 400-line Diagnosis ring in ~22 min, evicting
+  // every round/queue line.
+  const APPROVAL_LOG_HEARTBEAT_MS: u64 = 5 * 60 * 1000;
   if cookie_header.trim().is_empty() {
-    crate::diag_log::diag_log(&format!(
-      "[muse-approval] snapshot skipped: empty cookie account={account_tag}"
-    ));
+    crate::diag_log::diag_log_throttled(
+      &format!("approval-skip:{account_tag}:empty-cookie"),
+      &format!("[muse-approval] snapshot skipped: empty cookie account={account_tag}"),
+      APPROVAL_LOG_HEARTBEAT_MS,
+    );
     return None;
   }
   let client = match build_protocol_http_client(proxy_url, 25) {
     Ok(c) => c,
     Err(e) => {
-      crate::diag_log::diag_log(&format!(
-        "[muse-approval] snapshot skipped: client build failed account={account_tag} err={e}"
-      ));
+      crate::diag_log::diag_log_throttled(
+        &format!("approval-skip:{account_tag}:client-build"),
+        &format!("[muse-approval] snapshot skipped: client build failed account={account_tag} err={e}"),
+        APPROVAL_LOG_HEARTBEAT_MS,
+      );
       return None;
     }
   };
   let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => {
-      crate::diag_log::diag_log(&format!(
-        "[muse-approval] snapshot skipped: needs auth account={account_tag} ({m})"
-      ));
+      crate::diag_log::diag_log_throttled(
+        &format!("approval-skip:{account_tag}:needs-auth"),
+        &format!("[muse-approval] snapshot skipped: needs auth account={account_tag} ({m})"),
+        APPROVAL_LOG_HEARTBEAT_MS,
+      );
       return None;
     }
     ProtocolOutcome::FallbackWebView(m) => {
-      crate::diag_log::diag_log(&format!(
-        "[muse-approval] snapshot skipped: connect failed account={account_tag} ({m})"
-      ));
+      crate::diag_log::diag_log_throttled(
+        &format!("approval-skip:{account_tag}:connect-failed"),
+        &format!("[muse-approval] snapshot skipped: connect failed account={account_tag} ({m})"),
+        APPROVAL_LOG_HEARTBEAT_MS,
+      );
       return None;
     }
     ProtocolOutcome::NeedsApproval { .. } => {
-      crate::diag_log::diag_log(&format!(
-        "[muse-approval] snapshot skipped: needs approval account={account_tag}"
-      ));
+      crate::diag_log::diag_log_throttled(
+        &format!("approval-skip:{account_tag}:needs-approval"),
+        &format!("[muse-approval] snapshot skipped: needs approval account={account_tag}"),
+        APPROVAL_LOG_HEARTBEAT_MS,
+      );
       return None;
     }
   };
   let val = match conn.fetch_approvals_value().await {
     Ok(v) => v,
     Err(e) => {
-      crate::diag_log::diag_log(&format!(
-        "[muse-approval] GET /approvals failed account={account_tag} err={e}"
-      ));
+      crate::diag_log::diag_log_throttled(
+        &format!("approval-skip:{account_tag}:get-failed"),
+        &format!("[muse-approval] GET /approvals failed account={account_tag} err={e}"),
+        APPROVAL_LOG_HEARTBEAT_MS,
+      );
       return None;
     }
   };
   if let Some(line) = muse_approvals_snapshot_log_line(&val, account_tag) {
-    crate::diag_log::diag_log(&line);
+    crate::diag_log::diag_log_throttled(
+      &format!("approval-snapshot:{account_tag}"),
+      &line,
+      APPROVAL_LOG_HEARTBEAT_MS,
+    );
   }
   let ignored = HashSet::new();
   muse_first_pending_approval(&val, &ignored)

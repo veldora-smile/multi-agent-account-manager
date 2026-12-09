@@ -6301,6 +6301,23 @@ impl SessionManager {
       mgr_approval.run_approval_monitor_loop(&app_approval).await;
     });
 
+    // Stack v0.5.31 (R1): periodic stale-streaming watchdog — see
+    // reconcile_all_stale_streaming. Every 60 s, finalize replies
+    // whose turn ended without stamping a terminal state (the
+    // "Typing..." pill that survived the stuck 2026-12-09 Review).
+    // Age-gated 660 s inside, so live turns are untouched.
+    let mgr_watchdog = Arc::clone(self);
+    let app_watchdog = app.clone();
+    tauri::async_runtime::spawn(async move {
+      let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
+      loop {
+        interval.tick().await;
+        mgr_watchdog
+          .reconcile_all_stale_streaming(&app_watchdog)
+          .await;
+      }
+    });
+
     #[cfg(desktop)]
     {
       let mgr_reclaim = Arc::clone(self);
@@ -6484,7 +6501,11 @@ impl SessionManager {
     // (the monitor loop already gates on the flag, so this only fires
     // when it flips mid-sweep — previously a silent return).
     if !self.auto_approve.load(Ordering::SeqCst) {
-      crate::diag_log::diag_log("[muse-approval] monitor skipped: auto_approve off");
+      crate::diag_log::diag_log_throttled(
+        "approval-monitor-off",
+        "[muse-approval] monitor skipped: auto_approve off",
+        5 * 60 * 1000,
+      );
       return;
     }
     let keys = self.approval_monitor_candidates().await;
@@ -24584,11 +24605,35 @@ impl SessionManager {
         regular_items.push((target_key, msg_id, subtask_prompt, stage_inst, alias, subtask));
       }
     }
+    // Stack v0.5.31 (R1): the runner's stage window follows the same
+    // >= 10 MB threshold as the Review stages (C1) — read off the
+    // user message's staged files, like the pipeline does.
+    let round_has_large_attachment: bool = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.messages.iter().find(|m| m.id == user_msg_id))
+        .map(|m| {
+          crate::protocol_muse::muse_is_large_attachment_total(
+            m.attachments.iter().map(|a| a.size).sum(),
+          )
+        })
+        .unwrap_or(false)
+    };
     let mgr = Arc::clone(self);
     let app_handle = app.clone();
     let gid = group_id.to_string();
     let uid = user_msg_id.to_string();
     tauri::async_runtime::spawn(async move {
+      crate::diag_log::diag_log(&format!(
+        "[muse-round] plan runner start group={gid} subtasks={} (regular={} summary={})",
+        regular_items.len() + summary_items.len(),
+        regular_items.len(),
+        summary_items.len()
+      ));
       // (alias, subtask, reply or None when failed/timed out).
       let mut results: Vec<(String, String, Option<String>)> = Vec::new();
       for (target_key, msg_id, subtask_prompt, stage_inst, alias, subtask) in regular_items {
@@ -24644,21 +24689,29 @@ impl SessionManager {
               }
             }
           };
-        let mut reply_opt = mgr
-          .run_group_member_turn_with_failover(
-            &app_handle,
-            &gid,
-            &target_key,
-            &msg_id,
-            &uid,
-            &raw_prompt,
-            Some(stage_inst.as_str()),
-            fallback_stage_inst.as_deref(),
-            dep_attachment.as_ref(),
-            0,
-            None,
-          )
-          .await;
+        // Stack v0.5.31 (R1): bounded — an unbounded await here stalled
+        // the whole sequential runner in the stuck 2026-12-09 Review
+        // (later subtasks stayed Queued forever). The helper aborts
+        // the turn at the stage window and the runner moves on.
+        let subtask_short: String = subtask.chars().take(80).collect();
+        crate::diag_log::diag_log(&format!(
+          "[muse-round] subtask dispatch group={gid} member={alias} msg_id={msg_id} subtask={subtask_short}"
+        ));
+        let started_ms = now_ms();
+        let mut reply_opt = Self::run_subtask_turn_bounded(
+          Arc::clone(&mgr),
+          &app_handle,
+          &gid,
+          &target_key,
+          &msg_id,
+          &uid,
+          &raw_prompt,
+          stage_inst.as_str(),
+          fallback_stage_inst.as_deref(),
+          dep_attachment.as_ref(),
+          round_has_large_attachment,
+        )
+        .await;
         // Stack v0.5.28 (B4): the subtask asked for a FILE but the
         // turn came back text-only — ONE automatic retry telling the
         // member to send it as a file. If it still brings no media,
@@ -24680,21 +24733,23 @@ impl SessionManager {
             let retry_prompt = format!(
               "{raw_prompt}\n\nKirim hasilnya sebagai file (lampirkan file-nya, jangan hanya teks)."
             );
-            if let Some(retry) = mgr
-              .run_group_member_turn_with_failover(
-                &app_handle,
-                &gid,
-                &target_key,
-                &msg_id,
-                &uid,
-                &retry_prompt,
-                Some(stage_inst.as_str()),
-                fallback_stage_inst.as_deref(),
-                dep_attachment.as_ref(),
-                0,
-                None,
-              )
-              .await
+            crate::diag_log::diag_log(&format!(
+              "[muse-round] subtask file-retry dispatch group={gid} member={alias} msg_id={msg_id}"
+            ));
+            if let Some(retry) = Self::run_subtask_turn_bounded(
+              Arc::clone(&mgr),
+              &app_handle,
+              &gid,
+              &target_key,
+              &msg_id,
+              &uid,
+              &retry_prompt,
+              stage_inst.as_str(),
+              fallback_stage_inst.as_deref(),
+              dep_attachment.as_ref(),
+              round_has_large_attachment,
+            )
+            .await
             {
               reply_opt = Some(retry);
             }
@@ -24742,6 +24797,11 @@ impl SessionManager {
             )
             .await;
         }
+        crate::diag_log::diag_log(&format!(
+          "[muse-round] subtask done group={gid} member={alias} msg_id={msg_id} ok={} elapsed_ms={}",
+          reply_opt.is_some(),
+          now_ms().saturating_sub(started_ms)
+        ));
         results.push((
           alias,
           subtask,
@@ -24798,21 +24858,35 @@ impl SessionManager {
         // Stack v0.5.29 (F1): same watchdog as the regular subtasks
         // — a summary turn that ended with no result must not leave
         // its bubble Queued/Streaming with a stuck pill.
-        let summary_reply_opt = mgr
-          .run_group_member_turn_with_failover(
-            &app_handle,
-            &gid,
-            &target_key,
-            &msg_id,
-            &uid,
-            &raw_prompt,
-            Some(stage_inst.as_str()),
-            fallback_stage_inst.as_deref(),
-            summary_attachment.as_ref(),
-            0,
-            None,
-          )
-          .await;
+        // Stack v0.5.31 (R1): bounded, like the regular subtasks.
+        let summary_alias = {
+          let locked = mgr.inner.lock().await;
+          Self::resolve_member_alias_locked(&locked, &target_key)
+            .unwrap_or_else(|| target_key.uuid.chars().take(6).collect())
+        };
+        crate::diag_log::diag_log(&format!(
+          "[muse-round] subtask dispatch group={gid} member={summary_alias} msg_id={msg_id} subtask=rangkuman"
+        ));
+        let summary_started_ms = now_ms();
+        let summary_reply_opt = Self::run_subtask_turn_bounded(
+          Arc::clone(&mgr),
+          &app_handle,
+          &gid,
+          &target_key,
+          &msg_id,
+          &uid,
+          &raw_prompt,
+          stage_inst.as_str(),
+          fallback_stage_inst.as_deref(),
+          summary_attachment.as_ref(),
+          round_has_large_attachment,
+        )
+        .await;
+        crate::diag_log::diag_log(&format!(
+          "[muse-round] subtask done group={gid} member={summary_alias} msg_id={msg_id} ok={} elapsed_ms={}",
+          summary_reply_opt.is_some(),
+          now_ms().saturating_sub(summary_started_ms)
+        ));
         if summary_reply_opt.is_none() {
           let _ = mgr
             .mark_stale_group_reply_error(
@@ -24824,6 +24898,12 @@ impl SessionManager {
             .await;
         }
       }
+      let ok_count = results.iter().filter(|(_, _, r)| r.is_some()).count();
+      crate::diag_log::diag_log(&format!(
+        "[muse-round] plan runner done group={gid} results={} ok={ok_count} failed={}",
+        results.len(),
+        results.len() - ok_count
+      ));
     });
   }
 
@@ -25085,6 +25165,30 @@ impl SessionManager {
     }
     if let Some(snap) = snap_opt {
       self.emit_snapshot(app, &snap);
+    }
+  }
+
+  /// Stack v0.5.31 (R1): periodic stale-streaming reconciler. The F1
+  /// reconciler above only runs at round boundaries (pipeline start
+  /// + summary hook) — in the stuck 2026-12-09 Review the round
+  /// never reached a boundary, so Amelia's "Typing..." pill (complete
+  /// text, Streaming status) survived ~30 min. The 60 s watchdog in
+  /// run_startup_tasks calls this for every group; the 660 s age
+  /// gate inside should_finalize_stale_streaming means a live turn
+  /// is never touched, and the fn logs only when it finalizes
+  /// something, so an idle app stays quiet.
+  async fn reconcile_all_stale_streaming(self: &Arc<Self>, app: &AppHandle) {
+    let group_ids: Vec<String> = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .group_chats
+        .iter()
+        .map(|g| g.id.clone())
+        .collect()
+    };
+    for gid in group_ids {
+      self.finalize_stale_streaming_messages(app, &gid).await;
     }
   }
 
@@ -32295,6 +32399,16 @@ impl SessionManager {
     // (240 s / 600 s), not the old flat 60 s.
     has_large_attachment: bool,
   ) -> Option<(AccountKey, String)> {
+    // Stack v0.5.31 (R1): [muse-round] stage lines — a Review round
+    // used to leave almost no trace in the Diagnosis log, so the
+    // stuck 2026-12-09 round could not be reconstructed at all.
+    // Two lines per stage (dispatch + outcome) survive now that the
+    // approval snapshot flood is throttled.
+    let stage_started_ms = now_ms();
+    crate::diag_log::diag_log(&format!(
+      "[muse-round] stage dispatch group={group_id} member={} msg_id={msg_id}",
+      member_key.uuid
+    ));
     let mgr_task = Arc::clone(&mgr);
     let app_task = app.clone();
     let group_id_task = group_id.to_string();
@@ -32350,6 +32464,12 @@ impl SessionManager {
         None
       }
       Ok(Ok(res)) => {
+        crate::diag_log::diag_log(&format!(
+          "[muse-round] stage done group={group_id} member={} msg_id={msg_id} ok={} elapsed_ms={}",
+          member_key.uuid,
+          res.is_some(),
+          now_ms().saturating_sub(stage_started_ms)
+        ));
         // Stack v0.5.29 (F1): the stage fn returned None — the turn
         // ended without a result. On mobile every failure arm stamps
         // a terminal state inside the turn, so this watchdog is
@@ -32413,6 +32533,134 @@ impl SessionManager {
         // a resend-only Retry behind.
         crate::diag_log::diag_log(&format!(
           "[muse-sidechat] review stage timeout group={group_id} member={} msg_id={msg_id} (no baseline captured for this turn — Retry will resend)",
+          member_key.uuid
+        ));
+        let _ = mgr
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Error,
+            None,
+            Some(Some("__STACK_ERR_STAGE_TIMEOUT__".to_string())),
+            true,
+          )
+          .await;
+        None
+      }
+    }
+  }
+
+  /// Stack v0.5.31 (R1): the plan runner's bounded turn. The runner
+  /// used to await run_group_member_turn_with_failover directly, with
+  /// NO timeout — a turn hung inside its poll (or a file-retry turn
+  /// hung after the first reply already landed) stalled the whole
+  /// sequential runner forever: later subtasks stayed Queued, the
+  /// round never finished, and the F1 reconciler never ran (it only
+  /// runs at round boundaries). Same shape as
+  /// run_review_stage_with_timeout: spawn the turn, await it with
+  /// the stage window (poll deadline + 30 s grace), abort on expiry.
+  /// On timeout the bubble is stamped with the stage-timeout
+  /// sentinel (same as review stages) and the runner moves on to the
+  /// next subtask. An empty reply counts as failure (B4, same as
+  /// stages). A reply that landed in the store as Done while we
+  /// timed out is still accepted (late success).
+  async fn run_subtask_turn_bounded(
+    mgr: Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    member_key: &AccountKey,
+    msg_id: &str,
+    user_msg_id: &str,
+    raw_prompt: &str,
+    stage_inst: &str,
+    fallback_stage_inst: Option<&str>,
+    attachment: Option<&GroupAttachment>,
+    has_large_attachment: bool,
+  ) -> Option<(AccountKey, String)> {
+    let mgr_task = Arc::clone(&mgr);
+    let app_task = app.clone();
+    let group_id_task = group_id.to_string();
+    let member_key_task = member_key.clone();
+    let msg_id_task = msg_id.to_string();
+    let user_msg_id_task = user_msg_id.to_string();
+    let raw_task = raw_prompt.to_string();
+    let stage_task = stage_inst.to_string();
+    let fallback_task = fallback_stage_inst.map(|s| s.to_string());
+    let attachment_task = attachment.cloned();
+    let mut handle = tokio::spawn(async move {
+      mgr_task
+        .run_group_member_turn_with_failover(
+          &app_task,
+          &group_id_task,
+          &member_key_task,
+          &msg_id_task,
+          &user_msg_id_task,
+          &raw_task,
+          Some(&stage_task),
+          fallback_task.as_deref(),
+          attachment_task.as_ref(),
+          0,
+          None,
+        )
+        .await
+    });
+    match tokio::time::timeout(
+      std::time::Duration::from_secs(review_stage_timeout_secs(has_large_attachment)),
+      &mut handle,
+    )
+    .await
+    {
+      Ok(Ok(Some((key, text)))) if text.trim().is_empty() => {
+        crate::diag_log::diag_log(&format!(
+          "[muse-round] subtask empty reply treated as failure group={group_id} member={} msg_id={msg_id}",
+          key.uuid
+        ));
+        let _ = mgr
+          .update_group_message_state(
+            app,
+            group_id,
+            msg_id,
+            GroupReplyStatus::Error,
+            None,
+            Some(Some("balasan kosong — dianggap gagal".to_string())),
+            true,
+          )
+          .await;
+        None
+      }
+      Ok(Ok(res)) => res,
+      Ok(Err(_join_err)) => {
+        // The turn task panicked — same watchdog as the stage wrapper.
+        let _ = mgr
+          .mark_stale_group_reply_error(
+            app,
+            group_id,
+            msg_id,
+            "subtask selesai tanpa hasil — coba Retry",
+          )
+          .await;
+        None
+      }
+      Err(_elapsed) => {
+        handle.abort();
+        let _ = handle.await;
+        let done_reply = {
+          let locked = mgr.inner.lock().await;
+          locked
+            .store
+            .group_chats
+            .iter()
+            .find(|g| g.id == group_id)
+            .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+            .filter(|m| m.status == GroupReplyStatus::Done && !m.content.trim().is_empty())
+            .map(|m| (m.sender.clone().unwrap_or_else(|| member_key.clone()), m.content.clone()))
+        };
+        if let Some(reply) = done_reply {
+          return Some(reply);
+        }
+        crate::diag_log::diag_log(&format!(
+          "[muse-round] subtask timeout group={group_id} member={} msg_id={msg_id} (stage window over — Retry will resend)",
           member_key.uuid
         ));
         let _ = mgr
@@ -32761,6 +33009,12 @@ impl SessionManager {
     Box::pin(async move {
       let gid = group_id.clone();
       let uid = user_msg_id.clone();
+      // Stack v0.5.31 (R1): [muse-round] pipeline lines — the stuck
+      // 2026-12-09 round left no trace of where it stopped.
+      crate::diag_log::diag_log(&format!(
+        "[muse-round] review pipeline start group={group_id} jobs={} plan_mode={plan_mode}",
+        jobs.len()
+      ));
       // Stack v0.5.29 (F1): clear any stale "Typing..." pill left by
       // a previous round before this round's bubbles render.
       self
@@ -32779,6 +33033,9 @@ impl SessionManager {
         )
         .await;
       self.finish_group_round(&app, &group_id, &user_msg_id).await;
+      crate::diag_log::diag_log(&format!(
+        "[muse-round] review pipeline done group={group_id} round={user_msg_id}"
+      ));
     })
   }
 

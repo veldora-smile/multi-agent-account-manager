@@ -2285,7 +2285,20 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming => {
               dirty = true;
               if content.trim().is_empty() {
-                error.get_or_insert_with(|| "The previous generation didn't finish before the app closed".to_string());
+                // Stack v0.5.31 (R1): Queued means the turn never
+                // started — the prompt was never sent (Sending is
+                // stamped before the prompt is built) — so "the
+                // previous generation didn't finish" is the wrong
+                // story for it (the stuck 2026-12-09 Review: Allen /
+                // Miller subtasks were Queued, their prompts never
+                // arrived, yet restart called them cut-off
+                // generations). Sending/Streaming keep the old
+                // message: their generation really was cut off.
+                if raw_status == GroupReplyStatus::Queued {
+                  error.get_or_insert_with(|| "Belum sempat dikirim sebelum aplikasi ditutup — coba Retry".to_string());
+                } else {
+                  error.get_or_insert_with(|| "The previous generation didn't finish before the app closed".to_string());
+                }
                 GroupReplyStatus::Error
               } else {
                 GroupReplyStatus::Done
@@ -2775,7 +2788,14 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       ) {
         dirty = true;
         if msg.content.trim().is_empty() {
-          msg.error.get_or_insert_with(|| "The previous generation didn't finish before the app closed".to_string());
+          // Stack v0.5.31 (R1): Queued = never dispatched (see the
+          // group-chat site above) — honest message, not "the
+          // previous generation didn't finish".
+          if msg.status == GroupReplyStatus::Queued {
+            msg.error.get_or_insert_with(|| "Belum sempat dikirim sebelum aplikasi ditutup — coba Retry".to_string());
+          } else {
+            msg.error.get_or_insert_with(|| "The previous generation didn't finish before the app closed".to_string());
+          }
           msg.status = GroupReplyStatus::Error;
         } else {
           msg.status = GroupReplyStatus::Done;
@@ -2799,7 +2819,14 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         ) {
           dirty = true;
           if msg.content.trim().is_empty() {
-            msg.error.get_or_insert_with(|| "The previous generation didn't finish before the app closed".to_string());
+            // Stack v0.5.31 (R1): Queued = never dispatched (see the
+            // group-chat site above) — honest message, not "the
+            // previous generation didn't finish".
+            if msg.status == GroupReplyStatus::Queued {
+              msg.error.get_or_insert_with(|| "Belum sempat dikirim sebelum aplikasi ditutup — coba Retry".to_string());
+            } else {
+              msg.error.get_or_insert_with(|| "The previous generation didn't finish before the app closed".to_string());
+            }
             msg.status = GroupReplyStatus::Error;
           } else {
             msg.status = GroupReplyStatus::Done;
