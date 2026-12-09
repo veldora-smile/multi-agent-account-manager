@@ -4543,6 +4543,41 @@ function renderMediaCollapseRow(
  * reply's content). */
 const WEB_REF_COLLAPSE_MIN = 3;
 const FILE_COLLAPSE_MIN = 4;
+/** Stack v0.5.31 (E4): expanded state for image grids with 5+ images
+ * (same pattern as expandedMediaGroups above — render() rebuilds #app
+ * wholesale, so the state lives in a module set). Key: `${msgId}:img${firstIndex}`. */
+const expandedImageGrids = new Set<string>();
+const IMAGE_GRID_MAX_VISIBLE = 4;
+
+/** Stack v0.5.31 (E4): one run of consecutive images as a WA/Telegram
+ * grid — 1 image renders exactly as before (full-width); 2 images side
+ * by side; 3–4 in a 2×2 grid; 5+ shows the first 4 + a "+N" tile that
+ * expands the grid inline (tap again to collapse). The tile is a
+ * plain button, not a media item, so it never enters the lightbox
+ * item list; every image keeps its own lightbox button, so tap-to-
+ * lightbox, Unduh/Bagikan and long-press are unchanged. */
+function renderImageRun(
+  run: Array<{ m: GroupMediaAttachment; mediaIndex: number }>,
+  msgId: string
+): string {
+  if (run.length === 0) return "";
+  if (run.length === 1) {
+    return renderGroupMediaItem(run[0].m, msgId, run[0].mediaIndex);
+  }
+  const key = `${msgId}:img${run[0].mediaIndex}`;
+  const expanded = expandedImageGrids.has(key);
+  const shown = expanded ? run : run.slice(0, IMAGE_GRID_MAX_VISIBLE);
+  const extra = run.length - shown.length;
+  const moreTile =
+    extra > 0
+      ? `<button class="group-media-img-grid-more" type="button" data-media-grid-expand="${escapeHtml(key)}" aria-label="${escapeHtml(t("查看所有图片"))}">+${extra}</button>`
+      : expanded
+        ? `<button class="group-media-img-grid-more" type="button" data-media-grid-expand="${escapeHtml(key)}" aria-label="${escapeHtml(t("收起"))}">−</button>`
+        : "";
+  return `<div class="group-media-img-grid">${shown
+    .map(({ m, mediaIndex }) => renderGroupMediaItem(m, msgId, mediaIndex))
+    .join("")}${moreTile}</div>`;
+}
 function renderGroupMessageMedia(
   mediaItems: GroupMediaAttachment[],
   msgId: string
@@ -4551,17 +4586,32 @@ function renderGroupMessageMedia(
   const webRefs: Array<{ m: GroupMediaAttachment; mediaIndex: number }> = [];
   const files: Array<{ m: GroupMediaAttachment; mediaIndex: number }> = [];
   const rest: string[] = [];
+  // Stack v0.5.31 (E4): consecutive images accumulate into one grid
+  // run; a video (or anything else) flushes the run first, so mixed
+  // image/video order is preserved.
+  let imgRun: Array<{ m: GroupMediaAttachment; mediaIndex: number }> = [];
+  const flushImgRun = () => {
+    if (imgRun.length > 0) {
+      rest.push(renderImageRun(imgRun, msgId));
+      imgRun = [];
+    }
+  };
   mediaItems.forEach((m, mediaIndex) => {
     if (mediaIsWebReference(m)) {
       webRefs.push({ m, mediaIndex });
     } else if (mediaIsPlainLinkCard(m)) {
+      flushImgRun();
       rest.push(renderGroupMediaPlainLink(m));
     } else if (m.kind === "file") {
       files.push({ m, mediaIndex });
+    } else if (m.kind === "image") {
+      imgRun.push({ m, mediaIndex });
     } else {
+      flushImgRun();
       rest.push(renderGroupMediaItem(m, msgId, mediaIndex));
     }
   });
+  flushImgRun();
   const key = `${msgId}:web`;
   let webHtml = "";
   if (webRefs.length >= WEB_REF_COLLAPSE_MIN) {
@@ -14793,6 +14843,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!key) return;
       if (expandedMediaGroups.has(key)) expandedMediaGroups.delete(key);
       else expandedMediaGroups.add(key);
+      rerenderPreservingScroll();
+    });
+  });
+  // Stack v0.5.31 (E4): expand/collapse an image grid with 5+ images
+  // ("+N" tile) — same pattern as the media-collapse toggle above.
+  document.querySelectorAll<HTMLElement>("[data-media-grid-expand]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.mediaGridExpand;
+      if (!key) return;
+      if (expandedImageGrids.has(key)) expandedImageGrids.delete(key);
+      else expandedImageGrids.add(key);
       rerenderPreservingScroll();
     });
   });

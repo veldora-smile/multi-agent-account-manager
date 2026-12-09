@@ -946,6 +946,7 @@ export const indonesian: Readonly<Record<string, string>> = {
   "需重新登录": "Perlu login lagi",
   "发送受阻": "Pengiriman diblokir",
   "点击查看大图": "Klik untuk lihat gambar besar",
+  "查看所有图片": "Lihat semua gambar",
   "正在协调成员次序，稍后接入发言…": "Sedang mengatur urutan anggota, sebentar lagi giliran bicara…",
   "已收到问题，正在组织思路…": "Pertanyaan diterima, sedang menyusun jawaban…",
   "同步最新回复": "Sinkronkan balasan terbaru",

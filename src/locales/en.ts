@@ -946,6 +946,7 @@ export const english = {
   "需重新登录": "Sign in again",
   "发送受阻": "Blocked",
   "点击查看大图": "View full image",
+  "查看所有图片": "View all images",
   "正在协调成员次序，稍后接入发言…": "Queued behind other members…",
   "已收到问题，正在组织思路…": "Preparing a reply…",
   "同步最新回复": "Sync latest reply",

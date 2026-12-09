@@ -740,6 +740,50 @@ body,
   margin-top: 8px;
 }
 
+/* Stack v0.5.31 (E4): WA/Telegram-style image grid — consecutive
+   images in one bubble share a 2-column grid instead of stacking
+   vertically. Tiles are square (cover crop); tap still opens the
+   lightbox, which shows the full image. The "+N" tile expands the
+   grid inline (tap again to collapse). A single image keeps the
+   old full-width rendering (see renderImageRun). */
+.group-media-img-grid {
+  flex-basis: 100%;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+  width: 100%;
+}
+.group-media-img-grid > .group-media-img-btn {
+  width: 100%;
+  height: 100%;
+  aspect-ratio: 1 / 1;
+}
+.group-media-img-grid .group-media-img {
+  width: 100%;
+  height: 100%;
+  max-height: none;
+  object-fit: cover;
+}
+.group-media-img-grid > .group-media-lost {
+  aspect-ratio: 1 / 1;
+  min-height: 0;
+}
+.group-media-img-grid-more {
+  aspect-ratio: 1 / 1;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--bg-soft, rgba(148, 163, 184, 0.14));
+  color: var(--text);
+  font-size: 20px;
+  font-weight: 700;
+  cursor: pointer;
+  padding: 0;
+}
+
 /* Stack v0.5.26 (W4/D4): images open in the in-app lightbox, not the
    external browser — the button wrapper is unstyled so the image itself
    is the tap target. Images may now span the bubble (was 260×220). */
