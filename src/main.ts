@@ -9402,9 +9402,9 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                   userMedia.length > 0
                     ? `<div class="direct-user-media">
                         ${userMedia
-                          .map((m) =>
+                          .map((m, mediaIndex) =>
                             m.kind === "image" && m.url
-                              ? `<img class="direct-user-img" src="${escapeHtml(m.url)}" alt="${escapeHtml(m.name || t("图片"))}" loading="lazy" />`
+                              ? `<button class="group-media-img-btn" type="button" data-media-lightbox-url="${escapeHtml(m.url)}" data-media-lightbox-name="${escapeHtml(m.name || t("图片"))}" title="${escapeHtml(m.name || t("点击查看大图"))}" aria-label="${escapeHtml(m.name || t("点击查看大图"))}"${mediaImageButtonAttrs(m, msg.id, mediaIndex)}><img class="direct-user-img" src="${escapeHtml(m.url)}" alt="${escapeHtml(m.name || t("图片"))}" loading="lazy" /></button>`
                               : `<span class="direct-user-file-pill">${escapeHtml(m.name || t("附件"))}</span>`
                           )
                           .join("")}
@@ -14055,12 +14055,28 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", async () => {
       const rawUrl = btn.dataset.mediaLightboxUrl;
       if (!rawUrl) return;
-      // Stack v0.5.27 (V1/V4): build items from the buttons' datasets
-      // (never from img.currentSrc — a cached image may still sit on
-      // the 1px placeholder), resolving each cached image to its asset
-      // URL; deduped by resolved URL, DOM order.
+      // Stack v0.5.30 (D5): build the items synchronously from the
+      // buttons' datasets (never from img.currentSrc — a cached image
+      // may still sit on the 1px placeholder) and open on the CLICKED
+      // image first. The old code awaited resolveMediaAssetUrl() for
+      // EVERY on-screen image before opening anything, so one
+      // slow/stalled resolve (or a long image list) made the tap look
+      // dead. The other items resolve in the background afterwards.
+      const buttons = [
+        ...document.querySelectorAll<HTMLButtonElement>("[data-media-lightbox-url]"),
+      ];
+      const probeFor = (b: HTMLButtonElement): GroupMediaAttachment => {
+        const probe: GroupMediaAttachment = {
+          kind: "image",
+          url: b.dataset.mediaLightboxUrl ?? "",
+          mimeType: b.dataset.mediaMime ?? null,
+          name: b.dataset.mediaLightboxName ?? undefined,
+        };
+        (probe as MediaWithCache).cache_file = b.dataset.mediaCacheFile ?? null;
+        return probe;
+      };
       const items: NonNullable<typeof mediaLightbox>["items"] = [];
-      for (const b of [...document.querySelectorAll<HTMLButtonElement>("[data-media-lightbox-url]")]) {
+      for (const b of buttons) {
         const bUrl = b.dataset.mediaLightboxUrl;
         if (!bUrl) continue;
         const cacheFile = b.dataset.mediaCacheFile ?? null;
@@ -14070,17 +14086,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           b.dataset.mediaIndex !== undefined && b.dataset.mediaIndex !== ""
             ? Number(b.dataset.mediaIndex)
             : null;
-        const probe: GroupMediaAttachment = {
-          kind: "image",
-          url: bUrl,
-          mimeType,
-          name: b.dataset.mediaLightboxName ?? undefined,
-        };
-        (probe as MediaWithCache).cache_file = cacheFile;
-        const resolved = (await resolveMediaAssetUrl(probe)) ?? bUrl;
-        if (items.some((it) => it.url === resolved)) continue;
+        // Dedup by raw URL / cache identity, DOM order.
+        if (
+          items.some(
+            (it) =>
+              it.url === bUrl || (cacheFile !== null && it.cacheFile === cacheFile)
+          )
+        )
+          continue;
         items.push({
-          url: resolved,
+          url: bUrl,
           name: b.dataset.mediaLightboxName || t("生成图片"),
           cacheFile,
           mimeType,
@@ -14099,8 +14114,43 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             (clickedCache !== null && it.cacheFile === clickedCache)
         )
       );
+      // Resolve ONLY the tapped image, then open immediately.
+      const clicked = items[index];
+      const clickedBtn = buttons.find(
+        (b) =>
+          b.dataset.mediaLightboxUrl === clicked.url ||
+          (clickedCache !== null && b.dataset.mediaCacheFile === clickedCache)
+      );
+      if (clickedBtn) {
+        clicked.url = (await resolveMediaAssetUrl(probeFor(clickedBtn))) ?? clicked.url;
+      }
       mediaLightbox = { items, index, zoomed: false };
       render();
+      // Resolve the rest in the background so ‹ › / swipe show the
+      // real asset URL (not a daemon/sandbox URL the webview cannot
+      // load). Skipped when the lightbox was already closed.
+      void (async () => {
+        let changed = false;
+        for (let i = 0; i < items.length; i++) {
+          if (i === index) continue;
+          const b = buttons.find(
+            (x) =>
+              x.dataset.mediaLightboxUrl === items[i].url ||
+              (items[i].cacheFile !== null &&
+                x.dataset.mediaCacheFile === items[i].cacheFile)
+          );
+          if (!b) continue;
+          const resolved = (await resolveMediaAssetUrl(probeFor(b))) ?? items[i].url;
+          if (resolved !== items[i].url) {
+            items[i].url = resolved;
+            changed = true;
+          }
+        }
+        if (changed && mediaLightbox) {
+          mediaLightbox = { ...mediaLightbox, items };
+          render();
+        }
+      })();
     });
   });
   document.querySelector("#media-lightbox-close-btn")?.addEventListener("click", () => {
