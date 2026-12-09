@@ -4684,6 +4684,13 @@ struct InnerState {
   group_round_active: HashMap<String, (String, u64)>,
   group_round_queue: HashMap<String, Vec<QueuedGroupSend>>,
   group_no_summary_noticed: std::collections::HashSet<String>,
+  /// Stack v0.5.34 (R3, option B): Relay supersede. Every user send to a
+  /// Relay group bumps `group_relay_generation`; a chain that captured an
+  /// older value stops after its in-flight turn, skips the next hop and the
+  /// closing turn, and posts one notice per generation
+  /// (`group_relay_superseded_notice` remembers the last notified value).
+  group_relay_generation: HashMap<String, u64>,
+  group_relay_superseded_notice: HashMap<String, u64>,
   /// Stack v0.5.16: anti-loop guards for the plan pipeline (in-memory,
   /// per app session). `plan_last_signature` maps a group to the
   /// signature of the last executed plan (+ms), so an identical plan
@@ -5565,6 +5572,8 @@ impl SessionManager {
         group_round_active: HashMap::new(),
         group_round_queue: HashMap::new(),
         group_no_summary_noticed: std::collections::HashSet::new(),
+        group_relay_generation: HashMap::new(),
+        group_relay_superseded_notice: HashMap::new(),
         review_last_final_draft: HashMap::new(),
         sweep_generation: HashMap::new(),
         account_page_errors: HashMap::new(),
@@ -23613,7 +23622,7 @@ impl SessionManager {
         trimmed
       };
 
-      let (snap, user_msg_id, workflow_mode, dispatch_jobs, plan_instruction, relay_leader_opener) = {
+      let (snap, user_msg_id, workflow_mode, dispatch_jobs, plan_instruction, relay_leader_opener, relay_gen) = {
         let mut locked = self.inner.lock().await;
         if !locked.conflicts.is_empty() {
           return Err(crate::ui_strings::tr("存在 UUID 归属冲突，请先处理冲突后再发消息"));
@@ -24059,6 +24068,19 @@ impl SessionManager {
             .group_round_active
             .insert(group_id.clone(), (user_id.clone(), ts));
         }
+        // Stack v0.5.34 (R3, option B): every user send to a Relay group
+        // supersedes the chains of the previous round. The new send is
+        // answered normally (no queue); old chains stop at the next boundary.
+        let relay_gen = if workflow_mode == GroupWorkflowMode::A2aRelay {
+          let g = locked
+            .group_relay_generation
+            .entry(group_id.clone())
+            .or_insert(0);
+          *g = g.wrapping_add(1);
+          *g
+        } else {
+          0
+        };
         (
           Self::snapshot_from_locked(&locked),
           user_id,
@@ -24066,6 +24088,7 @@ impl SessionManager {
           jobs,
           plan_instruction,
           relay_leader_opener,
+          relay_gen,
         )
       };
 
@@ -24153,6 +24176,7 @@ impl SessionManager {
                     None,
                     None,
                     None,
+                    relay_gen,
                   )
                   .await;
               });
@@ -31922,6 +31946,12 @@ impl SessionManager {
     None
   }
 
+  /// Stack v0.5.34 (R3, option B): pure supersede decision — a chain is stale
+  /// when the group's relay generation moved past the value it captured.
+  fn relay_generation_superseded(captured: u64, current: u64) -> bool {
+    current != captured
+  }
+
   #[cfg_attr(not(desktop), allow(dead_code))]
   /// Stack v0.5.27 (V6): pure closing decision — when the chain ends,
   /// does the leader get ONE closing turn? Stack v0.5.28 (S11): the
@@ -33647,6 +33677,38 @@ impl SessionManager {
     self.emit_snapshot(app, &snap);
   }
 
+  /// Stack v0.5.34 (R3, option B): post ONE "chain superseded" notice per
+  /// generation. A standard Relay round spawns one chain per member; without
+  /// the dedupe the user would get a notice per stale chain.
+  async fn note_relay_superseded(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    relay_gen: u64,
+  ) {
+    let should_post = {
+      let mut locked = self.inner.lock().await;
+      let already = locked.group_relay_superseded_notice.get(group_id).copied();
+      if already == Some(relay_gen) {
+        false
+      } else {
+        locked
+          .group_relay_superseded_notice
+          .insert(group_id.to_string(), relay_gen);
+        true
+      }
+    };
+    if should_post {
+      self
+        .post_group_notice(
+          app,
+          group_id,
+          "Relay dihentikan: ada pesan baru dari pengguna — topik lama tidak dilanjutkan.",
+        )
+        .await;
+    }
+  }
+
   /// Eligible members for a Relay hop: internal accounts that are
   /// logged in + enabled, plus external agents. Shared by the chain's
   /// next-hop selection and the opener / moderator fallbacks
@@ -33703,6 +33765,7 @@ impl SessionManager {
     // chains inherit from the chain that spawned them.
     frozen_leader: Option<AccountKey>,
     frozen_mode: Option<GroupWorkflowMode>,
+    relay_gen: u64,
   ) {
     if members.is_empty() || prompt.trim().is_empty() {
       return;
@@ -33782,6 +33845,7 @@ impl SessionManager {
         None,
         frozen_leader.clone(),
         frozen_mode,
+        relay_gen,
       ));
     }
   }
@@ -33825,6 +33889,10 @@ impl SessionManager {
     // the chain closes under its frozen values and posts a notice.
     frozen_leader: Option<AccountKey>,
     frozen_mode: Option<GroupWorkflowMode>,
+    // Stack v0.5.34 (R3, option B): the Relay generation this chain belongs
+    // to. Passed down every hop; a newer user send bumps the group value and
+    // makes this chain stale at its next boundary.
+    relay_gen: u64,
   ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
     Box::pin(async move {
     // Stack v0.5.33 (R2): relay hop dispatch line — a chain that stopped
@@ -33876,7 +33944,33 @@ impl SessionManager {
         auto_ch.as_ref(),
       )
       .await;
+    // Stack v0.5.34 (R3, option B): supersede decision. A newer user send
+    // bumps the group's relay generation; this chain then stops at this
+    // boundary (after the in-flight reply has already landed).
+    let relay_superseded = {
+      let locked = self.inner.lock().await;
+      Self::relay_generation_superseded(
+        relay_gen,
+        locked
+          .group_relay_generation
+          .get(&group_id)
+          .copied()
+          .unwrap_or(0),
+      )
+    };
     let Some((actual_key, reply_text)) = turn_result else {
+      if relay_superseded {
+        crate::diag_log::diag_log(&format!(
+          "[muse-relay] chain superseded on failed turn group={group_id} member={} hop={hop_depth} closing={is_closing}",
+          member_key.uuid
+        ));
+        if !is_closing {
+          self
+            .note_relay_superseded(&app, &group_id, relay_gen)
+            .await;
+        }
+        return;
+      }
       // Stack v0.5.27 (V6, option b): a failed closing turn still ends
       // the chain — no opener/moderator backstop, no second closing
       // attempt. The bubble already shows the reason.
@@ -33925,6 +34019,7 @@ impl SessionManager {
             None,
             frozen_leader.clone(),
             frozen_mode,
+            relay_gen,
           )
           .await;
       } else if is_moderator {
@@ -33969,6 +34064,7 @@ impl SessionManager {
             Some(stage_label),
             frozen_leader.clone(),
             frozen_mode,
+            relay_gen,
           )
           .await;
       } else {
@@ -33990,6 +34086,7 @@ impl SessionManager {
             RelayEndReason::Stalled,
             frozen_leader.clone(),
             frozen_mode,
+            relay_gen,
           )
           .await;
         if !closed {
@@ -34024,6 +34121,19 @@ impl SessionManager {
       actual_key.uuid,
       reply_text.chars().count()
     ));
+
+    if relay_superseded {
+      crate::diag_log::diag_log(&format!(
+        "[muse-relay] chain superseded group={group_id} member={} hop={hop_depth} closing={is_closing}",
+        actual_key.uuid
+      ));
+      if !is_closing {
+        self
+          .note_relay_superseded(&app, &group_id, relay_gen)
+          .await;
+      }
+      return;
+    }
 
     // Stack v0.5.27 (V6, option b): the closing turn never continues
     // the chain, even when its reply @mentions someone — it is the
@@ -34346,6 +34456,7 @@ impl SessionManager {
           hop_fallback,
           frozen_leader.clone(),
           frozen_mode,
+          relay_gen,
         ));
       }
     }
@@ -34371,6 +34482,7 @@ impl SessionManager {
           reason,
           frozen_leader.clone(),
           frozen_mode,
+          relay_gen,
         )
         .await;
       if !closed {
@@ -34477,6 +34589,7 @@ impl SessionManager {
     // anything); the chain callers always pass the frozen values.
     frozen_leader: Option<AccountKey>,
     frozen_mode: Option<GroupWorkflowMode>,
+    relay_gen: u64,
   ) -> bool {
     let (snap, spawn) = {
       let mut locked = self.inner.lock().await;
@@ -34693,6 +34806,7 @@ impl SessionManager {
       close_fallback,
       Some(leader_key),
       Some(mode),
+      relay_gen,
     ));
     crate::diag_log::diag_log(&format!(
       "[muse-sidechat] relay closing turn spawned group={group_id} reason={reason:?}"
