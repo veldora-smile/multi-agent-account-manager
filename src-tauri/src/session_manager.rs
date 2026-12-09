@@ -21558,14 +21558,27 @@ impl SessionManager {
   /// "Task plan" / "Subtask" answers count (they are the member's
   /// latest answer). This is the safety net that keeps working even if
   /// the model never saved the group context to its memory.
+  /// Stack v0.5.29 (F4b): `since_msg_id` bounds the search to the
+  /// CURRENT round when given (Relay turns pass the round's user
+  /// message id). Without the bound the refresh carried each member's
+  /// latest answer from ANY earlier round — so a Relay closing turn
+  /// saw the previous Review round's tasks (a member who never spoke
+  /// in the relay contributed their old-round answer) and wrote them
+  /// into "Langkah berikutnya". Other modes pass None: their refresh
+  /// keeps the old whole-history behaviour.
   fn group_context_refresh_lines(
     prompts: &GroupPromptStrings,
     group: &GroupChatRecord,
     member_pairs: &[(AccountKey, String)],
+    since_msg_id: Option<&str>,
   ) -> Vec<String> {
+    let start = since_msg_id
+      .and_then(|id| group.messages.iter().position(|m| m.id == id))
+      .map(|p| p + 1)
+      .unwrap_or(0);
     let mut lines = Vec::new();
     for (key, alias) in member_pairs {
-      let Some(m) = group.messages.iter().rev().find(|m| {
+      let Some(m) = group.messages[start..].iter().rev().find(|m| {
         m.role == "assistant"
           && m.sender.as_ref() == Some(key)
           && m.status == GroupReplyStatus::Done
@@ -27102,8 +27115,21 @@ impl SessionManager {
         side_ctx_section = full;
       } else {
         // REFRESH: one line per member with their latest answer.
-        let refresh_lines =
-          Self::group_context_refresh_lines(prompts, &group, &member_pairs);
+        // Stack v0.5.29 (F4b): in Relay mode the refresh is scoped to
+        // this round's user message — a member who has not spoken in
+        // this relay round contributes nothing, instead of their
+        // previous-round answer leaking into a hop/closing prompt.
+        let refresh_since = if group.workflow_mode == GroupWorkflowMode::A2aRelay {
+          Some(user_msg_id)
+        } else {
+          None
+        };
+        let refresh_lines = Self::group_context_refresh_lines(
+          prompts,
+          &group,
+          &member_pairs,
+          refresh_since,
+        );
         let mut refresh = String::new();
         if !refresh_lines.is_empty() {
           refresh = format!(
@@ -27301,7 +27327,24 @@ impl SessionManager {
         cutoff = cutoff.min(user_pos);
       }
     }
-    let history_lines = group.messages[..cutoff]
+    // Stack v0.5.29 (F4b): in Relay mode the generic history window
+    // starts at the round's user message — the previous round's
+    // replies (e.g. a Review round's FYP tasks) must not leak into a
+    // hop or closing prompt. The hop/closing context already carries
+    // this round's discussion in full; this window is only a backstop
+    // for main-chat groups (side-chat turns skip history entirely).
+    let history_start = if group.workflow_mode == GroupWorkflowMode::A2aRelay {
+      group
+        .messages
+        .iter()
+        .position(|m| m.id == user_msg_id)
+        .map(|p| p + 1)
+        .unwrap_or(0)
+    } else {
+      0
+    };
+    let history_end = cutoff.max(history_start);
+    let history_lines = group.messages[history_start..history_end]
       .iter()
       .rev()
       .filter(|m| m.id != user_msg_id && m.status == GroupReplyStatus::Done && !m.content.trim().is_empty())
@@ -31214,6 +31257,26 @@ impl SessionManager {
     }
   }
 
+  /// Stack v0.5.29 (F4a): the eligible members who never got a turn
+  /// in this relay round, as aliases in group order. `eligible` is
+  /// (uuid, alias) per member; `visited` is the uuids that already
+  /// spoke. Hop counting itself stays per-message depth —
+  /// max_relay_hops bounds the chain length, moderator hops included
+  /// (that IS the design, see the check in run_group_a2a_chain) — so
+  /// a short budget can still skip someone; this fn only names who
+  /// was skipped, so the closing turn can say so instead of going
+  /// quiet about them. Pure, so the harness can test it.
+  fn relay_unvisited_aliases(
+    eligible: &[(&str, &str)],
+    visited: &[&str],
+  ) -> Vec<String> {
+    eligible
+      .iter()
+      .filter(|(uuid, _)| !visited.contains(uuid))
+      .map(|(_, alias)| (*alias).to_string())
+      .collect()
+  }
+
   /// Stack v0.5.28 (S10/B14): build one relay hop's context the
   /// review-stage way — the user's ORIGINAL task + the previous
   /// reply in FULL, inline when it fits (<= 1200 chars), otherwise
@@ -33019,15 +33082,22 @@ impl SessionManager {
             Self::resolve_member_alias_locked(&locked, &member_key)
               .unwrap_or_else(|| member_key.uuid.chars().take(6).collect())
           };
-          self
-            .post_group_notice(
-              &app,
-              &group_id,
-              &format!(
-                "Relay berhenti: {alias} gagal menjawab dan tidak ada penutup yang bisa dijalankan."
-              ),
-            )
+          // Stack v0.5.29 (F4a): the closing could not run either —
+          // the notice still names who never got a turn (the failed
+          // speaker never spoke, so `visited` is the right set here).
+          let unvisited = self
+            .relay_unvisited_aliases_for_group(&group_id, &visited)
             .await;
+          let mut text = format!(
+            "Relay berhenti: {alias} gagal menjawab dan tidak ada penutup yang bisa dijalankan."
+          );
+          if !unvisited.is_empty() {
+            text.push_str(&format!(
+              " Belum sempat bicara: {}.",
+              unvisited.join(", ")
+            ));
+          }
+          self.post_group_notice(&app, &group_id, &text).await;
         }
       }
       return;
@@ -33391,13 +33461,20 @@ impl SessionManager {
           RelayEndReason::HopCap => prompts.stage_relay_closed_hop.to_string(),
           RelayEndReason::Stalled => prompts.stage_relay_closed_stalled.to_string(),
         };
-        self
-          .post_group_notice(
-            &app,
-            &group_id,
-            &format!("Relay selesai ({reason_text}) — penutup tidak bisa dijalankan."),
-          )
+        // Stack v0.5.29 (F4a): no closing turn to name them, so the
+        // notice does — who never got a turn before the budget ran out.
+        let unvisited = self
+          .relay_unvisited_aliases_for_group(&group_id, &active_visited)
           .await;
+        let mut text =
+          format!("Relay selesai ({reason_text}) — penutup tidak bisa dijalankan.");
+        if !unvisited.is_empty() {
+          text.push_str(&format!(
+            " Belum sempat bicara: {}.",
+            unvisited.join(", ")
+          ));
+        }
+        self.post_group_notice(&app, &group_id, &text).await;
       }
     }
     // Stack v0.5.28 (B1): the chain ran under its FROZEN mode/leader.
@@ -33423,6 +33500,33 @@ impl SessionManager {
       }
     }
     })
+  }
+
+  /// Stack v0.5.29 (F4a): unvisited aliases for the user-facing relay
+  /// notices (closing could not spawn / hop failed). Same pure
+  /// decision as the closing prompt, read fresh from the store.
+  async fn relay_unvisited_aliases_for_group(
+    self: &Arc<Self>,
+    group_id: &str,
+    visited: &[AccountKey],
+  ) -> Vec<String> {
+    let locked = self.inner.lock().await;
+    let Some(g) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
+      return Vec::new();
+    };
+    let pairs: Vec<(String, String)> = g
+      .members
+      .iter()
+      .filter_map(|k| {
+        Self::resolve_member_alias_locked(&locked, k).map(|a| (k.uuid.clone(), a))
+      })
+      .collect();
+    let eligible: Vec<(&str, &str)> = pairs
+      .iter()
+      .map(|(u, a)| (u.as_str(), a.as_str()))
+      .collect();
+    let visited_uuids: Vec<&str> = visited.iter().map(|k| k.uuid.as_str()).collect();
+    Self::relay_unvisited_aliases(&eligible, &visited_uuids)
   }
 
   /// Stack v0.5.27 (V6, option b): spawn the ONE closing turn for a
@@ -33556,6 +33660,34 @@ impl SessionManager {
         "{}\n\n{close_prompt}",
         GroupPromptStrings::fill2(prompts.identity_fmt, &leader_alias, &leader_provider)
       );
+      // Stack v0.5.29 (F4a): name who never got a turn. The leader is
+      // about to speak (the closing turn itself), so they never count
+      // as unvisited; everyone else in `visited` already spoke.
+      let close_prompt = {
+        let mut spoken: Vec<&str> =
+          visited.iter().map(|k| k.uuid.as_str()).collect();
+        spoken.push(leader_key.uuid.as_str());
+        let unvisited = Self::relay_unvisited_aliases(
+          &eligible
+            .iter()
+            .map(|(k, a)| (k.uuid.as_str(), a.as_str()))
+            .collect::<Vec<_>>(),
+          &spoken,
+        );
+        if unvisited.is_empty() {
+          close_prompt
+        } else {
+          let names = unvisited
+            .iter()
+            .map(|a| format!("@{a}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+          format!(
+            "{close_prompt}\n\n{}",
+            GroupPromptStrings::fill(prompts.relay_closing_unvisited_fmt, &names)
+          )
+        }
+      };
       let alias = Self::resolve_member_alias_locked(&locked, &leader_key)
         .unwrap_or_else(|| leader_key.uuid.chars().take(6).collect());
       let reply_msg_id = Uuid::new_v4().hyphenated().to_string();

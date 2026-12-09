@@ -179,6 +179,11 @@ pub struct GroupPromptStrings {
   // {2} = last reply snippet. The leader must NOT @mention anyone in
   // the closing turn — it never continues the chain.
   pub moderator_close_prompt_fmt: &'static str, // {0} = reason, {1} = members, {2} = snippet
+  // -- Stack v0.5.29 (F4a): appended to the relay closing prompt when
+  // some eligible members never got a turn (hop budget spent first).
+  // {0} = "@alias, @alias" list. The closer must NAME them as not
+  // having spoken — never silently skip them, never invent their input.
+  pub relay_closing_unvisited_fmt: &'static str, // {0} = "@alias, ..." list
   pub stage_relay_closed_all: &'static str,
   pub stage_relay_closed_hop: &'static str,
   // -- Stack v0.5.28 (S9): identity line, prepended to every turn
@@ -337,6 +342,7 @@ const ZH: GroupPromptStrings = GroupPromptStrings {
   review_roster_marker: "[成员顺序与角色]",
   moderator_prompt_fmt: "你是本群讨论的主持人。讨论卡住了——请用 @alias 指定下一位成员，并用一句话说明为什么选他。不要自己回答问题。不要选择你自己。",
   moderator_close_prompt_fmt: "你是本群讨论的主持人，接力已经结束（{0}）。请做一次收尾：用简短的要点总结本轮讨论的结论，再列出下一步该做什么、由谁负责。不要 @任何成员，不要再提问，不要开启新一轮讨论。\n\n成员：{1}\n\n最后一条回复：\n{2}",
+  relay_closing_unvisited_fmt: "以下成员在本轮接力中还没有发言：{0}。请在收尾中点名他们，说明他们尚未发言，不要虚构他们的贡献。",
   stage_relay_closed_all: "Relay 已结束：所有成员已发言",
   stage_relay_closed_hop: "Relay 已结束：已达到接力上限",
   identity_fmt: "你是{0}（{1}）。",
@@ -440,6 +446,7 @@ const ID: GroupPromptStrings = GroupPromptStrings {
   review_roster_marker: "[Urutan anggota & peran]",
   moderator_prompt_fmt: "Kamu moderator diskusi grup ini. Diskusi mentok — tunjuk SATU anggota berikutnya dengan @alias dan satu kalimat kenapa dia yang lanjut. Jangan jawab sendiri pertanyaannya. Jangan menunjuk dirimu sendiri.",
   moderator_close_prompt_fmt: "Kamu moderator diskusi grup ini, relay sudah berakhir ({0}). Buat SATU pesan penutup: rangkum kesimpulan diskusi dalam poin-poin singkat, lalu tulis langkah lanjut — apa yang harus dilakukan dan siapa yang bertanggung jawab. Jangan @mention siapa pun, jangan ajukan pertanyaan baru, jangan mulai ronde baru.\n\nAnggota: {1}\n\nBalasan terakhir:\n{2}",
+  relay_closing_unvisited_fmt: "Anggota berikut belum sempat bicara di ronde relay ini: {0}. Sebutkan nama mereka di penutupmu sebagai anggota yang belum kebagian giliran, dan jangan mengarang kontribusi mereka.",
   stage_relay_closed_all: "Relay selesai: semua anggota sudah bicara",
   stage_relay_closed_hop: "Relay selesai: batas hop tercapai",
   identity_fmt: "Kamu adalah {0} ({1}).",
@@ -543,6 +550,7 @@ const EN: GroupPromptStrings = GroupPromptStrings {
   review_roster_marker: "[Member order & roles]",
   moderator_prompt_fmt: "You are the moderator of this group discussion. The discussion is stuck — pick ONE member to continue with @alias and one sentence on why them. Do not answer the question yourself. Do not pick yourself.",
   moderator_close_prompt_fmt: "You are the moderator of this group discussion; the relay has ended ({0}). Write ONE closing message: summarize the discussion's conclusions in short bullet points, then list the next steps — what needs doing and who owns each. Do not @mention anyone, do not ask a new question, do not start a new round.\n\nMembers: {1}\n\nLast reply:\n{2}",
+  relay_closing_unvisited_fmt: "The following members have not spoken yet in this relay round: {0}. Name them in your closing as members who did not get a turn, and do not invent contributions for them.",
   stage_relay_closed_all: "Relay finished: all members have spoken",
   stage_relay_closed_hop: "Relay finished: hop limit reached",
   identity_fmt: "You are {0} ({1}).",
@@ -1056,5 +1064,31 @@ mod tests {
       ZH.plan_ctx_fmt.contains("按顺序") && !ZH.plan_ctx_fmt.contains("并行处理"),
       "plan context must say sequential, not parallel (zh)"
     );
+  }
+
+  #[test]
+  fn v0529_relay_closing_names_unvisited() {
+    // Stack v0.5.29 (F4a): the closing prompt must name the members
+    // who never got a turn, in every language, with a {0} slot for
+    // their "@alias, ..." list — and must forbid inventing their input.
+    for lang in ["id", "en"] {
+      let p = for_language(lang);
+      let filled = GroupPromptStrings::fill(p.relay_closing_unvisited_fmt, "@amorris");
+      assert!(
+        filled.contains("@amorris"),
+        "closing must name the unvisited member ({lang})"
+      );
+      assert!(
+        !filled.contains("{0}"),
+        "unvisited template must fill its slot ({lang})"
+      );
+      assert!(
+        filled.contains("jangan mengarang") || filled.contains("do not invent"),
+        "closing must forbid inventing unvisited members' input ({lang})"
+      );
+    }
+    let filled_zh = GroupPromptStrings::fill(ZH.relay_closing_unvisited_fmt, "@amorris");
+    assert!(filled_zh.contains("@amorris"));
+    assert!(filled_zh.contains("不要虚构"));
   }
 }
