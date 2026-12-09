@@ -280,13 +280,13 @@ const ZH: GroupPromptStrings = GroupPromptStrings {
   leader_announce_set_fmt: "已将 {0} 设为群 Leader。从现在起，你的每条消息会先交给 {0} 拆分成子任务，再分派给其他成员。",
   leader_announce_replace_fmt: "{0} 不再是群 Leader，{1} 现在是群 Leader。从现在起，你的每条消息会先交给 {1} 拆分成子任务，再分派给其他成员。",
   leader_announce_removed_fmt: "{0} 不再是群 Leader。消息将恢复由所有成员直接回复。",
-  subtask_stage_inst: "你正在处理群计划中的一个子任务。只完成这个子任务，并直接输出结果。",
+  subtask_stage_inst: "你正在处理群计划中的一个子任务。只完成这个子任务，并直接输出结果。不要评审、批评或重写这份计划——计划已经定稿，你的任务也已经确定，只管执行并输出结果。",
   subtask_prompt_fmt: "群计划子任务（只做这一部分）：\n{0}",
   subtask_prompt_with_original_fmt: "群计划「{0}」的子任务（只做这一部分）：\n{1}",
   subtask_summary_stage_inst: "你正在处理群计划中的总结子任务。只根据本提示中已有的答案进行总结；不要等待尚未收到的答案——如果有不完整的地方，明确标出缺了哪一部分，然后仍然发出你的总结。总结中不要写任何成员的全名，也不要 @ 任何人。如果这个子任务还给了你一份工作，先完成那份工作，再总结。",
   subtask_results_fmt: "[其他已完成子任务的结果——只根据以下答案进行总结，不要等待尚未收到的答案：]\n{0}",
   plan_ctx_marker: "[群计划]",
-  plan_ctx_fmt: "正在执行的群计划（其他子任务由其他成员并行处理）：\n{0}",
+  plan_ctx_fmt: "正在执行的群计划（其他子任务由其他成员按顺序处理）：\n{0}",
   file_only_prompt: "请查看附件文件，并按其中的要求处理。",
   attached_files_marker: "[附件文件]",
   draft_inst_hark: "请针对「当前问题」给出清晰完整的初始方案与关键依据，请直接在回复正文完整输出内容，不要省略。如果「当前问题」只是打招呼、测试或简短确认，请简短回答（一两句话），不要展开成方案。请按下面成员顺序分工（这是建议的默认做法，不是硬性规定）：第一位成员起草，中间成员评审，最后一位成员整理最终成果。任务比成员多时，一位成员可连续承担多项任务；任务比成员少时，没有任务的成员仍参与评审，最后一位成员仍整理最终成果。Leader 和最后一位成员都必须承担一份实际工作。偏离顺序分工或按用户自己的分工执行都是可以的——照做即可，并说明后果（例如该部分会最后完成）。本轮适用该顺序与角色；若 Leader 更换，新顺序从下一轮开始生效。只有 2 位成员时，第二位成员评审并整理最终成果。",
@@ -383,13 +383,13 @@ const ID: GroupPromptStrings = GroupPromptStrings {
   leader_announce_set_fmt: "{0} sekarang jadi Leader grup ini. Mulai sekarang, setiap pesanmu akan diteruskan dulu ke {0} untuk dibagi jadi subtugas ke anggota lain.",
   leader_announce_replace_fmt: "{0} bukan lagi Leader. {1} sekarang jadi Leader grup ini. Mulai sekarang, setiap pesanmu akan diteruskan dulu ke {1} untuk dibagi jadi subtugas ke anggota lain.",
   leader_announce_removed_fmt: "{0} bukan lagi Leader grup ini. Pesan akan dijawab langsung oleh semua anggota seperti biasa.",
-  subtask_stage_inst: "Kamu sedang mengerjakan satu subtugas dari rencana grup. Kerjakan HANYA subtugas ini dan langsung keluarkan hasilnya.",
+  subtask_stage_inst: "Kamu sedang mengerjakan satu subtugas dari rencana grup. Kerjakan HANYA subtugas ini dan langsung keluarkan hasilnya. Jangan me-review, mengkritik, atau menulis ulang rencana itu — rencananya sudah final dan tugasmu sudah diputuskan; kerjakan bagianmu dan keluarkan hasilnya.",
   subtask_prompt_fmt: "Subtugas dari rencana grup (kerjakan hanya bagian ini):\n{0}",
   subtask_prompt_with_original_fmt: "Subtugas dari rencana grup untuk \"{0}\" (kerjakan hanya bagian ini):\n{1}",
   subtask_summary_stage_inst: "Kamu sedang mengerjakan subtugas merangkum dari rencana grup. Rangkum HANYA dari jawaban yang sudah ada di prompt ini; jangan menunggu jawaban yang belum masuk — kalau ada yang belum lengkap, tandai jelas bagian mana yang kurang, lalu tetap kirim rangkumanmu. Jangan sebut nama lengkap anggota dan jangan tulis @mention siapa pun di rangkumanmu. Kalau subtugas ini juga memberimu bagian kerja, kerjakan dulu bagian itu, baru rangkum.",
   subtask_results_fmt: "[Hasil subtugas lain yang sudah selesai — rangkum HANYA dari jawaban di bawah ini, jangan menunggu jawaban yang belum masuk:]\n{0}",
   plan_ctx_marker: "[Rencana grup]",
-  plan_ctx_fmt: "Rencana grup yang sedang berjalan (subtugas lain dikerjakan anggota lain secara bersamaan):\n{0}",
+  plan_ctx_fmt: "Rencana grup yang sedang berjalan (subtugas lain dikerjakan anggota lain secara berurutan):\n{0}",
   file_only_prompt: "Tolong lihat file terlampir dan kerjakan sesuai isinya.",
   attached_files_marker: "[File terlampir]",
   draft_inst_hark: "Berikan rencana awal yang singkat dan langsung ke inti untuk [Pertanyaan saat ini] beserta alasan kuncinya. Kalau [Pertanyaan saat ini] hanya sapaan, tes, atau konfirmasi singkat, jawab singkat saja (1-2 kalimat) dan jangan kembangkan menjadi rencana. Bagi tugas mengikuti urutan anggota di bawah ini (panduan default, bukan paksaan kaku): anggota pertama membuat draf, anggota tengah me-review, anggota terakhir menyusun hasil akhir. Kalau tugas lebih banyak dari anggota, satu anggota memegang beberapa tugas yang berurutan; kalau lebih sedikit, anggota tanpa tugas tetap me-review dan anggota terakhir tetap menyusun hasil akhir. Leader dan penyusun akhir wajib mendapat satu bagian kerja nyata. Pembagian di luar urutan dan pembagian dari pengguna sendiri tetap boleh — ikuti saja dan beri tahu konsekuensinya (misalnya bagian itu jadi dikerjakan paling akhir). Urutan dan peran ini berlaku untuk ronde ini; kalau leader diganti, urutan baru berlaku mulai ronde berikutnya. Kalau hanya ada 2 anggota, anggota kedua me-review sekaligus menyusun hasil akhir. Tulis jawabannya langsung di badan balasan, ringkas dan langsung ke inti.",
@@ -486,13 +486,13 @@ const EN: GroupPromptStrings = GroupPromptStrings {
   leader_announce_set_fmt: "{0} is now the Leader of this group. From now on, your messages will first go to {0} to be split into subtasks for the other members.",
   leader_announce_replace_fmt: "{0} is no longer the Leader. {1} is now the Leader of this group. From now on, your messages will first go to {1} to be split into subtasks for the other members.",
   leader_announce_removed_fmt: "{0} is no longer the Leader of this group. Messages will go back to being answered directly by all members.",
-  subtask_stage_inst: "You are handling one subtask of a group plan. Complete ONLY this subtask and output the result directly.",
+  subtask_stage_inst: "You are handling one subtask of a group plan. Complete ONLY this subtask and output the result directly. Do not review, critique, or rewrite the plan — the plan is final and your part is already decided; just do your part and output the result.",
   subtask_prompt_fmt: "Subtask from the group plan (do only this part):\n{0}",
   subtask_prompt_with_original_fmt: "Subtask from the group plan for \"{0}\" (do only this part):\n{1}",
   subtask_summary_stage_inst: "You are handling the summary subtask of a group plan. Summarize ONLY from the answers already given in this prompt; do not wait for answers that have not arrived — if something is incomplete, mark clearly which part is missing, then still send your summary. Do not write any member's full name and do not @mention anyone in your summary. If this subtask also gives you a work part, do that part first, then summarize.",
   subtask_results_fmt: "[Results of the other subtasks that are already done — summarize ONLY from the answers below, do not wait for answers that have not arrived:]\n{0}",
   plan_ctx_marker: "[Group plan]",
-  plan_ctx_fmt: "The running group plan (other subtasks are being done by other members in parallel):\n{0}",
+  plan_ctx_fmt: "The running group plan (other subtasks are being done by other members in sequence):\n{0}",
   file_only_prompt: "Please look at the attached files and do what they ask.",
   attached_files_marker: "[Attached files]",
   draft_inst_hark: "Give a brief, to-the-point initial plan for [Current question] with the key rationale. If [Current question] is just a greeting, a test, or a short confirmation, reply briefly (1-2 sentences) and don't expand it into a plan. Split the work following the member order below (the suggested default, not a rigid rule): the first member drafts, the middle members review, the last member puts together the final result. If there are more tasks than members, one member may take several tasks in a row; if fewer, members without a task still review and the last member still puts together the final result. The Leader and the final member must each get one real work part. Assigning off-order, or following the user's own assignment, is always allowed — just follow it and state the consequence (for example, that part will be done last). This order and these roles apply to this round; if the Leader changes, the new order applies from the next round. With only 2 members, the second member reviews and puts together the final result. Write the answer directly in the reply body, briefly and to the point.",
@@ -1016,6 +1016,45 @@ mod tests {
     assert!(
       filled.contains("Jangan @mention"),
       "closing prompt must forbid @mentions"
+    );
+  }
+
+  #[test]
+  fn v0529_subtask_stage_forbids_plan_review() {
+    // Stack v0.5.29 (F2): a subtask turn hands the member the full
+    // plan (plan_ctx) to read — so the subtask instruction must name
+    // the failure mode explicitly: execute your part, do NOT review /
+    // critique / rewrite the plan. And the plan context must say the
+    // other subtasks run in SEQUENCE (S2), not in parallel — the old
+    // wording still claimed parallel execution.
+    for lang in ["id", "en"] {
+      let p = for_language(lang);
+      assert!(
+        p.subtask_stage_inst.contains("Jangan me-review")
+          || p.subtask_stage_inst.contains("Do not review"),
+        "subtask instruction must forbid reviewing the plan ({lang})"
+      );
+      assert!(
+        p.subtask_stage_inst.contains("rencananya sudah final")
+          || p.subtask_stage_inst.contains("the plan is final"),
+        "subtask instruction must state the plan is final ({lang})"
+      );
+      assert!(
+        p.plan_ctx_fmt.contains("berurutan") || p.plan_ctx_fmt.contains("in sequence"),
+        "plan context must say subtasks run sequentially ({lang})"
+      );
+      assert!(
+        !p.plan_ctx_fmt.contains("bersamaan") && !p.plan_ctx_fmt.contains("in parallel"),
+        "plan context must not claim parallel execution ({lang})"
+      );
+    }
+    assert!(
+      ZH.subtask_stage_inst.contains("不要评审"),
+      "subtask instruction must forbid reviewing the plan (zh)"
+    );
+    assert!(
+      ZH.plan_ctx_fmt.contains("按顺序") && !ZH.plan_ctx_fmt.contains("并行处理"),
+      "plan context must say sequential, not parallel (zh)"
     );
   }
 }
