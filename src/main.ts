@@ -2070,6 +2070,44 @@ function logFeatureFailure(feature: string, detail: string): void {
   logDiag(`[feature:${feature}] ${detail}`);
 }
 
+/** Stack v0.5.29 (D1): when a cached render fails, probe the same URL
+ * with fetch and log the HTTP status + first body bytes, so the
+ * Diagnosis log distinguishes asset-handler 404 (file not where the
+ * reader looked) from 403 (scope) and from 200-with-broken-bytes.
+ * Fire-and-forget; reads only the first chunk, then cancels, so a
+ * video URL never downloads the whole file. Callers already dedup
+ * via loggedRenderFailures, so this runs once per failed URL. */
+async function probeRenderFailureUrl(url: string, label: string): Promise<void> {
+  try {
+    const res = await fetch(url);
+    let first = "";
+    try {
+      const reader = res.body?.getReader();
+      if (reader) {
+        const chunk = await reader.read();
+        await reader.cancel().catch(() => {});
+        if (chunk.value) {
+          first = new TextDecoder()
+            .decode(chunk.value)
+            .slice(0, 120)
+            .replace(/[\x00-\x1f\x7f]+/g, " ");
+        }
+      }
+    } catch {
+      // Body unreadable — the status alone is still useful.
+    }
+    logFeatureFailure(
+      "render-media",
+      `${label} fetch probe: status=${res.status} body=${first} url=${url}`
+    );
+  } catch (err) {
+    logFeatureFailure(
+      "render-media",
+      `${label} fetch probe threw: ${String(err)} url=${url}`
+    );
+  }
+}
+
 /** Stack v0.5.12 (P0-3): the chunked upload for one staged file.
  * Per-chunk retry (up to 3 attempts — the Rust side is idempotent per
  * seq). On failure the error is CAPTURED on the entry (errorDetail)
@@ -14066,6 +14104,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!loggedRenderFailures.has(failKey)) {
         loggedRenderFailures.add(failKey);
         logFeatureFailure("render-media", `image failed to load: ${img.currentSrc || img.src}`);
+        // Stack v0.5.29 (D1): probe the same URL — 404 vs 403 vs 200.
+        void probeRenderFailureUrl(img.currentSrc || img.src, "image");
       }
       const failed = document.createElement("button");
       failed.type = "button";
@@ -14156,6 +14196,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!loggedRenderFailures.has(failKey)) {
         loggedRenderFailures.add(failKey);
         logFeatureFailure("render-media", `video failed to play: ${key} src=${assetUrl}`);
+        // Stack v0.5.29 (D1): probe the same URL — 404 vs 403 vs 200.
+        void probeRenderFailureUrl(assetUrl, "video");
       }
       showVideoFailedInWrap(wrap, key, msgId, mediaIndex);
     });

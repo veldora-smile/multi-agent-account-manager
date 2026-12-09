@@ -12,6 +12,7 @@ import android.os.Environment
 import android.os.PersistableBundle
 import android.provider.MediaStore
 import android.provider.Settings
+import android.util.Log
 import android.webkit.WebView
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
@@ -925,10 +926,13 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
     }
 
     private fun resolveMediaCacheFile(rawName: String): File? {
-        val name = safeCacheFileName(rawName) ?: return null
+        val name = safeCacheFileName(rawName) ?: run {
+            Log.e("StackMedia", "D1 resolveMediaCacheFile: rejected unsafe name rawName=$rawName")
+            return null
+        }
         val dir = mediaCacheDir()
         val file = File(dir, name)
-        return try {
+        val resolved = try {
             val canonicalDir = dir.canonicalPath
             val canonicalFile = file.canonicalPath
             if (!canonicalFile.startsWith("$canonicalDir${File.separator}")) null
@@ -937,6 +941,19 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         } catch (_: Exception) {
             null
         }
+        if (resolved == null) {
+            // Stack v0.5.29 (D1): log the exact path tried plus the
+            // dir listing, so a Rust/Kotlin path mismatch shows up
+            // in logcat next to the Rust D1 lines. Logcat only: no
+            // Kotlin-to-Diagnosis bridge exists in this plugin.
+            val listing = try {
+                dir.list()?.joinToString(",") ?: "<null>"
+            } catch (_: Exception) {
+                "<list failed>"
+            }
+            Log.e("StackMedia", "D1 resolveMediaCacheFile: lookup failed tried=${file.absolutePath} dir=${dir.absolutePath} exists=${dir.exists()} isDir=${dir.isDirectory} list=[$listing] rawName=$rawName")
+        }
+        return resolved
     }
 
     private fun sanitizeDownloadName(raw: String, fallback: String): String {

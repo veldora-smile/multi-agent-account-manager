@@ -654,6 +654,16 @@ pub fn media_cache_file_name(bytes: &[u8], name: &str) -> String {
 /// (webview asset URL, Kotlin, get_media_cache_dir) looked in
 /// `<cache>/stack-media/` — the 0.5.28 total media failure (writes
 /// succeeded, no "cache write failed", every read failed).
+/// Stack v0.5.29 (D1 logging): the write goes through File::create +
+/// write_all + sync_all, then reads back and compares length + sha256
+/// with the input; a failed verification removes the file and logs
+/// the reason. The branch (wrote vs skipped-exists), the exact path,
+/// its canonicalized form and the media_dir argument are all logged,
+/// plus dev/ino, the matching /proc/self/mountinfo line and the
+/// SELinux context (unix only). A detached thread re-stats the file
+/// at +5s and logs whether it is still there — that is what separates
+/// "wrote to the wrong dir" from "deleted afterwards". The logging
+/// stays in the build by design.
 pub fn cache_media_bytes(media_dir: &Path, bytes: &[u8], name: &str) -> Option<String> {
   if bytes.len() > MEDIA_CACHE_MAX_BYTES {
     return None;
@@ -663,10 +673,111 @@ pub fn cache_media_bytes(media_dir: &Path, bytes: &[u8], name: &str) -> Option<S
   }
   let file_name = media_cache_file_name(bytes, name);
   let path = media_dir.join(&file_name);
-  if !path.is_file() {
-    if std::fs::write(&path, bytes).is_err() {
-      return None;
+  let wrote = if !path.is_file() {
+    let verified = (|| -> Result<(), String> {
+      use sha2::{Digest, Sha256};
+      use std::io::Write;
+      let mut file = std::fs::File::create(&path).map_err(|e| e.to_string())?;
+      file.write_all(bytes).map_err(|e| e.to_string())?;
+      file.sync_all().map_err(|e| e.to_string())?;
+      drop(file);
+      let back = std::fs::read(&path).map_err(|e| format!("read-back failed: {e}"))?;
+      if back.len() != bytes.len() {
+        return Err(format!(
+          "read-back len {} != input len {}",
+          back.len(),
+          bytes.len()
+        ));
+      }
+      let mut input_hasher = Sha256::new();
+      input_hasher.update(bytes);
+      let input_sha = format!("{:x}", input_hasher.finalize());
+      let mut back_hasher = Sha256::new();
+      back_hasher.update(&back);
+      let back_sha = format!("{:x}", back_hasher.finalize());
+      if back_sha != input_sha {
+        return Err(format!(
+          "read-back sha256 {back_sha} != input sha256 {input_sha}"
+        ));
+      }
+      Ok(())
+    })();
+    match verified {
+      Ok(()) => true,
+      Err(reason) => {
+        let _ = std::fs::remove_file(&path);
+        crate::diag_log::diag_log(&format!(
+          "[muse-media] D1 cache write failed, file removed (path={} reason={reason})",
+          path.display()
+        ));
+        return None;
+      }
     }
+  } else {
+    false
+  };
+  let canonical = std::fs::canonicalize(&path)
+    .map(|p| p.display().to_string())
+    .unwrap_or_else(|_| "?".to_string());
+  crate::diag_log::diag_log(&format!(
+    "[muse-media] D1 cache write: branch={} media_dir={} path={} canonical={} len={} file={}",
+    if wrote { "wrote" } else { "skipped-exists" },
+    media_dir.display(),
+    path.display(),
+    canonical,
+    bytes.len(),
+    file_name
+  ));
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::MetadataExt;
+    if let Ok(meta) = std::fs::metadata(&path) {
+      crate::diag_log::diag_log(&format!(
+        "[muse-media] D1 file stat: path={} dev={} ino={} len={}",
+        path.display(),
+        meta.dev(),
+        meta.ino(),
+        meta.len()
+      ));
+    }
+    if let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") {
+      let dir_str = media_dir.to_string_lossy();
+      let mut best_line = "";
+      let mut best_len = 0usize;
+      for line in mountinfo.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        if fields.len() > 4 {
+          let mount_point = fields[4].replace("\\040", " ");
+          if dir_str.starts_with(mount_point.as_str()) && mount_point.len() > best_len {
+            best_len = mount_point.len();
+            best_line = line;
+          }
+        }
+      }
+      if !best_line.is_empty() {
+        crate::diag_log::diag_log(&format!("[muse-media] D1 mountinfo: {best_line}"));
+      }
+    }
+    if let Ok(ctx) = std::fs::read_to_string("/proc/self/attr/current") {
+      crate::diag_log::diag_log(&format!("[muse-media] D1 selinux: {}", ctx.trim()));
+    }
+  }
+  {
+    let restat_path = path.clone();
+    std::thread::spawn(move || {
+      std::thread::sleep(std::time::Duration::from_secs(5));
+      match std::fs::metadata(&restat_path) {
+        Ok(meta) => crate::diag_log::diag_log(&format!(
+          "[muse-media] D1 re-stat +5s: path={} still there len={}",
+          restat_path.display(),
+          meta.len()
+        )),
+        Err(err) => crate::diag_log::diag_log(&format!(
+          "[muse-media] D1 re-stat +5s: path={} MISSING err={err}",
+          restat_path.display()
+        )),
+      }
+    });
   }
   Some(file_name)
 }

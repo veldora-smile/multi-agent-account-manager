@@ -2389,8 +2389,26 @@ pub fn run() {
       // cache dir (no-op on Android where the derived dir already
       // matches; on desktop it points at the dir get_media_cache_dir
       // returns, so cached files resolve the same on both sides).
-      if let Ok(app_cache_dir) = app.path().app_cache_dir() {
-        session_mgr.set_media_cache_dir(app_cache_dir);
+      // Stack v0.5.29 (D1): log the real app cache dir next to the
+      // final media dir, so the Diagnosis log shows whether the
+      // derived dir (logged in SessionManager::new) and the real dir
+      // agree. The Kotlin activity.cacheDir side is printed by the
+      // resolveMediaCacheFile failure log in AccountSessionPlugin.kt.
+      match app.path().app_cache_dir() {
+        Ok(app_cache_dir) => {
+          session_mgr.set_media_cache_dir(app_cache_dir.clone());
+          crate::diag_log::diag_log(&format!(
+            "[muse-media] D1 startup cache paths: real app_cache_dir={} final media dir={}",
+            app_cache_dir.display(),
+            session_mgr.media_cache_dir().display()
+          ));
+        }
+        Err(err) => {
+          crate::diag_log::diag_log(&format!(
+            "[muse-media] D1 startup cache paths: real app_cache_dir lookup FAILED ({err}), keeping derived media dir {}",
+            session_mgr.media_cache_dir().display()
+          ));
+        }
       }
       app.manage(Arc::clone(&session_mgr));
 

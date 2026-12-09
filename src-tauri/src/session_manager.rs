@@ -5433,6 +5433,14 @@ impl SessionManager {
     let media_cache_dir = crate::storage::media_cache_dir(
       &crate::storage::derive_app_cache_dir(&app_data_dir),
     );
+    // Stack v0.5.29 (D1): log the derived cache paths at startup so
+    // the Diagnosis log shows which dir the writer started from,
+    // before setup overrides it with the real app_cache_dir.
+    crate::diag_log::diag_log(&format!(
+      "[muse-media] D1 startup cache paths: app_data_dir={} derived media dir={}",
+      app_data_dir.display(),
+      media_cache_dir.display()
+    ));
     // Stack v0.5.29 (D1): recover files stranded by the 0.5.27/0.5.28
     // double-join (written to <cache>/stack-media/stack-media/)
     // before the load-time migration runs, so recovered files are
