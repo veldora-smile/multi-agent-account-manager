@@ -5433,6 +5433,11 @@ impl SessionManager {
     let media_cache_dir = crate::storage::media_cache_dir(
       &crate::storage::derive_app_cache_dir(&app_data_dir),
     );
+    // Stack v0.5.29 (D1): recover files stranded by the 0.5.27/0.5.28
+    // double-join (written to <cache>/stack-media/stack-media/)
+    // before the load-time migration runs, so recovered files are
+    // already in place when attachments resolve them.
+    crate::storage::recover_nested_media_cache(&media_cache_dir);
     let (migrated, failed) =
       crate::storage::migrate_store_media_to_cache(&mut loaded.store, &media_cache_dir);
     if migrated > 0 || failed > 0 {
@@ -28130,6 +28135,10 @@ impl SessionManager {
   /// next migration re-creates on demand.
   pub fn set_media_cache_dir(&self, app_cache_dir: PathBuf) {
     let new_dir = crate::storage::media_cache_dir(&app_cache_dir);
+    // Stack v0.5.29 (D1): recovery must run even when the dir is
+    // unchanged (the common Android case — old == new early-returns
+    // below), so it runs here, before the early return.
+    crate::storage::recover_nested_media_cache(&new_dir);
     let old_dir = match self.media_cache_dir.lock() {
       Ok(g) => g.clone(),
       Err(e) => e.into_inner().clone(),

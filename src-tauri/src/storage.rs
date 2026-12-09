@@ -552,6 +552,39 @@ pub fn media_cache_dir(app_cache_dir: &Path) -> PathBuf {
   app_cache_dir.join("stack-media")
 }
 
+/// Stack v0.5.29 (D1): recover files stranded by the 0.5.27/0.5.28
+/// double-join — they were written to `<media_dir>/stack-media/`
+/// instead of `<media_dir>/` itself. Move each stranded file up one
+/// level when the target does not exist yet, then remove the nested
+/// dir when it is empty. Best-effort: a file that cannot be moved is
+/// left in place (its cache_file name stays valid — the next
+/// migration re-creates it on demand). Each moved file is logged so
+/// the Diagnosis log shows the repair.
+pub fn recover_nested_media_cache(media_dir: &Path) {
+  let nested = media_dir.join("stack-media");
+  let Ok(entries) = std::fs::read_dir(&nested) else {
+    return;
+  };
+  for entry in entries.flatten() {
+    let src = entry.path();
+    if !src.is_file() {
+      continue;
+    }
+    let dst = media_dir.join(entry.file_name());
+    if dst.exists() {
+      continue;
+    }
+    if std::fs::rename(&src, &dst).is_ok() {
+      crate::diag_log::diag_log(&format!(
+        "[muse-media] recovered stranded cache file {} -> {}",
+        src.display(),
+        dst.display()
+      ));
+    }
+  }
+  let _ = std::fs::remove_dir(&nested);
+}
+
 /// Stack v0.5.27 (V1): derive the app cache dir from the app data
 /// dir (SessionManager::new only knows the data dir). On Android the
 /// data dir is `.../files` and the cache dir is its sibling `.../cache`
