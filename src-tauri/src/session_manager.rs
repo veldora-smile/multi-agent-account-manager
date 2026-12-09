@@ -5257,6 +5257,16 @@ async fn auto_resolve_protocol_approvals(
       let base_snapshot = base_text.clone();
       let handle = tauri::async_runtime::spawn(async move {
         while let Some(chunk) = rx.recv().await {
+          // Stack v0.5.30 (D7): a connection signal is not reply text —
+          // forward it unmerged so the outer forward task can show the
+          // connection status; merging it would bake the signal into
+          // the reply text.
+          if chunk == crate::protocol_muse::MUSE_PROGRESS_CONN_DOWN
+            || chunk == crate::protocol_muse::MUSE_PROGRESS_CONN_OK
+          {
+            let _ = outer.send(chunk);
+            continue;
+          }
           let _ = outer.send(merge_protocol_reply_text(&base_snapshot, &chunk));
         }
       });
@@ -12471,6 +12481,12 @@ impl SessionManager {
         GroupReplyStatus::Sending => Some(crate::ui_strings::tr("思考中…")),
         GroupReplyStatus::Streaming => Some(crate::ui_strings::tr("输入中…")),
         GroupReplyStatus::WaitingApproval => Some(crate::ui_strings::tr("等待授权…")),
+        // Stack v0.5.30 (D7): the connection status for a direct turn
+        // whose Noise connection is down (tr passes the Indonesian
+        // literal through unchanged — it is not in the table).
+        GroupReplyStatus::ConnDown => {
+          Some(crate::ui_strings::tr("koneksi putus, mencoba lagi…"))
+        }
         _ => None,
       };
       if let Some(txt) = content {
@@ -12960,7 +12976,54 @@ impl SessionManager {
           .checked_sub(std::time::Duration::from_secs(1))
           .unwrap_or_else(std::time::Instant::now);
         let mut latest_text: Option<String> = None;
+        // Stack v0.5.30 (D7): connection signals from the Muse poller
+        // bypass the 120 ms coalescing — they are status, not reply
+        // text, and must never be merged into the bubble content.
+        let mut saw_text = false;
         while let Some(partial) = prog_rx.recv().await {
+          if partial == crate::protocol_muse::MUSE_PROGRESS_CONN_DOWN {
+            mgr_prog
+              .update_direct_reply(
+                &app_prog,
+                &pid_prog,
+                &uuid_prog,
+                &mid_prog,
+                GroupReplyStatus::ConnDown,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+              )
+              .await;
+            continue;
+          }
+          if partial == crate::protocol_muse::MUSE_PROGRESS_CONN_OK {
+            mgr_prog
+              .update_direct_reply(
+                &app_prog,
+                &pid_prog,
+                &uuid_prog,
+                &mid_prog,
+                if saw_text {
+                  GroupReplyStatus::Streaming
+                } else {
+                  GroupReplyStatus::Sending
+                },
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+              )
+              .await;
+            continue;
+          }
+          if !partial.trim().is_empty() {
+            saw_text = true;
+          }
           latest_text = Some(partial);
           if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
             if let Some(txt) = latest_text.take() {
@@ -13299,7 +13362,10 @@ impl SessionManager {
         if let Some(msg) = chat.messages.iter_mut().find(|m| m.id == msg_id) {
           if matches!(
             msg.status,
-            GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+            GroupReplyStatus::Queued
+              | GroupReplyStatus::Sending
+              | GroupReplyStatus::Streaming
+              | GroupReplyStatus::ConnDown
           ) {
             msg.stage_label = None;
             if msg.content.trim().is_empty() {
@@ -13606,7 +13672,54 @@ impl SessionManager {
           .checked_sub(std::time::Duration::from_secs(1))
           .unwrap_or_else(std::time::Instant::now);
         let mut latest_text: Option<String> = None;
+        // Stack v0.5.30 (D7): connection signals from the Muse resume
+        // poller bypass the merge/coalescing — they are status, not
+        // reply text, and must never be merged into the bubble content.
+        let mut saw_text = false;
         while let Some(partial) = prog_rx.recv().await {
+          if partial == crate::protocol_muse::MUSE_PROGRESS_CONN_DOWN {
+            mgr_prog
+              .update_direct_reply(
+                &app_prog,
+                &pid_prog,
+                &uuid_prog,
+                &mid_prog,
+                GroupReplyStatus::ConnDown,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+              )
+              .await;
+            continue;
+          }
+          if partial == crate::protocol_muse::MUSE_PROGRESS_CONN_OK {
+            mgr_prog
+              .update_direct_reply(
+                &app_prog,
+                &pid_prog,
+                &uuid_prog,
+                &mid_prog,
+                if saw_text {
+                  GroupReplyStatus::Streaming
+                } else {
+                  GroupReplyStatus::Sending
+                },
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+              )
+              .await;
+            continue;
+          }
+          if !partial.trim().is_empty() {
+            saw_text = true;
+          }
           let merged = merge_protocol_reply_text(&base_prog, &partial);
           latest_text = Some(merged);
           if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
@@ -23074,7 +23187,10 @@ impl SessionManager {
     if locked.store.group_chats[idx].messages.iter().any(|m| {
       matches!(
         m.status,
-        GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+        GroupReplyStatus::Queued
+          | GroupReplyStatus::Sending
+          | GroupReplyStatus::Streaming
+          | GroupReplyStatus::ConnDown
       )
     }) {
       return Err(crate::ui_strings::tr("有成员正在回复，请等待完成后再开启新话题"));
@@ -23242,7 +23358,10 @@ impl SessionManager {
         m.sender.as_ref() == Some(&key)
           && matches!(
             m.status,
-            GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+            GroupReplyStatus::Queued
+              | GroupReplyStatus::Sending
+              | GroupReplyStatus::Streaming
+              | GroupReplyStatus::ConnDown
           )
       });
       let is_busy = in_flight || msg_busy;
@@ -24860,7 +24979,7 @@ impl SessionManager {
     const STALE_STREAMING_FINALIZE_MS: u64 = 660_000;
     matches!(
       status,
-      GroupReplyStatus::Streaming | GroupReplyStatus::Sending
+      GroupReplyStatus::Streaming | GroupReplyStatus::Sending | GroupReplyStatus::ConnDown
     ) && (!content.trim().is_empty() || has_media)
       && age_ms > STALE_STREAMING_FINALIZE_MS
   }
@@ -24922,7 +25041,9 @@ impl SessionManager {
             // read above — never overwrite a newer state.
             if matches!(
               m.status,
-              GroupReplyStatus::Streaming | GroupReplyStatus::Sending
+              GroupReplyStatus::Streaming
+                | GroupReplyStatus::Sending
+                | GroupReplyStatus::ConnDown
             ) && (!m.content.trim().is_empty() || !m.media.is_empty())
             {
               m.status = GroupReplyStatus::Done;
@@ -24970,7 +25091,10 @@ impl SessionManager {
         .is_some_and(|m| {
           matches!(
             m.status,
-            GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+            GroupReplyStatus::Queued
+              | GroupReplyStatus::Sending
+              | GroupReplyStatus::Streaming
+              | GroupReplyStatus::ConnDown
           )
         })
     };
@@ -27966,7 +28090,10 @@ impl SessionManager {
   ) -> bool {
     matches!(
       status,
-      GroupReplyStatus::Queued | GroupReplyStatus::Sending | GroupReplyStatus::Streaming
+      GroupReplyStatus::Queued
+        | GroupReplyStatus::Sending
+        | GroupReplyStatus::Streaming
+        | GroupReplyStatus::ConnDown
     ) || has_pending_approval
       || is_reply_target
   }
@@ -29196,7 +29323,49 @@ impl SessionManager {
     let gid_prog = group_id.to_string();
     let mid_prog = msg_id.to_string();
     let fwd_handle = tauri::async_runtime::spawn(async move {
+      // Stack v0.5.30 (D7): the Muse poller signals a dead/recovered
+      // Noise connection with sentinel progress strings — those are
+      // status, not reply text, and must never become bubble content.
+      // DOWN shows the connection status instead of endless
+      // Thinking...; OK restores the pre-outage state (Streaming once
+      // reply text arrived, else Sending).
+      let mut saw_text = false;
       while let Some(partial) = prog_rx.recv().await {
+        if partial == crate::protocol_muse::MUSE_PROGRESS_CONN_DOWN {
+          let _ = mgr_prog
+            .update_group_message_state(
+              &app_prog,
+              &gid_prog,
+              &mid_prog,
+              GroupReplyStatus::ConnDown,
+              None,
+              None,
+              false,
+            )
+            .await;
+          continue;
+        }
+        if partial == crate::protocol_muse::MUSE_PROGRESS_CONN_OK {
+          let _ = mgr_prog
+            .update_group_message_state(
+              &app_prog,
+              &gid_prog,
+              &mid_prog,
+              if saw_text {
+                GroupReplyStatus::Streaming
+              } else {
+                GroupReplyStatus::Sending
+              },
+              None,
+              None,
+              false,
+            )
+            .await;
+          continue;
+        }
+        if !partial.trim().is_empty() {
+          saw_text = true;
+        }
         let _ = mgr_prog
           .update_group_message_state(
             &app_prog,

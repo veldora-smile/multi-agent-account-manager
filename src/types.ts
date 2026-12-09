@@ -198,6 +198,7 @@ export type GroupReplyStatus =
   | "queued"
   | "sending"
   | "streaming"
+  | "conn_down"
   | "waiting_approval"
   | "done"
   | "needs_auth"

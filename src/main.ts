@@ -8651,7 +8651,11 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     const active = state.activeGroupId === g.id && viewMode === "groups";
     const hasNeedsAuth = groupHasNeedsAuth(g);
     const isStreaming = g.messages.some(
-      (m) => m.status === "queued" || m.status === "sending" || m.status === "streaming"
+      (m) =>
+        m.status === "queued" ||
+        m.status === "sending" ||
+        m.status === "streaming" ||
+        m.status === "conn_down"
     );
     const lastMsg = g.messages[g.messages.length - 1];
     const lastSenderName = lastMsg ? resolveGroupMessageSenderName(state, lastMsg) : "";
@@ -9501,7 +9505,11 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
   const attached = directAttachedFiles[draftKey] ?? [];
   const supportsBinaryUpload = cfg.providerId === "hark" || cfg.providerId === "muse";
   const hasBusyMsg = allMessages.some(
-    (m) => m.status === "sending" || m.status === "streaming" || m.status === "queued"
+    (m) =>
+      m.status === "sending" ||
+      m.status === "streaming" ||
+      m.status === "queued" ||
+      m.status === "conn_down"
   );
 
   const isMobile = isMobilePlatform(state.platform);
@@ -9563,7 +9571,9 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                   ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
                   : msg.status === "streaming"
                     ? `<span class="group-status-pill streaming">${tHtml("输入中…")}</span>`
-                    : msg.status === "waiting_approval"
+                    : msg.status === "conn_down"
+                      ? `<span class="group-status-pill warn">${tHtml("koneksi putus, mencoba lagi…")}</span>`
+                      : msg.status === "waiting_approval"
                       ? `<span class="group-status-pill warn">${tHtml("待授权确认")}</span>`
                       : msg.status === "needs_auth"
                         ? `<span class="group-status-pill warn">${tHtml("需重新授权")}</span>`
@@ -9578,7 +9588,9 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                     ? `<div class="group-msg-pending">${tHtml("已建立连接，正在思考…")}</div>`
                     : msg.status === "streaming"
                       ? `<div class="group-msg-pending">${escapeHtml(t("{0} 正在输入…", cfg.displayName))}</div>`
-                      : "";
+                      : msg.status === "conn_down"
+                        ? `<div class="group-msg-pending">${tHtml("koneksi putus, mencoba lagi…")}</div>`
+                        : "";
               const approvalHtml =
                 msg.status === "waiting_approval" && msg.pendingApproval
                   ? `<div class="direct-approval-card">
@@ -9606,7 +9618,10 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                     </div>`
                   : "";
               const cancelBtnHtml =
-                msg.status === "sending" || msg.status === "streaming" || msg.status === "queued"
+                msg.status === "sending" ||
+                msg.status === "streaming" ||
+                msg.status === "queued" ||
+                msg.status === "conn_down"
                   ? `<button class="mini-link-btn" data-direct-cancel-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("停止")}</button>`
                   : "";
               const copyBtnHtml = msg.content.trim()
@@ -9781,7 +9796,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           >${escapeHtml(draftVal)}</textarea>
           ${
             hasBusyMsg
-              ? `<button id="cue-direct-stop-btn" class="btn danger-outline group-send-btn" type="button" data-stop-msg-id="${escapeHtml(allMessages.slice().reverse().find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued")?.id ?? "")}">${tHtml("停止")}</button>`
+              ? `<button id="cue-direct-stop-btn" class="btn danger-outline group-send-btn" type="button" data-stop-msg-id="${escapeHtml(allMessages.slice().reverse().find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued" || m.status === "conn_down")?.id ?? "")}">${tHtml("停止")}</button>`
               : `<button id="cue-direct-send-btn" class="btn primary group-send-btn" type="button" ${cueDirectSending ? "disabled" : ""}>${cueDirectSending ? t("发送中…") : t("发送")}</button>`
           }
         </div>
@@ -11534,7 +11549,10 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     );
     const isBusy = activeGroup.messages.some(
       (msg) =>
-        (msg.status === "queued" || msg.status === "sending" || msg.status === "streaming") &&
+        (msg.status === "queued" ||
+          msg.status === "sending" ||
+          msg.status === "streaming" ||
+          msg.status === "conn_down") &&
         msg.sender &&
         sameAccountKey(msg.sender, m)
     );
@@ -11834,7 +11852,9 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                   ? `<span class="group-status-pill sending">${tHtml("思考中…")}</span>`
                   : msg.status === "streaming"
                     ? `<span class="group-status-pill streaming">${tHtml("输入中…")}</span>`
-                    : msg.status === "needs_auth"
+                    : msg.status === "conn_down"
+                      ? `<span class="group-status-pill warn">${tHtml("koneksi putus, mencoba lagi…")}</span>`
+                      : msg.status === "needs_auth"
                       ? `<span class="group-status-pill warn">${tHtml("需重新登录")}</span>`
                       : msg.status === "error"
                         ? `<span class="group-status-pill err">${tHtml("发送受阻")}</span>`
@@ -11861,7 +11881,9 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                     ? `<div class="group-msg-pending">${tHtml("已收到问题，正在组织思路…")}</div>`
                     : msg.status === "streaming"
                       ? `<div class="group-msg-pending">${escapeHtml(typingText)}</div>`
-                      : "";
+                      : msg.status === "conn_down"
+                        ? `<div class="group-msg-pending">${tHtml("koneksi putus, mencoba lagi…")}</div>`
+                        : "";
 
             const canSyncReply = Boolean(
               senderKey &&

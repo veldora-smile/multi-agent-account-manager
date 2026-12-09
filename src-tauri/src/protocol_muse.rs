@@ -6043,6 +6043,37 @@ fn muse_patch_thread_url(
 /// the poll loop ALSO drains that stream's live deltas (stream primary,
 /// poll fallback). `log_ctx` carries the sid prefix + group/member for
 /// the A-vs-B logging.
+/// Stack v0.5.30 (D7): progress-channel signals for a dead/recovered
+/// Noise connection. These are NOT reply text — a poller sends
+/// MUSE_PROGRESS_CONN_DOWN when a transport failure puts the turn into
+/// reconnect backoff, and MUSE_PROGRESS_CONN_OK when the reconnect
+/// succeeds. The session-manager forward tasks translate them into the
+/// ConnDown status (and back) and must never let them become bubble
+/// content; the auto-approve wrapper forwards them unmerged for the
+/// same reason. Exact-equality match only: no real reply text can be
+/// exactly one of these strings.
+pub const MUSE_PROGRESS_CONN_DOWN: &str = "__STACK_CONN_DOWN__";
+pub const MUSE_PROGRESS_CONN_OK: &str = "__STACK_CONN_OK__";
+
+/// Stack v0.5.30 (D7): is this history-fetch failure a TRANSPORT
+/// failure (dead Noise connection / sick gateway) rather than a rate
+/// limit or an auth problem? Proven shape of the two fetch fns: a
+/// Noise send/read/timeout error carries no HTTP status, and a gateway
+/// failure carries a 5xx status — both mean the connection cannot be
+/// reused and must be re-established. A 429 is a rate limit (own
+/// backoff, connection still alive) and any other 4xx is an
+/// auth/client problem a reconnect cannot fix.
+pub fn muse_history_fetch_is_transport_error(status: Option<u64>) -> bool {
+  status.map_or(true, |s| (500..=599).contains(&s))
+}
+
+/// Stack v0.5.30 (D7): reconnect backoff in seconds for the Nth
+/// consecutive transport failure — the same 4/8/16/30 growth the 429
+/// path has used since v0.5.13, capped at 30 s.
+pub fn muse_transport_backoff_secs(consecutive_failures: u32) -> u64 {
+  (2u64 << consecutive_failures.min(4)).min(30)
+}
+
 async fn poll_muse_side_chat_reply(
   conn: &mut MuseNoiseConn,
   client: &reqwest::Client,
@@ -6120,6 +6151,14 @@ async fn poll_muse_side_chat_reply(
   let mut fetch_fail = 0usize;
   let mut last_http_status: Option<u64> = None;
   let mut consecutive_429 = 0u32;
+  // Stack v0.5.30 (D7): transport-failure reconnect state — how many
+  // consecutive transport failures, whether the next iteration must
+  // re-establish the Noise connection first, and whether the UI has
+  // already been told the connection is down (one DOWN signal per
+  // outage, one OK per recovery).
+  let mut consecutive_transport_fail = 0u32;
+  let mut reconnect_needed = false;
+  let mut conn_down_notified = false;
   let mut poll_interval = Duration::from_millis(2000);
   let mut last_shape_summary = String::new();
   let mut parse_empty_logged = false;
@@ -6144,6 +6183,65 @@ async fn poll_muse_side_chat_reply(
       break;
     }
     tokio::time::sleep(poll_interval).await;
+    // Stack v0.5.30 (D7): the previous fetch died on a transport
+    // error — re-establish the Noise connection before polling again.
+    // `conn` is owned by this turn alone: send_and_stream_reply,
+    // repoll_muse_side_chat_reply and resolve_approval_and_resume each
+    // connect fresh per turn and never share the connection, and the
+    // poll is the last use of it on the side-chat path — so replacing
+    // it here cannot disturb any other turn or member. The old socket
+    // is dropped with the old struct (no explicit close handshake: on
+    // a dead or half-open socket that handshake can park, and the drop
+    // closes the fd). The stream POST lived on the old connection, so
+    // after a reconnect the poll — not the stream drain — carries the
+    // turn; sent_id stays None until the poller re-captures it from
+    // history, which the text/seq arms already handle.
+    if reconnect_needed {
+      match connect_muse_noise(client, proxy_url, cookie_header).await {
+        ProtocolOutcome::Ok(new_conn) => {
+          *conn = new_conn;
+          reconnect_needed = false;
+          consecutive_transport_fail = 0;
+          consecutive_429 = 0;
+          poll_interval = Duration::from_millis(2000);
+          if conn_down_notified {
+            conn_down_notified = false;
+            if let Some(ref tx) = progress_tx {
+              let _ = tx.send(MUSE_PROGRESS_CONN_OK.to_string());
+            }
+          }
+          crate::diag_log::diag_log(&format!(
+            "[muse-sidechat] Noise reconnected after transport failure (sid={} group={} member={})",
+            log_ctx.sid8, log_ctx.group_id, log_ctx.member_key
+          ));
+        }
+        ProtocolOutcome::NeedsAuth(m) => {
+          // The session itself is dead — connect already force-refreshed
+          // the credentials once before giving up — so no reconnect can
+          // help. End the turn now instead of burning the whole
+          // deadline on a dead login.
+          crate::diag_log::diag_log(&format!(
+            "[muse-sidechat] Noise reconnect found the session dead, ending turn (sid={} group={} member={}): {m}",
+            log_ctx.sid8, log_ctx.group_id, log_ctx.member_key
+          ));
+          return ProtocolOutcome::NeedsAuth(m);
+        }
+        other => {
+          let m = match &other {
+            ProtocolOutcome::FallbackWebView(m) => m.clone(),
+            _ => "Muse side chat needs approval".to_string(),
+          };
+          consecutive_transport_fail += 1;
+          let backoff_secs = muse_transport_backoff_secs(consecutive_transport_fail);
+          poll_interval = Duration::from_secs(backoff_secs);
+          crate::diag_log::diag_log(&format!(
+            "[muse-sidechat] Noise reconnect failed (sid={} group={} member={}): {m}; retrying in {backoff_secs}s",
+            log_ctx.sid8, log_ctx.group_id, log_ctx.member_key
+          ));
+          continue;
+        }
+      }
+    }
     polls += 1;
     // Stack v0.5.20 (A1): fetch the window AFTER the baseline when one
     // exists (limit=200 + after_seq); a fresh side chat (max_seq 0)
@@ -6208,8 +6306,33 @@ async fn poll_muse_side_chat_reply(
           crate::diag_log::diag_log(&format!(
             "[muse-sidechat] history poll hit HTTP 429 (rate limit); backing off {backoff_secs}s"
           ));
+        } else if muse_history_fetch_is_transport_error(e.status) {
+          // Stack v0.5.30 (D7): Broken pipe / connection reset / 502 /
+          // timeout — the Noise connection is dead and polling it again
+          // every 2 s can never succeed (proven on the phone: dozens of
+          // "history poll failed: Broken pipe" lines in ~100 s while
+          // the member showed Thinking... forever). Back off like the
+          // 429 path and re-establish the connection at the top of the
+          // next iteration instead.
+          consecutive_transport_fail += 1;
+          let backoff_secs = muse_transport_backoff_secs(consecutive_transport_fail);
+          poll_interval = Duration::from_secs(backoff_secs);
+          reconnect_needed = true;
+          if !conn_down_notified {
+            conn_down_notified = true;
+            if let Some(ref tx) = progress_tx {
+              let _ = tx.send(MUSE_PROGRESS_CONN_DOWN.to_string());
+            }
+          }
+          crate::diag_log::diag_log(&format!(
+            "[muse-sidechat] history poll failed (transport, sid={} group={} member={}): {e}; reconnecting in {backoff_secs}s (attempt {})",
+            log_ctx.sid8, log_ctx.group_id, log_ctx.member_key, consecutive_transport_fail
+          ));
         } else {
-          crate::diag_log::diag_log(&format!("[muse-sidechat] history poll failed: {e}"));
+          crate::diag_log::diag_log(&format!(
+            "[muse-sidechat] history poll failed (sid={} group={} member={}): {e}",
+            log_ctx.sid8, log_ctx.group_id, log_ctx.member_key
+          ));
         }
         continue;
       }

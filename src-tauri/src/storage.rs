@@ -388,6 +388,12 @@ pub enum GroupReplyStatus {
   Queued,
   Sending,
   Streaming,
+  // Stack v0.5.30 (D7): the turn is alive but its Noise connection is
+  // down and the poller is backing off + reconnecting. In-flight
+  // everywhere Sending/Streaming are (busy guards, stale watchdogs,
+  // trim protection); the frontend renders it as the connection
+  // status instead of endless Thinking...
+  ConnDown,
   WaitingApproval,
   #[default]
   Done,
