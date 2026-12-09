@@ -1195,6 +1195,36 @@ let mobileMessagesQuery = "";
 let mobileGroupToolsOpen = false;
 // Stack v0.5.18 (c): WA-style "..." dropdown in the mobile group header.
 let mobileGroupHeaderMenuOpen = false;
+
+/** Stack v0.5.30 (D10): open/close the "..." header menu WITHOUT
+ * rebuilding all of #app — the menu is always in the DOM now (hidden
+ * with .is-closed when shut), so this just flips classes. The
+ * entrance animation runs only on the closed -> open transition; a
+ * plain render() rebuilds the menu without .animate-in, so it never
+ * replays while a member is replying (same gating as
+ * .wx-detail-drawer.animate-in, v0.5.25 F10). Falls back to a full
+ * rerenderPreservingScroll() when the menu element is not on screen
+ * (e.g. the toggle fired outside the group stage). */
+function setMobileHeaderMenuOpen(open: boolean): void {
+  const wasOpen = mobileGroupHeaderMenuOpen;
+  mobileGroupHeaderMenuOpen = open;
+  const menuEl = document.querySelector<HTMLElement>(".wx-mob-header-menu");
+  if (!menuEl) {
+    rerenderPreservingScroll();
+    return;
+  }
+  menuEl.classList.toggle("is-open", open);
+  menuEl.classList.toggle("is-closed", !open);
+  menuEl.classList.remove("animate-in");
+  if (open && !wasOpen) {
+    // Force a reflow so the animation starts from its first frame.
+    void menuEl.offsetWidth;
+    menuEl.classList.add("animate-in");
+  }
+  document
+    .querySelector("#mobile-group-tools-toggle-btn")
+    ?.classList.toggle("active", open);
+}
 // Stack v0.5.18 (b): member-list expand state, reset when the drawer reopens.
 let mobileMembersExpanded = false;
 let desktopMembersExpanded = false;
@@ -12045,13 +12075,13 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         `
         }
       </div>
-      ${mobileGroupHeaderMenuOpen
-        ? `
       <!-- Stack v0.5.18 (c): WA-style "..." menu — Mode opens the existing
            mode sheet (3 modes, active checked there); chat location flips
            the same side/main toggle as the drawer row; Pengaturan Grup
-           opens the tools drawer below. -->
-      <div class="wx-mob-header-menu">
+           opens the tools drawer below.
+           Stack v0.5.30 (D10): always rendered — .is-closed hides it, so
+           open/close needs no #app rebuild (see setMobileHeaderMenuOpen). -->
+      <div class="wx-mob-header-menu ${mobileGroupHeaderMenuOpen ? "is-open" : "is-closed"}">
         <button id="wx-mob-menu-mode-btn" class="wx-mob-header-menu-item" type="button">
           <span class="wx-mob-header-menu-label">${tHtml("对话模式")}</span>
           <span class="wx-mob-header-menu-value">${escapeHtml(headerModeLabel)}</span>
@@ -12068,8 +12098,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           <span class="wx-mob-header-menu-label">${tHtml("群组设置")}</span>
           <span class="wx-mob-header-menu-chev">›</span>
         </button>
-      </div>`
-        : ""}
+      </div>
       ${
         mobileGroupToolsOpen
           ? `
@@ -13573,9 +13602,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
    * chat location / Pengaturan Grup), not the big tools drawer. Opening
    * the menu closes the drawer so the two never stack. */
   document.querySelector("#mobile-group-tools-toggle-btn")?.addEventListener("click", () => {
-    mobileGroupHeaderMenuOpen = !mobileGroupHeaderMenuOpen;
-    if (mobileGroupHeaderMenuOpen) mobileGroupToolsOpen = false;
-    rerenderPreservingScroll();
+    // Stack v0.5.30 (D10): toggle without rebuilding #app. The drawer
+    // covers the header toggle while open (0.5.28 S8), so it is
+    // effectively never open here — but if it is, fall back to the full
+    // rerender so the drawer really closes.
+    if (!mobileGroupHeaderMenuOpen && mobileGroupToolsOpen) {
+      mobileGroupToolsOpen = false;
+      mobileGroupHeaderMenuOpen = true;
+      rerenderPreservingScroll();
+      document.querySelector(".wx-mob-header-menu")?.classList.add("animate-in");
+      return;
+    }
+    setMobileHeaderMenuOpen(!mobileGroupHeaderMenuOpen);
   });
 
   /** Stack v0.5.18 (c): header menu items. Mode reuses the existing
@@ -20112,8 +20150,8 @@ function handleAndroidBackPress(): "handled" | "exit" {
     return "handled";
   }
   if (mobileGroupHeaderMenuOpen) {
-    mobileGroupHeaderMenuOpen = false;
-    render();
+    // Stack v0.5.30 (D10): close without rebuilding #app.
+    setMobileHeaderMenuOpen(false);
     return "handled";
   }
   if (mobileGroupToolsOpen) {
@@ -20446,13 +20484,13 @@ async function bootstrap(): Promise<void> {
       rerenderPreservingScroll();
     }
     // Stack v0.5.18 (c): tapping outside the "..." menu closes it.
+    // Stack v0.5.30 (D10): close without rebuilding #app.
     if (
       mobileGroupHeaderMenuOpen &&
       !target.closest(".wx-mob-header-menu") &&
       !target.closest("#mobile-group-tools-toggle-btn")
     ) {
-      mobileGroupHeaderMenuOpen = false;
-      rerenderPreservingScroll();
+      setMobileHeaderMenuOpen(false);
     }
   });
 

@@ -10626,6 +10626,29 @@ body,
   box-shadow: 0 10px 28px rgba(29, 43, 31, 0.18);
 }
 
+/* Stack v0.5.30 (D10): entrance — fade + slight drop, ~0.15s. .animate-in
+   is added only on the closed -> open transition (see
+   setMobileHeaderMenuOpen in main.ts); a plain render() never replays
+   it, same gating as .wx-detail-drawer.animate-in (v0.5.25 F10).
+   .is-closed hides the always-rendered menu so open/close needs no
+   #app rebuild. */
+@keyframes maam-header-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+.wx-mobile .wx-mob-header-menu.animate-in {
+  animation: maam-header-menu-in 0.15s ease-out;
+}
+.wx-mobile .wx-mob-header-menu.is-closed {
+  display: none;
+}
+
 .wx-mobile .wx-mob-header-menu-item {
   display: flex;
   align-items: center;
