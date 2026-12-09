@@ -28049,9 +28049,109 @@ impl SessionManager {
         "[muse-sidechat] bubble source={source} text=\"{snip}\""
       ));
       self
-        .attach_reply_media(app, group_id, &new_id, &btext, bmedia, proxy_url, cookie_header)
+        .attach_reply_media(app, group_id, &new_id, &btext, bmedia.clone(), proxy_url, cookie_header)
         .await;
+      // Stack v0.5.31 (E2): a caption bubble whose media the retain
+      // just deduped away (it already shows on the anchor / another
+      // bubble of this reply) is an empty shell — its text is only
+      // the media's caption. Drop the WHOLE message instead of
+      // leaving a bare "video 4 detik" bubble. Only when the bubble
+      // ARRIVED with media (bmedia non-empty) and its text is
+      // caption-only; a real text bubble never qualifies.
+      if !bmedia.is_empty() {
+        let own_names: Vec<String> = bmedia
+          .iter()
+          .filter_map(|a| Self::media_item_filename(a))
+          .collect();
+        self
+          .drop_shell_caption_bubble(app, group_id, &new_id, dedup_after_msg_id, &own_names)
+          .await;
+      }
     }
+  }
+
+  /// Stack v0.5.31 (E2): delete an extra bubble that lost all its
+  /// media to the group-wide retain and whose text is only the
+  /// media's caption (empty, a bare media label, the file name of
+  /// media on the anchor / a sibling bubble of this reply, or the
+  /// file name of the media the bubble itself arrived with). The
+  /// caption already shows on the card itself, so nothing is lost.
+  async fn drop_shell_caption_bubble(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    bubble_id: &str,
+    anchor_msg_id: Option<&str>,
+    own_media_names: &[String],
+  ) {
+    let should_drop = {
+      let locked = self.inner.lock().await;
+      let Some(g) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
+        return;
+      };
+      let Some(b) = g.messages.iter().find(|m| m.id == bubble_id) else {
+        return;
+      };
+      if !b.media.is_empty() {
+        return;
+      }
+      let text = b.content.trim().to_string();
+      if text.is_empty()
+        || crate::protocol_muse::muse_is_media_label_text(&text)
+        || own_media_names
+          .iter()
+          .any(|n| n.to_ascii_lowercase() == text.to_ascii_lowercase())
+      {
+        true
+      } else {
+        // File name of media on the anchor or any sibling message
+        // from the same reply window (messages right after the
+        // anchor): the text only repeats a card caption.
+        let lower = text.to_ascii_lowercase();
+        let anchor_pos = anchor_msg_id.and_then(|mid| g.messages.iter().position(|m| m.id == mid));
+        let start = anchor_pos.unwrap_or(0);
+        g.messages.iter().skip(start).any(|m| {
+          m.id != bubble_id
+            && m.media.iter().any(|a| {
+              Self::media_item_filename(a)
+                .map(|f| f.to_ascii_lowercase() == lower)
+                .unwrap_or(false)
+            })
+        })
+      }
+    };
+    if !should_drop {
+      return;
+    }
+    {
+      let mut locked = self.inner.lock().await;
+      if let Some(g) = locked
+        .store
+        .group_chats
+        .iter_mut()
+        .find(|g| g.id == group_id)
+      {
+        let before = g.messages.len();
+        g.messages.retain(|m| m.id != bubble_id);
+        if g.messages.len() == before {
+          return;
+        }
+        if save_store_atomic(&locked.store_path, &locked.store).is_err() {
+          return;
+        }
+        self.mark_store_dirty();
+      } else {
+        return;
+      }
+    }
+    crate::diag_log::diag_log(&format!(
+      "[muse-sidechat] dropped shell caption bubble msg_id={bubble_id} (media deduped to another bubble of this reply)"
+    ));
+    let snap = {
+      let locked = self.inner.lock().await;
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
   }
 
   /// Stack v0.5.26 (E8): cap media per message (max 10 items). The
@@ -28244,6 +28344,23 @@ impl SessionManager {
         if ah == bh {
           return true;
         }
+      }
+    }
+    // Stack v0.5.31 (E2): origin bridge — a part-derived twin keeps
+    // the daemon URL it was downloaded from in origin_url (patch B),
+    // while its raw-URL twin keeps that same URL in url. Same origin
+    // means the same source file, so they match even when one side
+    // never got cached (hash arm above cannot meet) and the names
+    // differ. URL equality only — no name fuzzy-matching, so the S5
+    // same-name-different-file rule is untouched.
+    if let Some(o) = a.origin_url.as_deref() {
+      if !o.is_empty() && o == b.url {
+        return true;
+      }
+    }
+    if let Some(o) = b.origin_url.as_deref() {
+      if !o.is_empty() && o == a.url {
+        return true;
       }
     }
     let (Some(an), Some(bn)) = (Self::media_item_filename(a), Self::media_item_filename(b))
@@ -31790,6 +31907,17 @@ impl SessionManager {
   /// members, or from the same member with different bytes/URLs;
   /// the same file under two URL spellings still dedups when both
   /// sides are cached (same hash). Pure, so the harness can test it.
+  /// Stack v0.5.31 (E2): a data: URL with no cache file yet uses
+  /// the SHA-256 first-16 of its decoded payload as identity — the
+  /// same value cache_media_bytes will use as the cache-file prefix
+  /// (see the D1 content_hash rule in protocol_muse.rs /
+  /// media_items_match). Before this, a data: twin keyed on its URL
+  /// string and never met its cached twin (keyed on the hash), so
+  /// the same video attached to two bubbles of one reply (mv4jx
+  /// 3.26 MB, 0.5.30: main bubble via text link, caption bubble via
+  /// part). Different bytes still hash differently — the S5
+  /// same-name-different-file guarantee is unchanged; an
+  /// undecodable/empty payload falls back to the URL string.
   fn media_retain_key(
     kind: &str,
     filename: &str,
@@ -31799,10 +31927,34 @@ impl SessionManager {
   ) -> String {
     let identity: String = match cache_file {
       Some(cf) => cf.split('-').next().unwrap_or("").to_string(),
+      None if url.starts_with("data:") => Self::data_url_payload_hash(url)
+        .unwrap_or_else(|| url.to_string()),
       None if !url.is_empty() => url.to_string(),
       None => String::new(),
     };
     format!("{kind}\u{1f}{filename}\u{1f}{sender_uuid}\u{1f}{identity}")
+  }
+
+  /// Stack v0.5.31 (E2): SHA-256 first-16-hex of a data: URL's
+  /// decoded payload — the cache-file prefix the bytes will carry
+  /// once cached. None when the payload is missing, empty, or not
+  /// valid base64 (the caller falls back to the URL string).
+  fn data_url_payload_hash(url: &str) -> Option<String> {
+    use base64::Engine;
+    use sha2::{Digest, Sha256};
+    let payload = url.strip_prefix("data:")?.split(',').nth(1)?;
+    if payload.is_empty() {
+      return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+      .decode(payload)
+      .ok()?;
+    if bytes.is_empty() {
+      return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    Some(format!("{:x}", hasher.finalize())[..16].to_string())
   }
 
   /// Stack v0.5.28 (S9): true when a moderator's reply @mentions

@@ -3747,11 +3747,13 @@ fn muse_normalize_payload_media_entry(entry: &Value, default_kind: &str) -> Opti
 /// kept) and a twin whose download succeeded (data: URL) still meet
 /// on the name. Anything else (a plain web link, a Gofile URL)
 /// contributes nothing: only an exact URL matches it.
-/// NOTE (accepted risk, same as F3 0.5.24): two DIFFERENT files
-/// that share kind + file name in one call merge on the name key.
-/// File names here carry a UUID, so a collision between different
-/// files is very unlikely — but it is possible, and it is
-/// documented, not hidden. Pure, so the harness can test it.
+/// NOTE (v0.5.31 E1): the name key is now only a fallback — see
+/// muse_attachment_is_duplicate. Two DIFFERENT files that share kind
+/// + file name NO LONGER merge when their rel keys differ (Allen's
+/// 4 different images all named "gambar", 0.5.30). The old accepted
+/// risk (F3 0.5.25) is closed for that case; the name key still
+/// merges twins where at least one side has no rel key. Pure, so the
+/// harness can test it.
 fn muse_attachment_media_keys(
   kind: &str,
   url: &str,
@@ -3857,7 +3859,20 @@ fn muse_attachment_is_duplicate(
   }
   out.iter().any(|e| {
     let (erel, ename) = muse_attachment_media_keys(&e.kind, &e.url, e.name.as_deref());
-    (rel_key.is_some() && erel == rel_key) || (name_key.is_some() && ename == name_key)
+    if rel_key.is_some() && erel == rel_key {
+      return true;
+    }
+    // Stack v0.5.31 (E1): two parts with DIFFERENT rel keys are
+    // different files — never merge them on the display name alone
+    // (Allen's 4 different images all named "gambar", 0.5.30:
+    // same image:name:gambar key, different rel/UUID/size). The
+    // name arm only disambiguates when at least one side has no
+    // rel key — a data: URL whose rel path is gone (the F3 twin:
+    // one spelling downloaded, the other kept as raw URL).
+    if rel_key.is_some() && erel.is_some() {
+      return false;
+    }
+    name_key.is_some() && ename == name_key
   })
 }
 
