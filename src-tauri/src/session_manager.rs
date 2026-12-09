@@ -29643,6 +29643,23 @@ impl SessionManager {
                 ));
                 break;
               }
+              // Stack v0.5.30 (D2): the file names this run attached
+              // to the anchor, lowercased, captured BEFORE sweep.media
+              // moves into attach_late_sweep_media below — a sweep
+              // text that only repeats one of them ("test.pdf") is
+              // the card caption, recognised in the texts loop below.
+              // Names only, never the bytes: a data: URL must not be
+              // cloned here.
+              let sweep_had_media = !sweep.media.is_empty();
+              let sweep_media_names: std::collections::HashSet<String> = sweep
+                .media
+                .iter()
+                .filter_map(|item| item.name.as_deref())
+                .map(|n| {
+                  n.rsplit('/').next().unwrap_or(n).trim().to_ascii_lowercase()
+                })
+                .filter(|n| !n.is_empty())
+                .collect();
               if !sweep.media.is_empty() {
                 mgr
                   .attach_late_sweep_media(&app_sweep, &gid, &mid, &text_sweep, sweep.media)
@@ -29670,6 +29687,26 @@ impl SessionManager {
                       .trim()
                       .to_string();
                   if tt_stripped.is_empty() || delivered_texts.contains(&tt_stripped) {
+                    continue;
+                  }
+                  // Stack v0.5.30 (D2): a sweep text that is ONLY the
+                  // file name of media this run attached to the anchor
+                  // ("test.pdf", "test.md"), or a bare media label
+                  // ("video"), is the card own caption, not a bubble:
+                  // the anchor already shows the name. Drop it instead
+                  // of opening a second bubble. A real sentence never
+                  // matches: the name match is whole-text equality
+                  // against an attached file, and the label list is
+                  // explicit (muse_is_media_label_text). Only when
+                  // this run attached media at all — a lone "video"
+                  // with no media attached stays a bubble.
+                  if sweep_had_media
+                    && (crate::protocol_muse::muse_is_media_label_text(&tt_stripped)
+                      || sweep_media_names.contains(&tt_stripped.to_ascii_lowercase()))
+                  {
+                    crate::diag_log::diag_log(&format!(
+                      "[muse-sidechat] late sweep run {run_no} dropped filename-only text {tt_stripped:?} (caption of attached media)"
+                    ));
                     continue;
                   }
                   let tt = t.trim().to_string();
