@@ -912,11 +912,16 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    // Stack v0.5.27 (V1/V2/V3/V4): native media file actions. Media files
-    // live in <cacheDir>/stack-media (written by the Rust side); the
-    // frontend only ever passes a bare file name, never an absolute path.
+    // Stack v0.5.31 (M4): native media file actions. Media files live
+    // in the PERSISTENT <filesDir>/media (written by the Rust side —
+    // the app data dir, not the evictable cache dir); the frontend
+    // only ever passes a bare file name, never an absolute path.
+    // The legacy <cacheDir>/stack-media dir is tried as a read-only
+    // fallback for files the startup migration could not move
+    // (transition aid; logged when used).
+    private fun mediaCacheDir(): File = File(activity.filesDir, "media")
 
-    private fun mediaCacheDir(): File = File(activity.cacheDir, "stack-media")
+    private fun legacyMediaCacheDir(): File = File(activity.cacheDir, "stack-media")
 
     private fun safeCacheFileName(raw: String): String? {
         val name = raw.substringAfterLast('/').substringAfterLast('\\').trim()
@@ -930,30 +935,45 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             Log.e("StackMedia", "D1 resolveMediaCacheFile: rejected unsafe name rawName=$rawName")
             return null
         }
+        // Stack v0.5.31 (M4): try the persistent dir first, then the
+        // legacy cache dir (files the startup migration could not move).
+        val dirs = listOf(mediaCacheDir(), legacyMediaCacheDir())
+        for ((index, dir) in dirs.withIndex()) {
+            val file = File(dir, name)
+            val resolved = try {
+                val canonicalDir = dir.canonicalPath
+                val canonicalFile = file.canonicalPath
+                if (!canonicalFile.startsWith("$canonicalDir${File.separator}")) null
+                else if (!file.isFile) null
+                else file
+            } catch (_: Exception) {
+                null
+            }
+            if (resolved != null) {
+                if (index > 0) {
+                    Log.i("StackMedia", "M4 resolveMediaCacheFile: found in LEGACY dir ${file.absolutePath}")
+                }
+                return resolved
+            }
+        }
+        // Not found in either dir: log the exact paths tried plus the
+        // dir listings, so a Rust/Kotlin path mismatch shows up in
+        // logcat next to the Rust D1 lines. Logcat only: no
+        // Kotlin-to-Diagnosis bridge exists in this plugin.
         val dir = mediaCacheDir()
         val file = File(dir, name)
-        val resolved = try {
-            val canonicalDir = dir.canonicalPath
-            val canonicalFile = file.canonicalPath
-            if (!canonicalFile.startsWith("$canonicalDir${File.separator}")) null
-            else if (!file.isFile) null
-            else file
+        val listing = try {
+            dir.list()?.joinToString(",") ?: "<null>"
         } catch (_: Exception) {
-            null
+            "<list failed>"
         }
-        if (resolved == null) {
-            // Stack v0.5.29 (D1): log the exact path tried plus the
-            // dir listing, so a Rust/Kotlin path mismatch shows up
-            // in logcat next to the Rust D1 lines. Logcat only: no
-            // Kotlin-to-Diagnosis bridge exists in this plugin.
-            val listing = try {
-                dir.list()?.joinToString(",") ?: "<null>"
-            } catch (_: Exception) {
-                "<list failed>"
-            }
-            Log.e("StackMedia", "D1 resolveMediaCacheFile: lookup failed tried=${file.absolutePath} dir=${dir.absolutePath} exists=${dir.exists()} isDir=${dir.isDirectory} list=[$listing] rawName=$rawName")
+        val legacyListing = try {
+            legacyMediaCacheDir().list()?.joinToString(",") ?: "<null>"
+        } catch (_: Exception) {
+            "<list failed>"
         }
-        return resolved
+        Log.e("StackMedia", "D1 resolveMediaCacheFile: lookup failed tried=${file.absolutePath} dir=${dir.absolutePath} exists=${dir.exists()} isDir=${dir.isDirectory} list=[$listing] legacyList=[$legacyListing] rawName=$rawName")
+        return null
     }
 
     private fun sanitizeDownloadName(raw: String, fallback: String): String {

@@ -173,6 +173,15 @@ interface StorageInfo {
   cacheBytes: number;
   webviewBytes: number;
   totalBytes: number;
+  // Stack v0.5.31 (M4): persistent media dir size + file count.
+  mediaBytes?: number;
+  mediaFiles?: number;
+}
+
+interface MediaClearResult {
+  ok: boolean;
+  removed: number;
+  freedBytes: number;
 }
 
 type ModalMode =
@@ -7050,10 +7059,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <div class="storage-rows">
               <div class="storage-row"><span>${tHtml("网页缓存")}</span><strong>${modal.storageInfo ? formatBytes(modal.storageInfo.webviewBytes) : "…"}</strong></div>
               <div class="storage-row"><span>${tHtml("应用缓存文件")}</span><strong>${modal.storageInfo ? formatBytes(modal.storageInfo.cacheBytes) : "…"}</strong></div>
+              <div class="storage-row"><span>${tHtml("媒体文件")}</span><strong>${modal.storageInfo ? `${formatBytes(modal.storageInfo.mediaBytes ?? 0)}${(modal.storageInfo.mediaFiles ?? 0) > 0 ? ` (${modal.storageInfo.mediaFiles})` : ""}` : "…"}</strong></div>
               <div class="storage-row total"><span>${tHtml("总计")}</span><strong>${modal.storageInfo ? formatBytes(modal.storageInfo.totalBytes) : "…"}</strong></div>
             </div>
             <div class="modal-hint">${tHtml("清理缓存只删文件缓存，不会退出登录：Cookie、会话与账号不受影响。")}</div>
             <button id="modal-clear-cache-btn" class="btn" type="button" ${saving || modal.storageBusy ? "disabled" : ""}>${modal.storageBusy ? t("清理中...") : t("清理缓存")}</button>
+            <div class="modal-hint">${tHtml("删除媒体会删掉所有已保存的图片、视频与文件，之后只显示提示、请让成员重新发送。清理缓存不会删媒体。")}</div>
+            <button id="modal-clear-media-btn" class="btn" type="button" ${saving || modal.storageBusy ? "disabled" : ""}>${modal.storageBusy ? t("清理中...") : t("删除媒体")}</button>
             ${modal.storageMsg ? `<div class="modal-hint">${escapeHtml(modal.storageMsg)}</div>` : ""}
           </div>
           ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(modal.error)}</div>` : ""}
@@ -16057,6 +16069,39 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     } catch (err) {
       if (modal === cur && modal.kind === "settings") {
         modal.storageMsg = t("清理失败：{0}", String(err));
+      }
+    } finally {
+      if (modal === cur && modal.kind === "settings") {
+        modal.storageBusy = false;
+        render();
+      }
+    }
+  });
+
+  // Stack v0.5.31 (M4): explicit "delete media" — removes every file
+  // in the persistent media dir. Media deleted this way shows the
+  // honest M3 placeholder afterwards (ask the member to resend).
+  document.querySelector("#modal-clear-media-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "settings" || modal.storageBusy) return;
+    const cur = modal;
+    cur.storageBusy = true;
+    cur.storageMsg = undefined;
+    render();
+    try {
+      const res = await invoke<MediaClearResult>("clear_media_files");
+      if (modal === cur && modal.kind === "settings") {
+        modal.storageMsg = t("媒体已删除 {0} 个文件，释放 {1}。", String(res.removed), formatBytes(res.freedBytes));
+        // Refresh the numbers directly (refreshStorageInfo early-returns
+        // while storageBusy is true, and we are still busy here).
+        try {
+          modal.storageInfo = await invoke<StorageInfo>("get_storage_info");
+        } catch {
+          // keep the previous display — storage is best-effort
+        }
+      }
+    } catch (err) {
+      if (modal === cur && modal.kind === "settings") {
+        modal.storageMsg = t("删除失败：{0}", String(err));
       }
     } finally {
       if (modal === cur && modal.kind === "settings") {

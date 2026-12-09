@@ -5421,10 +5421,10 @@ pub struct SessionManager {
   direct_inflight_cancels:
     std::sync::Mutex<HashMap<(ProviderId, String, String), tokio::sync::oneshot::Sender<()>>>,
   cue_listeners: std::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>,
-  /// Stack v0.5.27 (V1): the app cache dir media files are written
-  /// to (`<cache>/stack-media`). Derived from the data dir in new()
-  /// (exact on Android); `set_media_cache_dir` overrides it with the
-  /// real `app.path().app_cache_dir()` from setup when they differ.
+  /// Stack v0.5.27 (V1): the media files dir. Stack v0.5.31 (M4): the
+  /// PERSISTENT `<app_data>/media` dir (storage::media_dir), derived
+  /// from the data dir in new() — it is no longer under the evictable
+  /// app cache dir, and nothing overrides it after construction.
   media_cache_dir: std::sync::Mutex<PathBuf>,
   inner: Mutex<InnerState>,
 }
@@ -5434,28 +5434,48 @@ impl SessionManager {
     let store_path = app_data_dir.join("accounts.json");
     let mut loaded = load_or_migrate_store(&store_path);
     // Stack v0.5.27 (V1): load-time media migration — decode legacy
-    // data: URLs in the store into `<cache>/stack-media` files and
-    // fill `cache_file`, so the first snapshot after startup no longer
+    // data: URLs in the store into media-dir files and fill
+    // `cache_file`, so the first snapshot after startup no longer
     // ships ~67 MB base64 strings for old videos. Best-effort per
     // item (see migrate_store_media_to_cache); a failed save here is
     // non-fatal — the in-memory store is already migrated and the
     // next save persists it.
-    let media_cache_dir = crate::storage::media_cache_dir(
+    // Stack v0.5.31 (M4): the media dir is now the PERSISTENT
+    // `<app_data>/media` (storage::media_dir), derived straight from
+    // the real app_data_dir setup passes in — no derived cache dir,
+    // no set_media_cache_dir override any more.
+    let media_cache_dir = crate::storage::media_dir(&app_data_dir);
+    // Stack v0.5.31 (M4): one-time move from the old cache location
+    // (`<app_cache>/stack-media`, 0.5.27–0.5.30) into the persistent
+    // dir, before the load-time migration runs, so moved files are
+    // already in place when attachments resolve them. Runs every
+    // startup but is a no-op once the old dir is gone (read_dir
+    // fails fast); a failed move never deletes anything.
+    let legacy_dir = crate::storage::legacy_media_cache_dir(
       &crate::storage::derive_app_cache_dir(&app_data_dir),
     );
-    // Stack v0.5.29 (D1): log the derived cache paths at startup so
-    // the Diagnosis log shows which dir the writer started from,
-    // before setup overrides it with the real app_cache_dir.
+    let (moved, deduped, left) =
+      crate::storage::migrate_media_to_persistent_dir(&legacy_dir, &media_cache_dir);
+    if moved > 0 || deduped > 0 || left > 0 {
+      crate::diag_log::diag_log(&format!(
+        "[muse-media] M4 migration: moved {moved} files from {} (+{deduped} already present), {left} left behind",
+        legacy_dir.display()
+      ));
+    }
+    // Stack v0.5.31 (M4): cap the persistent dir at startup
+    // (prune_media_dir also runs after each new file is cached).
+    crate::storage::prune_media_dir(
+      &media_cache_dir,
+      crate::storage::MEDIA_DIR_MAX_BYTES,
+    );
+    // Stack v0.5.29 (D1): log the media paths at startup so the
+    // Diagnosis log shows which dir the writer started from.
     crate::diag_log::diag_log(&format!(
-      "[muse-media] D1 startup cache paths: app_data_dir={} derived media dir={}",
+      "[muse-media] M4 startup media paths: app_data_dir={} persistent media dir={} legacy dir={}",
       app_data_dir.display(),
-      media_cache_dir.display()
+      media_cache_dir.display(),
+      legacy_dir.display()
     ));
-    // Stack v0.5.29 (D1): recover files stranded by the 0.5.27/0.5.28
-    // double-join (written to <cache>/stack-media/stack-media/)
-    // before the load-time migration runs, so recovered files are
-    // already in place when attachments resolve them.
-    crate::storage::recover_nested_media_cache(&media_cache_dir);
     let (migrated, failed) =
       crate::storage::migrate_store_media_to_cache(&mut loaded.store, &media_cache_dir);
     if migrated > 0 || failed > 0 {
@@ -28602,47 +28622,12 @@ impl SessionManager {
     ));
   }
 
-  /// Stack v0.5.27 (V1): the media cache dir (`<app cache>/stack-media`).
+  /// Stack v0.5.27 (V1): the media dir (`<app_data>/media`, persistent
+  /// since 0.5.31 M4 — see storage::media_dir).
   pub fn media_cache_dir(&self) -> PathBuf {
     match self.media_cache_dir.lock() {
       Ok(g) => g.clone(),
       Err(e) => e.into_inner().clone(),
-    }
-  }
-
-  /// Stack v0.5.27 (V1): override the media cache dir with the real
-  /// app cache dir (R3 calls this from setup with
-  /// `app.path().app_cache_dir()`; on Android the derived dir already
-  /// matches, so this is a no-op there). Already-cached files are
-  /// moved to the new dir best-effort — cache_file names are
-  /// dir-independent, so a failed move only strands files that the
-  /// next migration re-creates on demand.
-  pub fn set_media_cache_dir(&self, app_cache_dir: PathBuf) {
-    let new_dir = crate::storage::media_cache_dir(&app_cache_dir);
-    // Stack v0.5.29 (D1): recovery must run even when the dir is
-    // unchanged (the common Android case — old == new early-returns
-    // below), so it runs here, before the early return.
-    crate::storage::recover_nested_media_cache(&new_dir);
-    let old_dir = match self.media_cache_dir.lock() {
-      Ok(g) => g.clone(),
-      Err(e) => e.into_inner().clone(),
-    };
-    if old_dir == new_dir {
-      return;
-    }
-    if let Ok(entries) = std::fs::read_dir(&old_dir) {
-      let _ = std::fs::create_dir_all(&new_dir);
-      for entry in entries.flatten() {
-        let src = entry.path();
-        let dst = new_dir.join(entry.file_name());
-        if !dst.exists() {
-          let _ = std::fs::rename(&src, &dst);
-        }
-      }
-    }
-    match self.media_cache_dir.lock() {
-      Ok(mut g) => *g = new_dir,
-      Err(mut e) => **e.get_mut() = new_dir,
     }
   }
 

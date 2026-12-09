@@ -117,6 +117,7 @@ const APP_COMMANDS: &[&str] = &[
   "clear_diag_log",
   "log_diag",
   "clear_app_cache",
+  "clear_media_files",
   "check_stack_update",
   "get_pending_shared_text",
   "set_group_muted",

@@ -532,9 +532,10 @@ pub struct GroupMediaAttachment {
   pub mime_type: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub name: Option<String>,
-  /// Stack v0.5.27 (V1): the media file's name inside
-  /// `<app_cache_dir>/stack-media` (file name only, never a path).
-  /// When set, the frontend renders the media from the cache file.
+  /// Stack v0.5.27 (V1): the media file's name inside the persistent
+  /// media dir (`<app_data>/media` since 0.5.31 M4) (file name only,
+  /// never a path). When set, the frontend renders the media from the
+  /// cache file.
   /// NOTE (v0.5.31): `url` is "" for downloaded image/video once the
   /// bytes are cached (see migrate_attachment_to_cache) — it is NOT
   /// the remote origin. Where the bytes came from lives in
@@ -562,8 +563,30 @@ pub struct GroupMediaAttachment {
 /// URL spelling write once and re-downloads reuse the file.
 pub const MEDIA_CACHE_MAX_BYTES: usize = 50 * 1024 * 1024;
 
-/// Stack v0.5.27 (V1): the media cache dir under an app cache dir.
-pub fn media_cache_dir(app_cache_dir: &Path) -> PathBuf {
+/// Stack v0.5.31 (M4): total-size cap for the persistent media dir.
+/// Media no longer lives in the evictable cache dir, so without a cap
+/// it would grow without bound. 500 MB covers months of group media
+/// (images ~0.5 MB, videos a few MB each); pruning deletes
+/// oldest-first, so recent media survives.
+pub const MEDIA_DIR_MAX_BYTES: u64 = 500 * 1024 * 1024;
+
+/// Stack v0.5.31 (M4): the persistent media dir under an app DATA dir
+/// (`<app_data>/media`). Media used to live in `<app_cache>/stack-media`
+/// — Android clears the cache dir from Settings and evicts it when
+/// storage runs low, which orphaned every cached image/video (0.5.30
+/// clear-cache test: all media "Image failed to load" after a Settings
+/// clear cache). The data dir survives both, so media now lives here.
+/// This fn is the single place that appends "media" — callers pass a
+/// dir that already IS the media dir and must never join again
+/// (same rule as the 0.5.29 D1 double-join fix).
+pub fn media_dir(app_data_dir: &Path) -> PathBuf {
+  app_data_dir.join("media")
+}
+
+/// Stack v0.5.31 (M4): the OLD media location (`<app_cache>/stack-media`)
+/// from 0.5.27–0.5.30, for the one-time startup migration only
+/// (migrate_media_to_persistent_dir). Nothing new is ever written here.
+pub fn legacy_media_cache_dir(app_cache_dir: &Path) -> PathBuf {
   app_cache_dir.join("stack-media")
 }
 
@@ -576,10 +599,10 @@ pub fn media_cache_dir(app_cache_dir: &Path) -> PathBuf {
 /// migration re-creates it on demand). Each moved file is logged so
 /// the Diagnosis log shows the repair.
 pub fn recover_nested_media_cache(media_dir: &Path) {
-  // Stack v0.5.29 (D1 hardening): the nested dir is named through
-  // the single join site media_cache_dir — the stranded dir is
-  // exactly "the media dir of the media dir".
-  let nested = media_cache_dir(media_dir);
+  // Stack v0.5.29 (D1 hardening): the stranded dir is exactly
+  // "<media_dir>/stack-media" — the old join site's output one level
+  // too deep (see the 0.5.28 double-join root cause).
+  let nested = media_dir.join("stack-media");
   let Ok(entries) = std::fs::read_dir(&nested) else {
     return;
   };
@@ -603,13 +626,107 @@ pub fn recover_nested_media_cache(media_dir: &Path) {
   let _ = std::fs::remove_dir(&nested);
 }
 
+/// Stack v0.5.31 (M4): one-time move of media files from the old cache
+/// location (`<app_cache>/stack-media`, 0.5.27–0.5.30) to the new
+/// persistent dir (`<app_data>/media`). Runs at startup in
+/// SessionManager::new, before the load-time migration. Nested
+/// double-join strays inside the old dir are recovered first, then
+/// every file is moved (rename). A file whose name already exists in
+/// the new dir is NOT copied twice — the cache file name carries the
+/// content hash (media_cache_file_name), so the same name IS the same
+/// bytes; the old copy is removed and counted as deduped. Returns
+/// (moved, deduped, left): `left` counts files that could not be
+/// moved — they stay in the old dir, are never deleted, and keep
+/// working through the repair path's origin_url fallback. The old dir
+/// itself is removed only when it ends up empty.
+pub fn migrate_media_to_persistent_dir(old_dir: &Path, new_dir: &Path) -> (usize, usize, usize) {
+  recover_nested_media_cache(old_dir);
+  let Ok(entries) = std::fs::read_dir(old_dir) else {
+    return (0, 0, 0);
+  };
+  let _ = std::fs::create_dir_all(new_dir);
+  let mut moved = 0usize;
+  let mut deduped = 0usize;
+  let mut left = 0usize;
+  for entry in entries.flatten() {
+    let src = entry.path();
+    if !src.is_file() {
+      continue;
+    }
+    let dst = new_dir.join(entry.file_name());
+    if dst.exists() {
+      if std::fs::remove_file(&src).is_ok() {
+        deduped += 1;
+      } else {
+        left += 1;
+      }
+      continue;
+    }
+    match std::fs::rename(&src, &dst) {
+      Ok(()) => moved += 1,
+      Err(_) => left += 1,
+    }
+  }
+  let _ = std::fs::remove_dir(old_dir);
+  (moved, deduped, left)
+}
+
+/// Stack v0.5.31 (M4): total-size cap for the persistent media dir.
+/// Deletes oldest-first (by mtime) until the dir fits under
+/// `max_bytes`. Runs at startup and after each new file is cached.
+/// Best-effort: never fails the write; a dir that cannot be read is
+/// left alone. Returns the number of files removed.
+pub fn prune_media_dir(media_dir: &Path, max_bytes: u64) -> usize {
+  let Ok(entries) = std::fs::read_dir(media_dir) else {
+    return 0;
+  };
+  let mut files: Vec<(u64, std::time::SystemTime, PathBuf)> = entries
+    .flatten()
+    .filter_map(|e| {
+      let p = e.path();
+      let m = std::fs::metadata(&p).ok()?;
+      if !m.is_file() {
+        return None;
+      }
+      Some((
+        m.len(),
+        m.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+        p,
+      ))
+    })
+    .collect();
+  let total: u64 = files.iter().map(|(s, _, _)| *s).sum();
+  if total <= max_bytes {
+    return 0;
+  }
+  files.sort_by_key(|(_, m, _)| *m);
+  let mut removed = 0usize;
+  let mut remaining = total;
+  for (size, _, path) in files {
+    if remaining <= max_bytes {
+      break;
+    }
+    if std::fs::remove_file(&path).is_ok() {
+      remaining = remaining.saturating_sub(size);
+      removed += 1;
+    }
+  }
+  if removed > 0 {
+    crate::diag_log::diag_log(&format!(
+      "[muse-media] M4 prune: removed {removed} oldest files, dir now ~{remaining} bytes (cap {max_bytes})"
+    ));
+  }
+  removed
+}
+
 /// Stack v0.5.27 (V1): derive the app cache dir from the app data
 /// dir (SessionManager::new only knows the data dir). On Android the
 /// data dir is `.../files` and the cache dir is its sibling `.../cache`
 /// — exactly what Tauri's `app_cache_dir()` returns. Anywhere else
-/// the cache lives under the data dir; `set_media_cache_dir` (R3,
-/// from setup, with the real `app.path().app_cache_dir()`) overrides
-/// it when the two disagree.
+/// the cache lives under the data dir.
+/// Stack v0.5.31 (M4): only used to locate the LEGACY media dir
+/// (`<app_cache>/stack-media`) for the one-time migration — no new
+/// media is ever written under the cache dir.
 pub fn derive_app_cache_dir(app_data_dir: &Path) -> PathBuf {
   if app_data_dir.file_name().map(|n| n == "files").unwrap_or(false) {
     if let Some(parent) = app_data_dir.parent() {
@@ -663,13 +780,14 @@ pub fn media_cache_file_name(bytes: &[u8], name: &str) -> String {
 /// existing file IS the same bytes. Returns the file name, or None
 /// when the bytes are over the cap or the write fails.
 ///
-/// Stack v0.5.29 (D1): `media_dir` is ALREADY `<app_cache>/stack-media`
-/// — every caller passes a dir that already ends in "stack-media"
-/// (SessionManager::media_cache_dir() or the load-time equivalent),
-/// so this fn uses it DIRECTLY and must never join "stack-media"
-/// again. v0.5.27/0.5.28 called `media_cache_dir(cache_dir)` here and
-/// wrote to `<cache>/stack-media/stack-media/`, while every reader
-/// (webview asset URL, Kotlin, get_media_cache_dir) looked in
+/// Stack v0.5.29 (D1): `media_dir` is ALREADY the media dir
+/// (`<app_data>/media` since 0.5.31 M4) — every caller passes a dir
+/// that already ends in "media" (SessionManager::media_cache_dir()
+/// or the load-time equivalent), so this fn uses it DIRECTLY and must
+/// never join "media" again. v0.5.27/0.5.28 called
+/// `media_cache_dir(cache_dir)` here and wrote to
+/// `<cache>/stack-media/stack-media/`, while every reader (webview
+/// asset URL, Kotlin, get_media_cache_dir) looked in
 /// `<cache>/stack-media/` — the 0.5.28 total media failure (writes
 /// succeeded, no "cache write failed", every read failed).
 /// Stack v0.5.29 (D1 logging): the write goes through File::create +
@@ -797,6 +915,12 @@ pub fn cache_media_bytes(media_dir: &Path, bytes: &[u8], name: &str) -> Option<S
       }
     });
   }
+  // Stack v0.5.31 (M4): the persistent dir grows without bound unless
+  // capped — prune oldest-first after each NEW file lands (not on
+  // reuse, so a cache hit never deletes anything). Best-effort.
+  if wrote {
+    prune_media_dir(media_dir, MEDIA_DIR_MAX_BYTES);
+  }
   Some(file_name)
 }
 
@@ -913,7 +1037,10 @@ pub fn migrate_attachment_to_cache(media_dir: &Path, att: &mut GroupMediaAttachm
 /// Stack v0.5.29 (D1): every attachment runs through
 /// migrate_attachment_to_cache (no cache_file skip here), so a stale
 /// cache_file whose file is gone gets repaired at load too — a stale
-/// ref cleared with no data: URL to rebuild from counts as failed.
+/// ref WITH a data: URL is cleared and re-migrated from it.
+/// Stack v0.5.31 (M3): a stale ref with NO data: URL is KEPT (not
+/// cleared) — the name is what the frontend placeholder and
+/// repair_media_attachment key off.
 pub fn migrate_store_media_to_cache(
   store: &mut AccountsStoreFile,
   media_dir: &Path,

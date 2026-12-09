@@ -125,6 +125,7 @@
     "allow-clear-diag-log",
     "allow-log-diag",
     "allow-clear-app-cache",
+    "allow-clear-media-files",
     "allow-check-stack-update",
     "allow-get-pending-shared-text",
     "allow-set-group-muted",

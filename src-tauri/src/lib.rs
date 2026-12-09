@@ -749,6 +749,13 @@ struct StorageInfo {
   cache_bytes: u64,
   webview_bytes: u64,
   total_bytes: u64,
+  // Stack v0.5.31 (M4): media lives in the persistent <app_data>/media
+  // dir now, so it is measured separately (it is NOT freed by clearing
+  // the cache — only by the explicit "delete media" button).
+  #[serde(default)]
+  media_bytes: u64,
+  #[serde(default)]
+  media_files: u64,
 }
 
 fn dir_size_recursive(path: &std::path::Path) -> u64 {
@@ -814,16 +821,77 @@ fn collect_storage_info(app: &AppHandle) -> StorageInfo {
       }
     }
   }
+  // Stack v0.5.31 (M4): the persistent media dir is measured separately
+  // and counted in the total (it is NOT freed by clearing the cache).
+  let mut media_bytes: u64 = 0;
+  let mut media_files: u64 = 0;
+  if let Ok(data_dir) = app.path().app_data_dir() {
+    let media = crate::storage::media_dir(&data_dir);
+    media_bytes = dir_size_recursive(&media);
+    if let Ok(entries) = std::fs::read_dir(&media) {
+      media_files = entries
+        .flatten()
+        .filter(|e| e.path().is_file())
+        .count() as u64;
+    }
+  }
   StorageInfo {
     cache_bytes,
     webview_bytes,
-    total_bytes: cache_bytes.saturating_add(webview_bytes),
+    media_bytes,
+    media_files,
+    total_bytes: cache_bytes
+      .saturating_add(webview_bytes)
+      .saturating_add(media_bytes),
   }
 }
 
 #[tauri::command]
 async fn get_storage_info(app: AppHandle) -> Result<StorageInfo, String> {
   Ok(collect_storage_info(&app))
+}
+
+// Stack v0.5.31 (M4): the explicit "delete media" button (Settings →
+// Storage). Deletes every file in the persistent media dir and
+// reports what was freed. Attachments that pointed at those files
+// become "gone" and show the honest M3 placeholder (repair cannot
+// rebuild Muse media) — the button label says so in the UI, and this
+// is the ONLY path that deletes media (clear cache never touches it).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaClearResult {
+  pub ok: bool,
+  pub removed: u64,
+  pub freed_bytes: u64,
+}
+
+#[tauri::command]
+async fn clear_media_files(app: AppHandle) -> Result<MediaClearResult, String> {
+  let dir = media_dir(&app)?;
+  let mut removed: u64 = 0;
+  let mut freed_bytes: u64 = 0;
+  if let Ok(entries) = std::fs::read_dir(&dir) {
+    for entry in entries.flatten() {
+      let p = entry.path();
+      if !p.is_file() {
+        continue;
+      }
+      let size = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+      if std::fs::remove_file(&p).is_ok() {
+        removed += 1;
+        freed_bytes = freed_bytes.saturating_add(size);
+      }
+    }
+  }
+  crate::diag_log::diag_log(&format!(
+    "[muse-media] M4 explicit media clear: removed {removed} files, freed {freed_bytes} bytes from {}",
+    dir.display()
+  ));
+  Ok(MediaClearResult {
+    ok: true,
+    removed,
+    freed_bytes,
+  })
 }
 
 // Stack v0.5.13 (P0-2): in-app diagnostic log. The [muse-sidechat]
@@ -861,11 +929,13 @@ async fn clear_app_cache(app: AppHandle) -> Result<StorageInfo, String> {
   if let Some(win) = app.get_webview_window("manager") {
     win.clear_all_browsing_data().map_err(|e| e.to_string())?;
   }
-  // The app cache dir only ever holds discardable data by definition —
-  // EXCEPT the media cache subdir (stack-media, v0.5.27 V1): deleting it
-  // would orphan every cached image/video/file the group chats reference
-  // (frontend would 404). Keep it; its files are bounded by the 50 MB
-  // media cap each and pruned only by an explicit media-cache clear.
+  // Stack v0.5.31 (M4): media no longer lives in the app cache dir
+  // (it moved to the persistent <app_data>/media), so clearing the
+  // cache can no longer orphan group media — the Settings clear cache
+  // and this in-app clear both leave it untouched. The "stack-media"
+  // exception below only guards a leftover OLD dir whose startup
+  // migration could not move every file (best-effort); it is not
+  // where media lives any more.
   if let Ok(cache_dir) = app.path().cache_dir() {
     clear_dir_contents_except(&cache_dir, "stack-media");
   }
@@ -1980,11 +2050,11 @@ async fn open_external_url(app: AppHandle, url: String) -> Result<(), String> {
   updater::open_external_url(&app, &url).await
 }
 
-// Stack v0.5.27 (V1/V2/V3/V4): native media file actions. The media cache
-// dir is <app_cache_dir>/stack-media (R1 writes the files there); the
-// frontend resolves a media URL as convertFileSrc(cacheDir + '/' +
-// cache_file), so get_media_cache_dir returns the stack-media dir itself,
-// not the bare app cache dir.
+// Stack v0.5.27 (V1/V2/V3/V4): native media file actions. The media dir
+// is the PERSISTENT `<app_data>/media` (0.5.31 M4 — storage::media_dir),
+// NOT the evictable app cache dir any more; the frontend resolves a
+// media URL as convertFileSrc(mediaDir + '/' + cache_file), so
+// get_media_cache_dir returns the media dir itself.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaActionResult {
@@ -2001,13 +2071,12 @@ pub struct MediaSaveResult {
   pub path: String,
 }
 
-fn media_cache_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-  // Stack v0.5.29 (D1 hardening): storage::media_cache_dir is the
-  // single place that appends "stack-media" — this fn must not join
-  // it a second time (see the double-join root cause in
-  // storage::cache_media_bytes).
-  Ok(crate::storage::media_cache_dir(
-    &app.path().app_cache_dir().map_err(|e| e.to_string())?,
+fn media_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
+  // Stack v0.5.31 (M4): storage::media_dir is the single place that
+  // appends "media" — this fn must not join it a second time (same
+  // rule as the 0.5.29 D1 double-join fix).
+  Ok(crate::storage::media_dir(
+    &app.path().app_data_dir().map_err(|e| e.to_string())?,
   ))
 }
 
@@ -2027,7 +2096,7 @@ fn resolve_media_cache_file(
   if name.is_empty() || name == "." || name == ".." {
     return Err("Invalid media file name".to_string());
   }
-  let path = media_cache_dir(app)?.join(name);
+  let path = media_dir(app)?.join(name);
   if !path.is_file() {
     return Err("Media file not found in cache".to_string());
   }
@@ -2092,7 +2161,10 @@ fn open_media_file_desktop(app: &AppHandle, file_name: &str) -> MediaActionResul
 
 #[tauri::command]
 async fn get_media_cache_dir(app: AppHandle) -> Result<String, String> {
-  let dir = media_cache_dir(&app)?;
+  // Stack v0.5.31 (M4): the name stays (the frontend invokes it), but
+  // the dir is now the persistent <app_data>/media, not the old
+  // <app_cache>/stack-media.
+  let dir = media_dir(&app)?;
   // Best-effort: make sure the dir exists so convertFileSrc never points
   // at a missing folder before the first media file lands.
   let _ = std::fs::create_dir_all(&dir);
@@ -2412,31 +2484,14 @@ pub fn run() {
     .setup(|app| {
       let app_data_dir = app.path().app_data_dir()?;
       let session_mgr = Arc::new(SessionManager::new(app_data_dir));
-      // Stack v0.5.27 (V1): align the media cache dir with the real app
-      // cache dir (no-op on Android where the derived dir already
-      // matches; on desktop it points at the dir get_media_cache_dir
-      // returns, so cached files resolve the same on both sides).
-      // Stack v0.5.29 (D1): log the real app cache dir next to the
-      // final media dir, so the Diagnosis log shows whether the
-      // derived dir (logged in SessionManager::new) and the real dir
-      // agree. The Kotlin activity.cacheDir side is printed by the
-      // resolveMediaCacheFile failure log in AccountSessionPlugin.kt.
-      match app.path().app_cache_dir() {
-        Ok(app_cache_dir) => {
-          session_mgr.set_media_cache_dir(app_cache_dir.clone());
-          crate::diag_log::diag_log(&format!(
-            "[muse-media] D1 startup cache paths: real app_cache_dir={} final media dir={}",
-            app_cache_dir.display(),
-            session_mgr.media_cache_dir().display()
-          ));
-        }
-        Err(err) => {
-          crate::diag_log::diag_log(&format!(
-            "[muse-media] D1 startup cache paths: real app_cache_dir lookup FAILED ({err}), keeping derived media dir {}",
-            session_mgr.media_cache_dir().display()
-          ));
-        }
-      }
+      // Stack v0.5.31 (M4): the media dir derives straight from the
+      // real app_data_dir in SessionManager::new — no derived cache
+      // dir, no set_media_cache_dir override any more. Log the final
+      // dir so the Diagnosis log shows where media actually lands.
+      crate::diag_log::diag_log(&format!(
+        "[muse-media] M4 startup: persistent media dir={}",
+        session_mgr.media_cache_dir().display()
+      ));
       app.manage(Arc::clone(&session_mgr));
 
       #[cfg(desktop)]
@@ -2738,6 +2793,7 @@ pub fn run() {
       clear_diag_log,
       log_diag,
       clear_app_cache,
+      clear_media_files,
     ])
     .build(tauri::generate_context!())
     .expect("error while building tauri application")
