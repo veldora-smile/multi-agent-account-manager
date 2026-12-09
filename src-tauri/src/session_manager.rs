@@ -28216,7 +28216,17 @@ impl SessionManager {
       return (false, String::new());
     };
     if let Some(f) = att.cache_file.clone() {
-      return (true, f);
+      // Stack v0.5.29 (D1): same staleness as
+      // migrate_attachment_to_cache — a set cache_file is not proof
+      // the file is still on disk. A dead name must not be returned
+      // as success; clear it and fall through to re-migrate below.
+      if self.media_cache_dir().join(&f).is_file() {
+        return (true, f);
+      }
+      crate::diag_log::diag_log(&format!(
+        "[muse-media] materialize: stale cache_file, file missing on disk, clearing and re-migrating (msg_id={msg_id} index={media_index} file={f})"
+      ));
+      att.cache_file = None;
     }
     if att.kind == "video" {
       crate::diag_log::diag_log(&format!(

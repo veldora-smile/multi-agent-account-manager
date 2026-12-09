@@ -698,15 +698,36 @@ pub fn parse_data_url(url: &str) -> Option<(String, Vec<u8>)> {
 
 /// Stack v0.5.27 (V1): move ONE attachment's data: URL into the
 /// media cache. Returns true when the attachment changed. Already
-/// cached items and non-data: URLs are untouched. On success the
-/// cache file is set and `url` is cleared (there is no remote origin
-/// to keep). On failure (bad base64, over the cap, write error) the
-/// `url` is ALSO cleared and `cache_file` stays None — the item is
-/// marked failed so no later pass ever tries to decode it again, and
-/// the frontend renders the failed placeholder instead.
+/// cached items (file still on disk) and non-data: URLs are
+/// untouched. On success the cache file is set and `url` is cleared
+/// (there is no remote origin to keep). On failure (bad base64, over
+/// the cap, write error) the `url` is ALSO cleared and `cache_file`
+/// stays None — the item is marked failed so no later pass ever tries
+/// to decode it again, and the frontend renders the failed
+/// placeholder instead.
+///
+/// Stack v0.5.29 (D1): a set `cache_file` is NOT proof the file is
+/// still on disk (Android may evict cache; the 0.5.28 double-join
+/// wrote files where no reader looked). When the file is gone, the
+/// stale ref is cleared and the attachment re-migrates from its
+/// data: URL; when there is no data: URL left to rebuild from, the
+/// cleared ref is still the honest state (no dead file for the
+/// frontend to chase). Every repair is logged with the path used —
+/// and a repair here only re-writes to the same dir, so the log is
+/// what proves which dir the writer actually used.
 pub fn migrate_attachment_to_cache(media_dir: &Path, att: &mut GroupMediaAttachment) -> bool {
-  if att.cache_file.is_some() {
-    return false;
+  if let Some(file) = att.cache_file.clone() {
+    let path = media_dir.join(&file);
+    if path.is_file() {
+      return false;
+    }
+    crate::diag_log::diag_log(&format!(
+      "[muse-media] stale cache_file repaired, file missing on disk, clearing and re-migrating (kind={} name={} path={})",
+      att.kind,
+      att.name.as_deref().unwrap_or("?"),
+      path.display()
+    ));
+    att.cache_file = None;
   }
   if !att.url.starts_with("data:") {
     return false;
@@ -743,6 +764,11 @@ pub fn migrate_attachment_to_cache(media_dir: &Path, att: &mut GroupMediaAttachm
 /// the ~67 MB string in every snapshot and still crashes the phone
 /// on open). Best-effort per item: one failure never aborts the
 /// migration or the load. Returns (migrated, failed).
+///
+/// Stack v0.5.29 (D1): every attachment runs through
+/// migrate_attachment_to_cache (no cache_file skip here), so a stale
+/// cache_file whose file is gone gets repaired at load too — a stale
+/// ref cleared with no data: URL to rebuild from counts as failed.
 pub fn migrate_store_media_to_cache(
   store: &mut AccountsStoreFile,
   media_dir: &Path,
@@ -752,17 +778,14 @@ pub fn migrate_store_media_to_cache(
   for g in store.group_chats.iter_mut() {
     for m in g.messages.iter_mut() {
       for att in m.media.iter_mut() {
-        if att.cache_file.is_some() || !att.url.starts_with("data:") {
-          continue;
-        }
-        let had_url = !att.url.is_empty();
+        let had_cache = att.cache_file.is_some();
         if migrate_attachment_to_cache(media_dir, att) {
           if att.cache_file.is_some() {
             migrated += 1;
           } else {
             failed += 1;
           }
-        } else if had_url {
+        } else if had_cache && att.cache_file.is_none() {
           failed += 1;
         }
       }
