@@ -1361,4 +1361,5 @@ export const english = {
   "文件分享失败": "Failed to share the file",
   "文件不存在": "File not found",
   "共 {0} 个网页参考": "{0} web references",
+  "共 {0} 个文件": "{0} files",
 } as const;

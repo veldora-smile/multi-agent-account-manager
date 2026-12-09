@@ -4415,35 +4415,90 @@ function renderGroupMediaItem(
   return renderGroupMediaFile(m, msgId, mediaIndex);
 }
 
+/** Stack v0.5.30 (D6a): is this "file" attachment really just a bare
+ * hyperlink the extractor turned into a card? Verified against Rust
+ * (protocol_muse.rs:7673, read-only): muse_plain_link_file_attachment
+ * turns a bare hyperlink — no MIME, no known extension — into kind
+ * "file", mime None, name = host-derived file name (e.g. a lone
+ * "https://example.com" becomes a big file card). A real file has a
+ * MIME or a filename extension; Gofile links lead to a real file or a
+ * meaningful preview, so they stay (compact) cards. */
+function mediaUrlPathHasFileExt(url: string): boolean {
+  const path = url.split(/[?#]/)[0] ?? "";
+  const last = path.split("/").pop() ?? "";
+  const dot = last.lastIndexOf(".");
+  if (dot <= 0 || dot === last.length - 1) return false;
+  return /^[a-z0-9]{1,10}$/i.test(last.slice(dot + 1));
+}
+
+function mediaIsPlainLinkCard(m: GroupMediaAttachment): boolean {
+  if (m.kind !== "file") return false;
+  if ((m.mimeType ?? "").trim()) return false;
+  const url = (m.url || "").trim();
+  if (!/^https?:\/\//i.test(url)) return false;
+  let host = "";
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (host === "gofile.io" || host.endsWith(".gofile.io")) return false;
+  return !mediaUrlPathHasFileExt(url);
+}
+
+/** Stack v0.5.30 (D6a): a bare hyperlink renders as inline clickable
+ * text instead of a big file card — same <a class="md-link"> the
+ * message text already uses for links, so it stays openable. */
+function renderGroupMediaPlainLink(m: GroupMediaAttachment): string {
+  const url = (m.url || "").trim();
+  const display = (m.name || "").trim() || url;
+  return `<a class="md-link group-media-plain-link" href="${escapeHtml(url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(display)}</a>`;
+}
+
 /** Stack v0.5.30 (D3): the collapse toggle row for a folded media
  * group — one row, tap to expand, tap again to collapse. */
 function renderMediaCollapseRow(
   msgId: string,
-  group: "web",
+  group: "web" | "file",
   count: number,
   expanded: boolean
 ): string {
-  const label = t("共 {0} 个网页参考", String(count));
+  const label =
+    group === "web"
+      ? t("共 {0} 个网页参考", String(count))
+      : t("共 {0} 个文件", String(count));
   return `<button class="group-media-collapse-btn" type="button" data-media-collapse="${escapeHtml(msgId)}:${group}"><span>${escapeHtml(label)}</span><span class="group-media-collapse-chev">${expanded ? "▾" : "▸"}</span></button>`;
 }
 
-/** Stack v0.5.30 (D3): a message's media attachments — images, videos
- * and deliberate files render as before; web-reference cards fold into
- * one "N referensi web" row once there are WEB_REF_COLLAPSE_MIN or
- * more (the answer text stays visible above them; only the cards hide).
- * Below the threshold the cards render normally. Folded references
- * move after the other media (they are noise, not the reply's content). */
+/** Stack v0.5.30 (D3/D6): a message's media attachments — images,
+ * videos and plain-link attachments render as before (links inline,
+ * never as cards); web-reference cards fold into one "N referensi web"
+ * row once there are WEB_REF_COLLAPSE_MIN or more (the answer text
+ * stays visible above them; only the cards hide); deliberate file
+ * cards fold into one "N file" row once there are FILE_COLLAPSE_MIN
+ * or more. Below the thresholds everything renders normally. Folded
+ * groups move after the other media (they are noise / bulk, not the
+ * reply's content). */
 const WEB_REF_COLLAPSE_MIN = 3;
+const FILE_COLLAPSE_MIN = 4;
 function renderGroupMessageMedia(
   mediaItems: GroupMediaAttachment[],
   msgId: string
 ): string {
   if (mediaItems.length === 0) return "";
   const webRefs: Array<{ m: GroupMediaAttachment; mediaIndex: number }> = [];
+  const files: Array<{ m: GroupMediaAttachment; mediaIndex: number }> = [];
   const rest: string[] = [];
   mediaItems.forEach((m, mediaIndex) => {
-    if (mediaIsWebReference(m)) webRefs.push({ m, mediaIndex });
-    else rest.push(renderGroupMediaItem(m, msgId, mediaIndex));
+    if (mediaIsWebReference(m)) {
+      webRefs.push({ m, mediaIndex });
+    } else if (mediaIsPlainLinkCard(m)) {
+      rest.push(renderGroupMediaPlainLink(m));
+    } else if (m.kind === "file") {
+      files.push({ m, mediaIndex });
+    } else {
+      rest.push(renderGroupMediaItem(m, msgId, mediaIndex));
+    }
   });
   const key = `${msgId}:web`;
   let webHtml = "";
@@ -4457,7 +4512,19 @@ function renderGroupMessageMedia(
       .map(({ m, mediaIndex }) => renderGroupMediaItem(m, msgId, mediaIndex))
       .join("");
   }
-  return `<div class="group-msg-media">${rest.join("")}${webHtml}</div>`;
+  const fileKey = `${msgId}:file`;
+  let filesHtml = "";
+  if (files.length >= FILE_COLLAPSE_MIN) {
+    const expanded = expandedMediaGroups.has(fileKey);
+    filesHtml = expanded
+      ? `<div class="group-media-collapse">${renderMediaCollapseRow(msgId, "file", files.length, true)}<div class="group-media-collapse-items">${files.map(({ m, mediaIndex }) => renderGroupMediaItem(m, msgId, mediaIndex)).join("")}</div></div>`
+      : renderMediaCollapseRow(msgId, "file", files.length, false);
+  } else {
+    filesHtml = files
+      .map(({ m, mediaIndex }) => renderGroupMediaItem(m, msgId, mediaIndex))
+      .join("");
+  }
+  return `<div class="group-msg-media">${rest.join("")}${filesHtml}${webHtml}</div>`;
 }
 
 /** Stack v0.5.27 (V1): media attachments may carry `cache_file` (R1,
