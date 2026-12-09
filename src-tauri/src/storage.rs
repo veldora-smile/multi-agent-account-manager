@@ -561,7 +561,10 @@ pub fn media_cache_dir(app_cache_dir: &Path) -> PathBuf {
 /// migration re-creates it on demand). Each moved file is logged so
 /// the Diagnosis log shows the repair.
 pub fn recover_nested_media_cache(media_dir: &Path) {
-  let nested = media_dir.join("stack-media");
+  // Stack v0.5.29 (D1 hardening): the nested dir is named through
+  // the single join site media_cache_dir — the stranded dir is
+  // exactly "the media dir of the media dir".
+  let nested = media_cache_dir(media_dir);
   let Ok(entries) = std::fs::read_dir(&nested) else {
     return;
   };

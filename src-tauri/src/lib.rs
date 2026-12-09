@@ -2002,13 +2002,13 @@ pub struct MediaSaveResult {
 }
 
 fn media_cache_dir(app: &AppHandle) -> Result<std::path::PathBuf, String> {
-  Ok(
-    app
-      .path()
-      .app_cache_dir()
-      .map_err(|e| e.to_string())?
-      .join("stack-media"),
-  )
+  // Stack v0.5.29 (D1 hardening): storage::media_cache_dir is the
+  // single place that appends "stack-media" — this fn must not join
+  // it a second time (see the double-join root cause in
+  // storage::cache_media_bytes).
+  Ok(crate::storage::media_cache_dir(
+    &app.path().app_cache_dir().map_err(|e| e.to_string())?,
+  ))
 }
 
 /// Resolve a bare media file name inside the media cache dir. The frontend
