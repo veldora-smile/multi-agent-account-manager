@@ -6765,6 +6765,9 @@ body,
   height: 44px;
   border-radius: 12px;
   flex-shrink: 0;
+  /* Stack v0.5.30 (D11): the Me logo is now an <img> (transparent
+     chibi) — cover the frame without distortion. */
+  object-fit: cover;
 }
 
 .me-profile-meta {

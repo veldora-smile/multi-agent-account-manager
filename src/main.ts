@@ -9148,7 +9148,12 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
     <div class="mobile-im-scroll">
       <div class="me-scroll-content">
         <div class="me-profile-card">
-          ${renderAppLogoSvg("me-profile-logo")}
+          ${/* Stack v0.5.30 (D11): Me header logo is the transparent
+               app icon (public/stack-chibi-transparent.png, copied to
+               dist by Vite like /logos/*.png) — NOT the generic-person
+               SVG. Only this call site changes; the desktop brand rail
+               still uses renderAppLogoSvg("wx-rail-brand-img"). */
+            `<img class="me-profile-logo" src="/stack-chibi-transparent.png" alt="Stack" />`}
           <div class="me-profile-meta">
             <div class="me-profile-name">Stack</div>
             <div class="me-profile-sub">${tHtml("{0} 个账号 · {1} 个群聊 · {2} 个 API/CLI", state.accounts.length, state.groupChats.length, extCount)}</div>
