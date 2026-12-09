@@ -4325,6 +4325,17 @@ function resolveGroupMessageSenderName(state: ManagerSnapshot, msg: GroupChatMes
   return acc?.alias || msg.senderName;
 }
 
+/** Stack v0.5.30 (D8): per-bubble send time (HH:MM, phone-local),
+ * bottom-right inside the bubble, WA/Telegram style. createdAtMs is
+ * populated for every source — the backend backfills 0 with now_ms
+ * (session_manager.rs:10222, group_transport.rs:77/111) — but a
+ * 0/empty value still falls back to "now" at render time rather than
+ * showing 07:00 (epoch) or nothing. */
+function bubbleTimeHtml(msg: GroupChatMessage): string {
+  const ms = msg.createdAtMs > 0 ? msg.createdAtMs : Date.now();
+  return `<span class="group-msg-time">${escapeHtml(formatShortTime(ms))}</span>`;
+}
+
 /** Stack v0.5.6 (item 6): quote shown above a user's reply message. */
 function renderGroupReplyQuote(msg: GroupChatMessage): string {
   if (!msg.replyToMsgId || !msg.replyToSnippet) return "";
@@ -9485,6 +9496,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                         ${userMediaHtml}
                         ${renderGroupReplyQuote(msg)}
                         ${msg.content.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, [])}</div>` : ""}
+                        ${bubbleTimeHtml(msg)}
                       </div>
                       ${msg.content.trim() ? `<div class="chat-msg-actions user"><button class="mini-link-btn" data-copy-direct-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("复制")}</button></div>` : ""}
                     </div>
@@ -9566,6 +9578,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                       ${bodyContent}
                       ${approvalHtml}
                       ${errHtml}
+                      ${bubbleTimeHtml(msg)}
                     </div>
                     ${copyBtnHtml || replyBtnHtml ? `<div class="chat-msg-actions assistant">${replyBtnHtml}${copyBtnHtml}</div>` : ""}
                   </div>
@@ -11692,6 +11705,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                       ${targetSummary}
                       ${renderGroupReplyQuote(msg)}
                       <div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>
+                      ${bubbleTimeHtml(msg)}
                     </div>
                   </div>
                   ${renderUserAvatarHtml()}
@@ -11887,6 +11901,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                     ${bodyContent}
                     ${relayEndNoticeHtml(msg)}
                     ${authCard}
+                    ${bubbleTimeHtml(msg)}
                   </div>
                 </div>
               </div>

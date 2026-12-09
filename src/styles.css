@@ -1925,7 +1925,7 @@ body,
 
 .mobile-shell .group-bubble {
   font-size: 14px;
-  padding: 9px 13px;
+  padding: 9px 13px 18px;
   border-radius: 15px;
 }
 
@@ -4039,7 +4039,7 @@ body,
 .group-bubble {
   position: relative;
   border-radius: 15px;
-  padding: 10px 14px;
+  padding: 10px 14px 18px;
   font-size: 13.5px;
   line-height: 1.58;
   text-align: left;
@@ -4073,6 +4073,24 @@ body,
 
 .group-bubble.assistant.has-error {
   border-color: #fecaca;
+}
+
+/* Stack v0.5.30 (D8): per-bubble send time (HH:MM), bottom-right
+   inside the bubble, WA/Telegram style. The bubble's extra bottom
+   padding above reserves a strip for it, so it never covers text or
+   media; pointer-events none so it never steals taps. */
+.group-msg-time {
+  position: absolute;
+  right: 10px;
+  bottom: 5px;
+  font-size: 11px;
+  line-height: 1;
+  color: var(--text-muted);
+  opacity: 0.85;
+  pointer-events: none;
+}
+.group-bubble.user .group-msg-time {
+  color: rgba(255, 255, 255, 0.75);
 }
 
 .group-msg-targets {
@@ -9672,7 +9690,7 @@ body,
 
 .wx-desktop .group-bubble {
   border-radius: 8px;
-  padding: 9px 13px;
+  padding: 9px 13px 18px;
   font-size: 13.5px;
 }
 
