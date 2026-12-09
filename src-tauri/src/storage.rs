@@ -611,16 +611,25 @@ pub fn media_cache_file_name(bytes: &[u8], name: &str) -> String {
 /// and never rewritten — the name carries the content hash, so an
 /// existing file IS the same bytes. Returns the file name, or None
 /// when the bytes are over the cap or the write fails.
-pub fn cache_media_bytes(cache_dir: &Path, bytes: &[u8], name: &str) -> Option<String> {
+///
+/// Stack v0.5.29 (D1): `media_dir` is ALREADY `<app_cache>/stack-media`
+/// — every caller passes a dir that already ends in "stack-media"
+/// (SessionManager::media_cache_dir() or the load-time equivalent),
+/// so this fn uses it DIRECTLY and must never join "stack-media"
+/// again. v0.5.27/0.5.28 called `media_cache_dir(cache_dir)` here and
+/// wrote to `<cache>/stack-media/stack-media/`, while every reader
+/// (webview asset URL, Kotlin, get_media_cache_dir) looked in
+/// `<cache>/stack-media/` — the 0.5.28 total media failure (writes
+/// succeeded, no "cache write failed", every read failed).
+pub fn cache_media_bytes(media_dir: &Path, bytes: &[u8], name: &str) -> Option<String> {
   if bytes.len() > MEDIA_CACHE_MAX_BYTES {
     return None;
   }
-  let dir = media_cache_dir(cache_dir);
-  if std::fs::create_dir_all(&dir).is_err() {
+  if std::fs::create_dir_all(media_dir).is_err() {
     return None;
   }
   let file_name = media_cache_file_name(bytes, name);
-  let path = dir.join(&file_name);
+  let path = media_dir.join(&file_name);
   if !path.is_file() {
     if std::fs::write(&path, bytes).is_err() {
       return None;
@@ -662,7 +671,7 @@ pub fn parse_data_url(url: &str) -> Option<(String, Vec<u8>)> {
 /// `url` is ALSO cleared and `cache_file` stays None — the item is
 /// marked failed so no later pass ever tries to decode it again, and
 /// the frontend renders the failed placeholder instead.
-pub fn migrate_attachment_to_cache(cache_dir: &Path, att: &mut GroupMediaAttachment) -> bool {
+pub fn migrate_attachment_to_cache(media_dir: &Path, att: &mut GroupMediaAttachment) -> bool {
   if att.cache_file.is_some() {
     return false;
   }
@@ -672,7 +681,7 @@ pub fn migrate_attachment_to_cache(cache_dir: &Path, att: &mut GroupMediaAttachm
   let url = std::mem::take(&mut att.url);
   let name = att.name.clone().unwrap_or_else(|| "file".to_string());
   match parse_data_url(&url) {
-    Some((_mime, bytes)) => match cache_media_bytes(cache_dir, &bytes, &name) {
+    Some((_mime, bytes)) => match cache_media_bytes(media_dir, &bytes, &name) {
       Some(file_name) => {
         att.cache_file = Some(file_name);
         true
@@ -703,7 +712,7 @@ pub fn migrate_attachment_to_cache(cache_dir: &Path, att: &mut GroupMediaAttachm
 /// migration or the load. Returns (migrated, failed).
 pub fn migrate_store_media_to_cache(
   store: &mut AccountsStoreFile,
-  cache_dir: &Path,
+  media_dir: &Path,
 ) -> (usize, usize) {
   let mut migrated = 0usize;
   let mut failed = 0usize;
@@ -714,7 +723,7 @@ pub fn migrate_store_media_to_cache(
           continue;
         }
         let had_url = !att.url.is_empty();
-        if migrate_attachment_to_cache(cache_dir, att) {
+        if migrate_attachment_to_cache(media_dir, att) {
           if att.cache_file.is_some() {
             migrated += 1;
           } else {
@@ -3595,6 +3604,29 @@ mod tests {
     std::fs::write(dir.join(".accounts.json.tmp.orphan"), b"x").unwrap();
     let _ = load_or_migrate_store(&path);
     assert!(!dir.join(".accounts.json.tmp.orphan").exists());
+    let _ = std::fs::remove_dir_all(&dir);
+  }
+
+  #[test]
+  fn cache_media_bytes_writes_directly_into_given_media_dir() {
+    // Stack v0.5.29 (D1): the 0.5.27/0.5.28 double-join wrote to
+    // <cache>/stack-media/stack-media/ while every reader looked in
+    // <cache>/stack-media/. The dir passed in already ends in
+    // "stack-media" — the file must land directly under it, and no
+    // nested stack-media dir may be created.
+    use super::{cache_media_bytes, media_cache_file_name};
+    let dir = std::env::temp_dir().join("stack-v0529-cache-media-bytes");
+    let _ = std::fs::remove_dir_all(&dir);
+    let file = cache_media_bytes(&dir, b"x", "a").expect("cache write succeeds");
+    assert_eq!(file, media_cache_file_name(b"x", "a"));
+    assert!(
+      dir.join(&file).is_file(),
+      "file must be directly under the given media dir"
+    );
+    assert!(
+      !dir.join("stack-media").exists(),
+      "no nested stack-media dir may be created"
+    );
     let _ = std::fs::remove_dir_all(&dir);
   }
 }
