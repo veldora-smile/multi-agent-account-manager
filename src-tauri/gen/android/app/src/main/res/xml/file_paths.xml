@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+  <external-path name="my_images" path="." />
+  <cache-path name="my_cache_images" path="." />
+  <!-- Stack v0.5.32 (F2): the Rust media dir is <app_data_dir>/media,
+       i.e. filesDir/../media. FileProvider canonicalizes the root in
+       addRoot (verified against androidx core 1.13.0 + 1.15.0
+       bytecode in the local gradle cache), so "../media" resolves to
+       the data-dir media folder and getUriForFile accepts files in
+       it. Without this root, open/share throw even when the file is
+       found. The legacy <cacheDir>/stack-media stays covered by
+       cache-path above. -->
+  <files-path name="stack_media" path="../media" />
+</paths>

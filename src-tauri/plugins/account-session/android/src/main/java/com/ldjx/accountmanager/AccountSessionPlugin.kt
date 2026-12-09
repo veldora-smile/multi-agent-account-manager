@@ -912,14 +912,18 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         }
     }
 
-    // Stack v0.5.31 (M4): native media file actions. Media files live
-    // in the PERSISTENT <filesDir>/media (written by the Rust side —
-    // the app data dir, not the evictable cache dir); the frontend
-    // only ever passes a bare file name, never an absolute path.
+    // Stack v0.5.32 (F2): native media file actions. Media files live
+    // in the PERSISTENT <app_data_dir>/media, written by the Rust
+    // side (storage::media_dir) — the app data dir, not the
+    // evictable cache dir. filesDir is <app_data_dir>/files, so the
+    // v0.5.31 M4 File(filesDir, "media") pointed at a DIFFERENT dir
+    // (.../files/media) and native open/save/share could never find
+    // Rust-written files ("File not found"). The frontend only ever
+    // passes a bare file name, never an absolute path.
     // The legacy <cacheDir>/stack-media dir is tried as a read-only
     // fallback for files the startup migration could not move
     // (transition aid; logged when used).
-    private fun mediaCacheDir(): File = File(activity.filesDir, "media")
+    private fun mediaCacheDir(): File = File(activity.applicationInfo.dataDir, "media")
 
     private fun legacyMediaCacheDir(): File = File(activity.cacheDir, "stack-media")
 
