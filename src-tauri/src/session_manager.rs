@@ -29111,6 +29111,34 @@ impl SessionManager {
     crate::protocol_client::media_filename_from_url(&item.url)
   }
 
+  /// Stack v0.5.39 (S1): drop a late-sweep text that is only the
+  /// caption of media already on the anchor bubble — a bare media
+  /// label ("video", "gambar", ...) or a filename that repeats an
+  /// attached file. The 13:50 WIB phone case proved the old gate:
+  /// the label arm only fired when THIS sweep run attached media
+  /// (sweep_had_media), so a "video" label slipped through when the
+  /// video was already on the anchor (skip known part, 0 media
+  /// attached) and became a stray bubble. The label arm now fires
+  /// when the anchor already carries media too, like the filename
+  /// arm (R15) already did. A lone label with no media anywhere
+  /// (this run or before) stays a bubble — it may be the member's
+  /// real terse reply. The caller dedups against delivered texts
+  /// BEFORE calling this, so the main reply text is never eaten
+  /// here. Pure, harness-tested.
+  fn should_drop_sweep_text(
+    tt_stripped: &str,
+    sweep_had_media: bool,
+    anchor_has_media: bool,
+    sweep_media_names: &std::collections::HashSet<String>,
+    anchor_media_names: &std::collections::HashSet<String>,
+  ) -> bool {
+    let tt_lower = tt_stripped.to_ascii_lowercase();
+    ((sweep_had_media || anchor_has_media)
+      && crate::protocol_muse::muse_is_media_label_text(tt_stripped))
+      || sweep_media_names.contains(&tt_lower)
+      || anchor_media_names.contains(&tt_lower)
+  }
+
   /// Stack v0.5.38: collect the media the next Review stage member
   /// receives, from the finished stages' bubbles. `stages` is
   /// (author alias, that stage bubble's media) in stage order.
@@ -31070,7 +31098,11 @@ impl SessionManager {
               // repeats one of them is the card caption even when this
               // run attached nothing (P2 skipped every part as already
               // attached). Names only, never the bytes.
-              let (skip_media, anchor_media_names) = {
+              // Stack v0.5.39 (S1): also capture whether the anchor
+              // carries ANY media — a bare media label ("video") is
+              // the caption of media already there even when this run
+              // attached nothing.
+              let (skip_media, anchor_media_names, anchor_has_media) = {
                 let locked = mgr.inner.lock().await;
                 locked
                   .store
@@ -31087,6 +31119,7 @@ impl SessionManager {
                         .map(|n| n.trim().to_ascii_lowercase())
                         .filter(|n| !n.is_empty())
                         .collect::<std::collections::HashSet<String>>(),
+                      !m.media.is_empty(),
                     )
                   })
                   .unwrap_or_default()
@@ -31190,15 +31223,23 @@ impl SessionManager {
                   // false, and "delta.md"/"fajar.py"/"gema.js" became
                   // text bubbles. The filename arm needs NO
                   // sweep_had_media gate — the file is visibly on the
-                  // anchor. The bare-label arm ("video") keeps the old
-                  // gate: a lone label with no media attached (this run
-                  // or before) stays a bubble.
-                  let tt_lower = tt_stripped.to_ascii_lowercase();
-                  if (sweep_had_media
-                    && crate::protocol_muse::muse_is_media_label_text(&tt_stripped))
-                    || sweep_media_names.contains(&tt_lower)
-                    || anchor_media_names.contains(&tt_lower)
-                  {
+                  // anchor.
+                  // Stack v0.5.39 (S1): the bare-label arm ("video")
+                  // now matches the filename arm — it fires when the
+                  // anchor ALREADY carries media (anchor_has_media),
+                  // not only when this run attached media. The 13:50
+                  // WIB case proved the old gate: the video was
+                  // already on the anchor (skip known part, 0 media
+                  // attached), so "video" became a stray bubble. A
+                  // lone label with no media anywhere (this run or
+                  // before) still stays a bubble.
+                  if Self::should_drop_sweep_text(
+                    &tt_stripped,
+                    sweep_had_media,
+                    anchor_has_media,
+                    &sweep_media_names,
+                    &anchor_media_names,
+                  ) {
                     crate::diag_log::diag_log(&format!(
                       "[muse-sidechat] late sweep run {run_no} dropped filename-only text {tt_stripped:?} (caption of attached media)"
                     ));
