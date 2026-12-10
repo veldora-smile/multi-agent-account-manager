@@ -102,6 +102,10 @@ pub struct GroupPromptStrings {
   pub review_attach_hark_fmt: &'static str, // {0} = filename
   pub final_attach_fmt: &'static str,  // {0} = filename
   pub review_attach_fmt: &'static str, // {0} = filename
+  // Stack v0.5.38: note naming the files forwarded from earlier
+  // Review stages to this stage's member. {0} = "author: file, file"
+  // lines joined by "; ".
+  pub review_forwarded_media_fmt: &'static str,
   pub truncated_note: &'static str,
   // -- stage labels (stored on reply messages, shown as pills) --
   pub stage_draft: &'static str,
@@ -269,7 +273,7 @@ const ZH: GroupPromptStrings = GroupPromptStrings {
   output_spec_marker: "[输出规范]",
   continue_ctx_note: "（请继续遵循本会话已提供的背景资料、群记忆与输出规范）",
   relay_marker: "[接力标记说明]",
-  relay_note_fmt: "你们正在群聊里协作讨论一个问题，你是其中一位成员，其他成员是：{0}。请认真阅读前面的讨论内容，直接回应其他成员的观点（赞同、补充、反驳或追问），不要各自独立回答，更不要只重复问题。你的回答要推动讨论向前：给出你的看法，并向某位成员提问或请他回应。结束时请在回答末尾写上 @成员名，点名下一位继续接力（例如：@小明 请继续）。只有当讨论已经得出明确结论、不需要任何人再补充时，才可以不写 @。",
+  relay_note_fmt: "你们正在群聊里协作讨论一个问题，你是其中一位成员，其他成员是：{0}。请认真阅读前面的讨论内容，直接回应其他成员的观点（赞同、补充、反驳或追问），不要各自独立回答，更不要只重复问题。你的回答要推动讨论向前：给出你的看法，并向某位成员提问或请他回应。结束时请在回答末尾写上 @成员名，点名下一位继续接力（例如：@alex.allen1991@haimail.top 请继续）。请写成员的完整名字（包括域名），只写一半无法识别，接力会中断。只有当讨论已经得出明确结论、不需要任何人再补充时，才可以不写 @。",
   question_label: "问题：",
   role_focus_short_fmt: "请侧重从「{0}」视角回答。",
   background_ref_label: "参考背景：",
@@ -285,7 +289,7 @@ const ZH: GroupPromptStrings = GroupPromptStrings {
   effort_note: "请根据用户消息调整回答的长度和深度：如果只是打招呼、测试或简短确认，请简短回答（一两句话）；如果是复杂问题或任务，再详细回答，不要啰嗦。",
   reply_ctx_marker: "[回复上下文]",
   reply_ctx_fmt: "用户正在回复你之前发的消息：“{1}”。请直接针对这条被回复的消息作答。",
-  plan_instruction_fmt: "你是本群的任务规划者。把下面的任务拆成具体子任务。规则：每行输出一个子任务；每行必须以被指派人提及开头，后跟\": \"和子任务，例如\"@Alice：起草大纲\"；只能指派给这些成员：{0}；最多 12 个子任务；请按本轮成员顺序分工——这是建议的默认做法；也可以偏离顺序分工，但要说明后果。如果用户自己分了任务，请直接按用户的分工执行，不要有阻力；不要自己执行子任务，只输出计划。",
+  plan_instruction_fmt: "你是本群的任务规划者。把下面的任务拆成具体子任务。规则：每行输出一个子任务；每行必须以被指派人提及开头，后跟\": \"和子任务，例如\"@Alice：起草大纲\"；只能指派给这些成员：{0}；提及必须用完整名字（包括域名），只写一半无法识别，分配会失败；最多 12 个子任务；请按本轮成员顺序分工——这是建议的默认做法；也可以偏离顺序分工，但要说明后果。如果用户自己分了任务，请直接按用户的分工执行，不要有阻力；不要自己执行子任务，只输出计划。",
   leader_role_fmt: "你是本群的 Leader。你的任务：把每条用户消息拆成具体子任务并分派给成员；你自己不要执行子任务，只输出计划。",
   leader_ctx_fmt: "本群的 Leader 是 {0}，负责把任务拆分给其他成员。",
   leader_announce_set_fmt: "已将 {0} 设为群 Leader。从现在起，你的每条消息会先交给 {0} 拆分成子任务，再分派给其他成员。",
@@ -313,6 +317,7 @@ const ZH: GroupPromptStrings = GroupPromptStrings {
   review_attach_hark_fmt: "请完整阅读我附带的 `{0}` 文档（内含待完善的方案要点），直接为我指出其中的漏洞、边界风险与遗漏并给出具体修改建议，请直接在回复正文完整输出内容，不要省略。如果初稿只是对打招呼/测试的简短回复，简短确认即可，不要展开成长篇分析。",
   final_attach_fmt: "请完整阅读附件 `{0}` 中的初稿与审阅意见，整合输出最终可直接落地的完整结论。如果只是简短的打招呼/测试，最终回答也保持简短（一两句话）。",
   review_attach_fmt: "请完整阅读附件 `{0}` 中的前期方案内容，检查其中的漏洞、边界风险与遗漏，并给出具体修正建议。如果初稿只是对打招呼/测试的简短回复，简短确认即可，不要展开成长篇分析。",
+  review_forwarded_media_fmt: "附带了来自 {0} 的文件——请打开并检查这些文件，作为你任务的一部分。",
   truncated_note: "...(后续超长内容已略)",
   stage_draft: "方案初稿",
   stage_review: "交叉评审",
@@ -323,7 +328,7 @@ const ZH: GroupPromptStrings = GroupPromptStrings {
   side_ctx_modes_marker: "[群聊模式——存入记忆]",
   side_ctx_mode_parallel_fmt: "并行：所有成员同时回答，各自负责自己的部分。Leader 在此模式下不起作用。适合分工。{0}",
   side_ctx_mode_review_fmt: "评审流：Leader 先制定计划/草稿，随后成员按顺序逐一检查改进，最后一个可解析的计划直接拆成子任务。适合一份成熟的答案。{0}",
-  side_ctx_mode_relay_fmt: "A2A 接力：Leader 开场讨论，随后讨论接续进行——提到 @姓名 的回复把讨论传给该成员；讨论卡住时，Leader 再作为主持人出场。适合讨论。{0}",
+  side_ctx_mode_relay_fmt: "A2A 接力：Leader 开场讨论，随后讨论接续进行——提到 @姓名 的回复把讨论传给该成员，请写完整名字（包括域名），不要只写一半；讨论卡住时，Leader 再作为主持人出场。适合讨论。{0}",
   side_ctx_active_mark: "[★ 当前激活模式]",
   side_ctx_mode_name_parallel: "并行",
   side_ctx_mode_name_review: "评审流",
@@ -345,9 +350,9 @@ const ZH: GroupPromptStrings = GroupPromptStrings {
   side_ctx_notif_shared_ctx: "群共享上下文已更新",
   side_ctx_notif_hops_fmt: "接力跳数上限改为 {0}",
   side_ctx_notif_legacy: "注意：这是旧的侧边对话，群上下文已在之前的对话中提供，本次不再重复发送完整上下文，仅发送最新动态。",
-  review_plan_fmt: "检查这份计划：修正任务分工（@alias）、补充缺少的子任务、删除不需要的、标注风险。重写一份完整且已修正的计划（保持 @alias: 子任务格式，最多 12 个子任务）。总结人同时承担一份实际工作是设计如此（总结是附加任务，不是替代工作），不要把这点当作问题指出。",
+  review_plan_fmt: "检查这份计划：修正任务分工（@alias）、补充缺少的子任务、删除不需要的、标注风险。提到成员时请用完整名字（包括域名）。重写一份完整且已修正的计划（保持 @alias: 子任务格式，最多 12 个子任务）。总结人同时承担一份实际工作是设计如此（总结是附加任务，不是替代工作），不要把这点当作问题指出。",
   review_roster_marker: "[成员顺序与角色]",
-  moderator_prompt_fmt: "你是本群讨论的主持人。讨论卡住了——请用 @alias 指定下一位成员，并用一句话说明为什么选他。不要自己回答问题。不要选择你自己。",
+  moderator_prompt_fmt: "你是本群讨论的主持人。讨论卡住了——请用 @alias 指定下一位成员，并用一句话说明为什么选他。请写成员的完整名字（包括域名），只写一半无法识别。不要自己回答问题。不要选择你自己。",
   moderator_close_prompt_fmt: "你是本群讨论的主持人，接力已经结束（{0}）。请做一次收尾：用简短的要点总结本轮讨论的结论，再列出下一步该做什么、由谁负责。不要 @任何成员，不要再提问，不要开启新一轮讨论。\n\n成员：{1}\n\n最后一条回复：\n{2}",
   relay_closing_unvisited_fmt: "以下成员在本轮接力中还没有发言：{0}。请在收尾中点名他们，说明他们尚未发言，不要虚构他们的贡献。",
   stage_relay_closed_all: "Relay 已结束：所有成员已发言",
@@ -374,7 +379,7 @@ const ID: GroupPromptStrings = GroupPromptStrings {
   output_spec_marker: "[Spesifikasi output]",
   continue_ctx_note: "(Terus ikuti latar belakang, memori grup, dan spesifikasi output yang sudah diberikan di percakapan ini)",
   relay_marker: "[Penjelasan penanda relay]",
-  relay_note_fmt: "Kalian sedang berdiskusi bersama di grup chat, kamu salah satu anggotanya, anggota lain: {0}. Baca diskusi sebelumnya dengan saksama, lalu tanggapi langsung pendapat anggota lain (setuju, tambahkan, sanggah, atau tanyakan lebih lanjut) — jangan menjawab sendiri-sendiri seperti tidak ada diskusi, dan jangan hanya mengulang pertanyaannya. Jawabanmu harus memajukan diskusi: sampaikan pendapatmu, lalu tanyakan sesuatu atau minta tanggapan dari anggota tertentu. Di akhir jawaban, tulis @nama anggota untuk menunjuk siapa yang lanjut menjawab (contoh: @alex.allen1991 lanjutkan). Hanya kalau diskusi sudah sampai kesimpulan yang jelas dan tidak ada lagi yang perlu ditambahkan, kamu boleh tidak menulis @.",
+  relay_note_fmt: "Kalian sedang berdiskusi bersama di grup chat, kamu salah satu anggotanya, anggota lain: {0}. Baca diskusi sebelumnya dengan saksama, lalu tanggapi langsung pendapat anggota lain (setuju, tambahkan, sanggah, atau tanyakan lebih lanjut) — jangan menjawab sendiri-sendiri seperti tidak ada diskusi, dan jangan hanya mengulang pertanyaannya. Jawabanmu harus memajukan diskusi: sampaikan pendapatmu, lalu tanyakan sesuatu atau minta tanggapan dari anggota tertentu. Di akhir jawaban, tulis @nama anggota untuk menunjuk siapa yang lanjut menjawab (contoh: @alex.allen1991@haimail.top lanjutkan). Tulis nama anggota SELENGKAPNYA sampai domain — tag setengah (misal @alex.miller96 saja) tidak dikenali dan rantai berhenti. Hanya kalau diskusi sudah sampai kesimpulan yang jelas dan tidak ada lagi yang perlu ditambahkan, kamu boleh tidak menulis @.",
   question_label: "Pertanyaan:",
   role_focus_short_fmt: "Fokuslah menjawab dari sudut pandang 「{0}」.",
   background_ref_label: "Latar belakang:",
@@ -390,7 +395,7 @@ const ID: GroupPromptStrings = GroupPromptStrings {
   effort_note: "Sesuaikan panjang dan kedalaman jawaban dengan pesan pengguna: kalau pesannya hanya sapaan, tes, atau konfirmasi singkat, jawab singkat saja (1-2 kalimat); kalau pertanyaannya kompleks atau butuh penjelasan, jawab seperlunya saja tanpa bertele-tele.",
   reply_ctx_marker: "[Konteks balasan]",
   reply_ctx_fmt: "Pengguna sedang membalas pesanmu sebelumnya: \"{1}\". Jawablah dengan merujuk langsung ke pesan yang dibalas itu.",
-  plan_instruction_fmt: "Kamu adalah perencana tugas untuk grup ini. Pecah tugas di bawah menjadi subtugas konkret. Aturan: keluarkan SATU subtugas per baris; setiap baris HARUS diawali mention penerima diikuti \": \" dan subtugasnya, contoh \"@Alice: buat kerangka\"; hanya tugaskan ke anggota ini: {0}; maksimal 12 subtugas; BAGIANMU SENDIRI DULU — baris pertama adalah bagianmu sendiri (tulis mention dirimu sendiri sebagai penerima), baru setelah itu bagi ke anggota lain; JANGAN cuma membagi tugas tanpa mengerjakan apa pun; anggota yang kamu tugaskan merangkum hasil akhir juga harus dapat satu bagian kerja nyata — merangkum itu tugas tambahan di atas bagian kerjanya, bukan penggantinya. Kalau tugas membangun atau menguji artefak (kode, dokumen, konfigurasi), bagian pertama WAJIB menghasilkan artefak lengkap dan versi itu yang jadi acuan; setiap subtugas uji/review WAJIB menyebut @pemilik artefak di barisnya supaya hasilnya ikut terkirim. Bagilah tugas mengikuti urutan anggota yang berlaku di ronde ini — itu panduan default; kamu boleh membagi di luar urutan, tapi sebutkan konsekuensinya. Kalau pengguna membagi tugas sendiri, ikuti tanpa friksi dan aturan bagian-sendiri tidak berlaku untukmu. Hanya keluarkan rencananya, jangan kerjakan subtugasnya di pesan ini.",
+  plan_instruction_fmt: "Kamu adalah perencana tugas untuk grup ini. Pecah tugas di bawah menjadi subtugas konkret. Aturan: keluarkan SATU subtugas per baris; setiap baris HARUS diawali mention penerima diikuti \": \" dan subtugasnya, contoh \"@Alice: buat kerangka\"; hanya tugaskan ke anggota ini: {0}; tulis mention penerima dengan nama LENGKAP sampai domain — mention setengah tidak dikenali dan penugasan gagal; maksimal 12 subtugas; BAGIANMU SENDIRI DULU — baris pertama adalah bagianmu sendiri (tulis mention dirimu sendiri sebagai penerima), baru setelah itu bagi ke anggota lain; JANGAN cuma membagi tugas tanpa mengerjakan apa pun; anggota yang kamu tugaskan merangkum hasil akhir juga harus dapat satu bagian kerja nyata — merangkum itu tugas tambahan di atas bagian kerjanya, bukan penggantinya. Kalau tugas membangun atau menguji artefak (kode, dokumen, konfigurasi), bagian pertama WAJIB menghasilkan artefak lengkap dan versi itu yang jadi acuan; setiap subtugas uji/review WAJIB menyebut @pemilik artefak di barisnya supaya hasilnya ikut terkirim. Bagilah tugas mengikuti urutan anggota yang berlaku di ronde ini — itu panduan default; kamu boleh membagi di luar urutan, tapi sebutkan konsekuensinya. Kalau pengguna membagi tugas sendiri, ikuti tanpa friksi dan aturan bagian-sendiri tidak berlaku untukmu. Hanya keluarkan rencananya, jangan kerjakan subtugasnya di pesan ini.",
   leader_role_fmt: "Kamu adalah Leader di grup ini. Tugasmu: pecah setiap pesan menjadi subtugas konkret dan tugaskan ke anggota, TERMASUK DIRIMU SENDIRI — kamu juga mengerjakan satu bagian, jangan cuma membagi tugas ke orang lain. Baris pertama rencanamu adalah bagianmu sendiri.",
   leader_ctx_fmt: "Leader grup ini adalah {0} — dialah yang membagi tugas ke anggota lain, dan dia juga mengerjakan satu bagiannya sendiri.",
   leader_announce_set_fmt: "{0} sekarang jadi Leader grup ini. Mulai sekarang, setiap pesanmu akan diteruskan dulu ke {0} untuk dibagi jadi subtugas ke anggota lain.",
@@ -418,6 +423,7 @@ const ID: GroupPromptStrings = GroupPromptStrings {
   review_attach_hark_fmt: "Baca lengkap dokumen `{0}` yang saya lampirkan (berisi poin-poin rencana yang masih perlu diperbaiki), lalu tunjukkan langsung celah, risiko batas, dan hal yang terlewat, serta berikan saran perbaikan yang konkret. Kalau drafnya hanya jawaban singkat untuk sapaan/tes, cukup konfirmasi singkat — jangan kembangkan menjadi analisis panjang. Tulis jawabannya langsung di badan balasan, ringkas dan langsung ke inti.",
   final_attach_fmt: "Baca lengkap draf awal dan masukan review dalam lampiran `{0}`, lalu susun kesimpulan akhir yang lengkap dan siap diterapkan. Jawab dengan ringkas dan langsung ke inti. Kalau pesannya hanya sapaan/tes singkat, jawaban akhirnya tetap singkat (1-2 kalimat).",
   review_attach_fmt: "Baca lengkap isi rencana sebelumnya dalam lampiran `{0}`, lalu periksa celah, risiko batas, dan hal yang terlewat, serta berikan saran perbaikan yang konkret. Jawab dengan ringkas dan langsung ke inti. Kalau drafnya hanya jawaban singkat untuk sapaan/tes, cukup konfirmasi singkat — jangan kembangkan menjadi analisis panjang.",
+  review_forwarded_media_fmt: "File terlampir dari {0} — buka dan periksa file-file ini sebagai bagian dari tugasmu.",
   truncated_note: "...(konten selanjutnya yang terlalu panjang telah dipotong)",
   stage_draft: "Draf awal",
   stage_review: "Review silang",
@@ -428,7 +434,7 @@ const ID: GroupPromptStrings = GroupPromptStrings {
   side_ctx_modes_marker: "[Mode grup — simpan ke memory]",
   side_ctx_mode_parallel_fmt: "Paralel: semua anggota menjawab bersamaan, masing-masing mengerjakan bagiannya sendiri. Leader tidak berpengaruh di mode ini. Cocok buat bagi tugas. {0}",
   side_ctx_mode_review_fmt: "Alur review: leader membuat rencana/draf, anggota berikutnya memeriksa dan memperbaiki satu per satu sesuai urutan, rencana terakhir yang bisa dibaca langsung dibagikan jadi subtugas. Cocok buat satu jawaban yang matang. {0}",
-  side_ctx_mode_relay_fmt: "Relay A2A: leader membuka diskusi, lalu diskusi sambung-menyambung — balasan yang menyebut @nama meneruskan diskusi ke anggota itu; kalau diskusi macet, leader dipanggil lagi sebagai moderator. Cocok buat diskusi. {0}",
+  side_ctx_mode_relay_fmt: "Relay A2A: leader membuka diskusi, lalu diskusi sambung-menyambung — balasan yang menyebut @nama meneruskan diskusi ke anggota itu; tulis nama lengkap sampai domain, jangan setengah; kalau diskusi macet, leader dipanggil lagi sebagai moderator. Cocok buat diskusi. {0}",
   side_ctx_active_mark: "[★ mode aktif saat ini]",
   side_ctx_mode_name_parallel: "Paralel",
   side_ctx_mode_name_review: "Alur review",
@@ -450,9 +456,9 @@ const ID: GroupPromptStrings = GroupPromptStrings {
   side_ctx_notif_shared_ctx: "konteks bersama grup diperbarui",
   side_ctx_notif_hops_fmt: "batas lompatan relay diubah ke {0}",
   side_ctx_notif_legacy: "catatan: ini side chat lama, konteks grup sudah ada di percakapan sebelumnya, jadi konteks lengkap tidak dikirim ulang — hanya update terbaru.",
-  review_plan_fmt: "Periksa rencana ini dan beri masukan: apa yang kurang, apa yang berisiko, apa yang perlu diubah. Periksa juga apakah rencana mengunci artefak (versi acuan) sebelum subtugas uji berjalan; kalau tidak, jadikan itu masukan utamamu. Tulis masukanmu dalam kalimat biasa — JANGAN menulis ulang rencana lengkap, JANGAN menulis baris berformat @nama: tugas, dan JANGAN menugaskan ulang siapa pun. Hanya leader/perencana yang boleh mem-posting rencana; tugasmu hanya memberi masukan, bukan membuat rencana baru. Perangkum yang juga mendapat satu bagian kerja nyata itu SUDAH BENAR — merangkum adalah tugas tambahan di atas bagian kerjanya, bukan pengganti; JANGAN jadikan itu sebagai masalah atau masukan.",
+  review_plan_fmt: "Periksa rencana ini dan beri masukan: apa yang kurang, apa yang berisiko, apa yang perlu diubah. Kalau menyebut nama anggota, pakai nama lengkapnya sampai domain. Periksa juga apakah rencana mengunci artefak (versi acuan) sebelum subtugas uji berjalan; kalau tidak, jadikan itu masukan utamamu. Tulis masukanmu dalam kalimat biasa — JANGAN menulis ulang rencana lengkap, JANGAN menulis baris berformat @nama: tugas, dan JANGAN menugaskan ulang siapa pun. Hanya leader/perencana yang boleh mem-posting rencana; tugasmu hanya memberi masukan, bukan membuat rencana baru. Perangkum yang juga mendapat satu bagian kerja nyata itu SUDAH BENAR — merangkum adalah tugas tambahan di atas bagian kerjanya, bukan pengganti; JANGAN jadikan itu sebagai masalah atau masukan.",
   review_roster_marker: "[Urutan anggota & peran]",
-  moderator_prompt_fmt: "Kamu moderator diskusi grup ini. Diskusi mentok — tunjuk SATU anggota berikutnya dengan @alias dan satu kalimat kenapa dia yang lanjut. Jangan jawab sendiri pertanyaannya. Jangan menunjuk dirimu sendiri.",
+  moderator_prompt_fmt: "Kamu moderator diskusi grup ini. Diskusi mentok — tunjuk SATU anggota berikutnya dengan @alias dan satu kalimat kenapa dia yang lanjut. Tulis nama lengkap anggota sampai domain, jangan setengah — tag setengah tidak dikenali. Jangan jawab sendiri pertanyaannya. Jangan menunjuk dirimu sendiri.",
   moderator_close_prompt_fmt: "Kamu moderator diskusi grup ini, relay sudah berakhir ({0}). Buat SATU pesan penutup: rangkum kesimpulan diskusi dalam poin singkat, lalu nyatakan status: SELESAI atau BELUM. Kalau BELUM, tulis langkah lanjut — apa yang harus dilakukan, siapa penanggung jawabnya, dan bagian mana yang belum ada buktinya. Jangan @mention siapa pun, jangan ajukan pertanyaan baru, jangan mulai ronde baru.\n\nAnggota: {1}\n\nBalasan terakhir:\n{2}",
   relay_closing_unvisited_fmt: "Anggota berikut belum sempat bicara di ronde relay ini: {0}. Sebutkan nama mereka di penutupmu sebagai anggota yang belum kebagian giliran, dan jangan mengarang kontribusi mereka.",
   stage_relay_closed_all: "Relay selesai: semua anggota sudah bicara",
@@ -479,7 +485,7 @@ const EN: GroupPromptStrings = GroupPromptStrings {
   output_spec_marker: "[Output spec]",
   continue_ctx_note: "(Keep following the background, group memory, and output spec already provided in this conversation)",
   relay_marker: "[Relay marker note]",
-  relay_note_fmt: "You are discussing a question together in a group chat; you are one of the members, the others are: {0}. Read the discussion so far carefully, then respond directly to what other members said (agree, add to it, challenge it, or ask a follow-up) — do not answer in isolation as if there were no discussion, and do not just repeat the question. Your reply should move the discussion forward: give your view, then ask something or invite a specific member to respond. At the end of your reply, write @member-name to pick who continues the relay (e.g. @alex.allen1991 please continue). Only when the discussion has reached a clear conclusion and nobody needs to add anything may you leave out the @.",
+  relay_note_fmt: "You are discussing a question together in a group chat; you are one of the members, the others are: {0}. Read the discussion so far carefully, then respond directly to what other members said (agree, add to it, challenge it, or ask a follow-up) — do not answer in isolation as if there were no discussion, and do not just repeat the question. Your reply should move the discussion forward: give your view, then ask something or invite a specific member to respond. At the end of your reply, write @member-name to pick who continues the relay (e.g. @alex.allen1991@haimail.top please continue). Write the member's FULL name including the domain — a partial tag (e.g. @alex.miller96 on its own) is not recognised and the chain stops. Only when the discussion has reached a clear conclusion and nobody needs to add anything may you leave out the @.",
   question_label: "Question:",
   role_focus_short_fmt: "Focus on answering from the 「{0}」 perspective.",
   background_ref_label: "Background:",
@@ -495,7 +501,7 @@ const EN: GroupPromptStrings = GroupPromptStrings {
   effort_note: "Match the length and depth of your reply to the user's message: if it is just a greeting, a test, or a short confirmation, reply briefly (1-2 sentences); if it is a complex question or task, answer as thoroughly as needed without padding.",
   reply_ctx_marker: "[Reply context]",
   reply_ctx_fmt: "The user is replying to your earlier message: \"{1}\". Answer with direct reference to that message.",
-  plan_instruction_fmt: "You are the task planner for this group. Break the task below into concrete subtasks. Rules: output ONE subtask per line; each line MUST start with the assignee mention followed by \": \" and the subtask, e.g. \"@Alice: draft the outline\"; only assign to these members: {0}; at most 12 subtasks; YOUR OWN PART FIRST — the first line is your own part (write your own mention as the assignee), then assign the rest to the other members; do NOT just hand out tasks without doing any work yourself; the member you assign to summarize the final result must also get one real work part — summarizing is an extra job on top of their work part, not a replacement for it. If the task builds or tests an artifact (code, document, configuration), the first part MUST produce the complete artifact and that version is the reference; every test/review subtask MUST name the artifact owner (@alias) in its line so the result is carried over. Split the tasks following the member order for this round — that is the suggested default; you may assign off-order, but state the consequence. If the user assigned the tasks themselves, follow it without friction and the own-part rule does not apply to you. Only output the plan in this message, do not do the subtasks here.",
+  plan_instruction_fmt: "You are the task planner for this group. Break the task below into concrete subtasks. Rules: output ONE subtask per line; each line MUST start with the assignee mention followed by \": \" and the subtask, e.g. \"@Alice: draft the outline\"; only assign to these members: {0}; write the assignee mention with the FULL name including the domain — a partial mention is not recognised and the assignment fails; at most 12 subtasks; YOUR OWN PART FIRST — the first line is your own part (write your own mention as the assignee), then assign the rest to the other members; do NOT just hand out tasks without doing any work yourself; the member you assign to summarize the final result must also get one real work part — summarizing is an extra job on top of their work part, not a replacement for it. If the task builds or tests an artifact (code, document, configuration), the first part MUST produce the complete artifact and that version is the reference; every test/review subtask MUST name the artifact owner (@alias) in its line so the result is carried over. Split the tasks following the member order for this round — that is the suggested default; you may assign off-order, but state the consequence. If the user assigned the tasks themselves, follow it without friction and the own-part rule does not apply to you. Only output the plan in this message, do not do the subtasks here.",
   leader_role_fmt: "You are the Leader of this group. Your job: split every message into concrete subtasks and assign them to the members, INCLUDING YOURSELF — you also do one part yourself, do not just hand tasks to others. The first line of your plan is your own part.",
   leader_ctx_fmt: "The Leader of this group is {0} — they split tasks among the members, and they also do one part themselves.",
   leader_announce_set_fmt: "{0} is now the Leader of this group. From now on, your messages will first go to {0} to be split into subtasks for the other members.",
@@ -523,6 +529,7 @@ const EN: GroupPromptStrings = GroupPromptStrings {
   review_attach_hark_fmt: "Read the attached `{0}` document in full (it contains the points of the plan that still needs work), then point out its gaps, edge risks, and omissions directly, and give concrete suggestions for improvement. If the draft is just a brief reply to a greeting/test, a short confirmation is enough — don't expand it into a long analysis. Write the answer directly in the reply body, briefly and to the point.",
   final_attach_fmt: "Read the draft and review comments in the attached `{0}` in full, then produce a complete, ready-to-use final conclusion. Keep it brief and to the point. If the message is just a short greeting/test, keep the final reply brief (1-2 sentences).",
   review_attach_fmt: "Read the earlier plan in the attached `{0}` in full, then check it for gaps, edge risks, and omissions, and give concrete suggestions for fixes. Keep it brief and to the point. If the draft is just a brief reply to a greeting/test, a short confirmation is enough — don't expand it into a long analysis.",
+  review_forwarded_media_fmt: "Files attached from {0} — open and check these files as part of your task.",
   truncated_note: "...(remaining overlong content omitted)",
   stage_draft: "Draft",
   stage_review: "Cross-review",
@@ -533,7 +540,7 @@ const EN: GroupPromptStrings = GroupPromptStrings {
   side_ctx_modes_marker: "[Group modes — save to memory]",
   side_ctx_mode_parallel_fmt: "Parallel: all members answer at the same time, each doing their own part. The Leader has no effect in this mode. Good for splitting work. {0}",
   side_ctx_mode_review_fmt: "Review flow: the Leader writes a plan/draft, then each member checks and improves it in turn; the last readable plan is split into subtasks. Good for one well-considered answer. {0}",
-  side_ctx_mode_relay_fmt: "Relay A2A: the Leader opens the discussion, then it flows on — a reply that mentions @name passes the discussion to that member; if it stalls, the Leader is called back as moderator. Good for discussions. {0}",
+  side_ctx_mode_relay_fmt: "Relay A2A: the Leader opens the discussion, then it flows on — a reply that mentions @name passes the discussion to that member; write the full name including the domain, never a partial one; if it stalls, the Leader is called back as moderator. Good for discussions. {0}",
   side_ctx_active_mark: "[★ current active mode]",
   side_ctx_mode_name_parallel: "Parallel",
   side_ctx_mode_name_review: "Review flow",
@@ -555,9 +562,9 @@ const EN: GroupPromptStrings = GroupPromptStrings {
   side_ctx_notif_shared_ctx: "the group's shared context was updated",
   side_ctx_notif_hops_fmt: "the relay hop limit was changed to {0}",
   side_ctx_notif_legacy: "note: this is an older side chat, the group context was already given in earlier turns, so the full context is not sent again — only the latest updates.",
-  review_plan_fmt: "Check this plan and give your feedback: what is missing, what is risky, what should change. Also check whether the plan locks the artifact (reference version) before test subtasks run; if not, make that your main feedback. Write your feedback in plain sentences — do NOT rewrite the full plan, do NOT write any @name: task lines, and do NOT reassign anyone. Only the Leader/planner may post a plan; your job is to give feedback, not to make a new plan. The summarizer also having one real work part is CORRECT BY DESIGN — summarizing is an extra job on top of their work part, not a replacement; do NOT flag that as a problem.",
+  review_plan_fmt: "Check this plan and give your feedback: what is missing, what is risky, what should change. When you name a member, use their full name including the domain. Also check whether the plan locks the artifact (reference version) before test subtasks run; if not, make that your main feedback. Write your feedback in plain sentences — do NOT rewrite the full plan, do NOT write any @name: task lines, and do NOT reassign anyone. Only the Leader/planner may post a plan; your job is to give feedback, not to make a new plan. The summarizer also having one real work part is CORRECT BY DESIGN — summarizing is an extra job on top of their work part, not a replacement; do NOT flag that as a problem.",
   review_roster_marker: "[Member order & roles]",
-  moderator_prompt_fmt: "You are the moderator of this group discussion. The discussion is stuck — pick ONE member to continue with @alias and one sentence on why them. Do not answer the question yourself. Do not pick yourself.",
+  moderator_prompt_fmt: "You are the moderator of this group discussion. The discussion is stuck — pick ONE member to continue with @alias and one sentence on why them. Write the member's full name including the domain — a partial tag is not recognised. Do not answer the question yourself. Do not pick yourself.",
   moderator_close_prompt_fmt: "You are the moderator of this group discussion; the relay has ended ({0}). Write ONE closing message: summarize the discussion's conclusions in short bullet points, then state the status: DONE or NOT DONE. If NOT DONE, list the next steps — what needs doing, who owns each, and which part has no evidence yet. Do not @mention anyone, do not ask a new question, do not start a new round.\n\nMembers: {1}\n\nLast reply:\n{2}",
   relay_closing_unvisited_fmt: "The following members have not spoken yet in this relay round: {0}. Name them in your closing as members who did not get a turn, and do not invent contributions for them.",
   stage_relay_closed_all: "Relay finished: all members have spoken",
@@ -1099,5 +1106,67 @@ mod tests {
     let filled_zh = GroupPromptStrings::fill(ZH.relay_closing_unvisited_fmt, "@amorris");
     assert!(filled_zh.contains("@amorris"));
     assert!(filled_zh.contains("不要虚构"));
+  }
+
+  #[test]
+  fn v0538_full_name_mention_reminder() {
+    // Stack v0.5.38: every @mention routing point must tell members to
+    // tag the FULL name including the domain — a partial tag resolves
+    // to nobody (parse_at_mentions tokens are the full alias + a
+    // unique first segment only; "alex" is shared by Allen+Miller),
+    // which stalled the Grup chat 2 relay at amorris197 (Typing...
+    // stuck, 2026-12-10 11:46 WIB). The ID/EN relay examples
+    // themselves were partial ("@alex.allen1991") and are fixed to the
+    // full form here. ZH is checked via the ZH const directly —
+    // for_language falls back to EN for anything but id/en.
+    for lang in ["id", "en"] {
+      let p = for_language(lang);
+      assert!(
+        p.relay_note_fmt.contains("alex.allen1991@haimail.top"),
+        "relay example must use the full name ({lang})"
+      );
+      assert!(
+        !p.relay_note_fmt.contains("@alex.allen1991 lanjutkan")
+          && !p.relay_note_fmt.contains("@alex.allen1991 please continue"),
+        "no partial relay example may survive ({lang})"
+      );
+      assert!(
+        p.relay_note_fmt.contains("SELENGKAPNYA")
+          || p.relay_note_fmt.contains("FULL name"),
+        "relay must remind full-name tagging ({lang})"
+      );
+      assert!(
+        p.plan_instruction_fmt.contains("LENGKAP")
+          || p.plan_instruction_fmt.contains("FULL name"),
+        "plan must remind full-name mentions ({lang})"
+      );
+      assert!(
+        p.moderator_prompt_fmt.contains("lengkap")
+          || p.moderator_prompt_fmt.contains("full name"),
+        "moderator must remind full-name tagging ({lang})"
+      );
+      assert!(
+        p.review_plan_fmt.contains("lengkap")
+          || p.review_plan_fmt.contains("full name"),
+        "review feedback must remind full names ({lang})"
+      );
+      assert!(
+        p.side_ctx_mode_relay_fmt.contains("lengkap")
+          || p.side_ctx_mode_relay_fmt.contains("full name"),
+        "relay mode description must remind full names ({lang})"
+      );
+      assert!(
+        !p.review_forwarded_media_fmt.is_empty(),
+        "forwarded-media note missing ({lang})"
+      );
+    }
+    assert!(ZH.relay_note_fmt.contains("alex.allen1991@haimail.top"));
+    assert!(!ZH.relay_note_fmt.contains("@小明"));
+    assert!(ZH.relay_note_fmt.contains("完整名字"));
+    assert!(ZH.plan_instruction_fmt.contains("完整名字"));
+    assert!(ZH.moderator_prompt_fmt.contains("完整名字"));
+    assert!(ZH.review_plan_fmt.contains("完整名字"));
+    assert!(ZH.side_ctx_mode_relay_fmt.contains("完整名字"));
+    assert!(!ZH.review_forwarded_media_fmt.is_empty());
   }
 }
