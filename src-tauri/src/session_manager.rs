@@ -27953,9 +27953,10 @@ impl SessionManager {
     // the filename text — a logic flaw, not a duplicate). A fresh
     // turn's media always gets its own card. Dedupe only WITHIN this
     // reply (parts + markdown + plain-URL twins of the same file).
-    // Cross-message retain lives ONLY in the late sweep
-    // (attach_late_sweep_media), which attaches to an already-existing
-    // message and must not re-attach what is already there.
+    // Stack v0.5.37 (R23): the cross-message retain is gone from
+    // the late sweep too (attach_late_sweep_media) — same reason,
+    // proven HP 2026-12-10 09:24 (sweep dropped Allen's 4 files and
+    // Miller's sama.js as already on old messages).
     {
       let mut deduped: Vec<crate::storage::GroupMediaAttachment> = Vec::new();
       let mut dropped_within_reply = 0usize;
@@ -28676,49 +28677,21 @@ impl SessionManager {
         ));
         return;
       }
-      let msg_sender_uuid: String = m
-        .sender
-        .as_ref()
-        .map(|k| k.uuid.clone())
-        .unwrap_or_default();
-      let mut seen_owner: std::collections::HashMap<&str, &str> =
-        std::collections::HashMap::new();
-      // Stack v0.5.25 (F3): filename-keyed retain, alongside the
-      // exact-URL one — the same file under a second URL shape
-      // (muse.ai/sandbox:// vs <id>.metaaivm.com/media/raw) must not
-      // slip past the retain the way it did in the 19:31 video logs.
-      // Keyed by kind + normalized file name, like media_items_match.
-      // Stack v0.5.28 (S5): same member/content-aware retain key
-      // as attach_reply_media (see media_retain_key) — a different
-      // member's same-named file, or the same member's same-named
-      // file with different bytes/URL, is never dropped here.
-      let mut seen_name_owner: std::collections::HashMap<String, &str> =
-        std::collections::HashMap::new();
-      for m in g.messages.iter() {
-        let owner_uuid: String = m
-          .sender
-          .as_ref()
-          .map(|k| k.uuid.clone())
-          .unwrap_or_default();
-        for a in m.media.iter() {
-          // Stack v0.5.27 (V1): cached/failed items have url == "" —
-          // never index the empty URL (see attach_reply_media).
-          if !a.url.is_empty() {
-            seen_owner.entry(a.url.as_str()).or_insert(m.id.as_str());
-          }
-          if let Some(fname) = Self::media_item_filename(a) {
-            seen_name_owner
-              .entry(Self::media_retain_key(
-                &a.kind,
-                &fname,
-                &owner_uuid,
-                a.cache_file.as_deref(),
-                &a.url,
-              ))
-              .or_insert(m.id.as_str());
-          }
-        }
-      }
+      // Stack v0.5.37 (R23): NO cross-message retain on the sweep
+      // path either — mirrors R8 (0.5.35) on the turn path. The old
+      // group-wide once-only retain (v0.5.23 F6 + v0.5.25 F3
+      // filename-keyed arm) compared a sweep item against ALL older
+      // messages and dropped legitimate re-sends: proven HP
+      // 2026-12-10 09:24 — Allen's sweep found test.md/test.py/
+      // test.js/test.pdf but all four were dropped as already on an
+      // old message, and Miller's sama.js was dropped as already on
+      // his 08:21 message, so a 5-file reply showed 1 / 4 cards.
+      // A re-sent file in a NEW reply must show in that reply even
+      // if an identical file exists on an old message. Dedupe only
+      // WITHIN the message being attached to (media_items_match
+      // below — also dedups identical items within this sweep batch)
+      // plus the P2 pre-download skip guard upstream, which already
+      // stops re-downloading what the anchor holds.
       let mut merged = m.media.clone();
       for item in sweep_media {
         // Stack v0.5.26 (B5): UPGRADE, don't drop — the sweep managed
@@ -28747,44 +28720,10 @@ impl SessionManager {
             continue;
           }
         }
-        // Stack v0.5.23 (F6): log the retain drop (behaviour
-        // unchanged — media already on another group message is still
-        // skipped; an item already on THIS message is a self-dedup
-        // and is not logged). The retain is an exact-URL match plus,
-        // since v0.5.25 (F3), a kind + file name match.
-        if let Some(owner) = seen_owner.get(item.url.as_str()) {
-          if *owner != msg_id {
-            crate::diag_log::diag_log(&format!(
-              "[muse-sidechat] late sweep retain dropped media url={} already_on_msg={owner} (msg_id={msg_id})",
-              item.url
-            ));
-          }
-          continue;
-        }
-        // Stack v0.5.25 (F3): filename-keyed retain — an item whose
-        // kind + file name is already on a group message is the same
-        // file under a different URL shape, so it is dropped just
-        // like an exact-URL hit. An item already on THIS message is
-        // a self-dedup and is not logged (media_items_match below
-        // would drop it too); a same-name hit on ANOTHER message is
-        // logged, like the exact-URL retain.
-        if let Some(fname) = Self::media_item_filename(&item) {
-          if let Some(owner) = seen_name_owner.get(&Self::media_retain_key(
-            &item.kind,
-            &fname,
-            &msg_sender_uuid,
-            item.cache_file.as_deref(),
-            &item.url,
-          )) {
-            if *owner != msg_id {
-              crate::diag_log::diag_log(&format!(
-                "[muse-sidechat] late sweep retain dropped media name={fname} kind={} already_on_msg={owner} (msg_id={msg_id})",
-                item.kind
-              ));
-            }
-            continue;
-          }
-        }
+        // Stack v0.5.37 (R23): the two cross-message retain checks
+        // (exact-URL + filename-keyed, v0.5.23 F6 / v0.5.25 F3)
+        // were removed here — see the R23 note above. Only the
+        // within-message self-dedup below remains.
         // Stack v0.5.24 (F3): self-dedup against THIS message is
         // representation-aware (media_items_match), not a plain url
         // compare — the turn stores a downloaded data: URL while the
@@ -32218,65 +32157,6 @@ impl SessionManager {
       let inline: String = trimmed.chars().take(fallback_limit).collect();
       (inline, Some(trimmed.to_string()))
     }
-  }
-
-  /// Stack v0.5.28 (S5): the group-wide retain key for one media
-  /// item. The key is (kind, filename, sender uuid, content
-  /// identity) — content identity is the cache-file hash prefix when
-  /// the item is cached (the same bytes under any URL spelling share
-  /// it), else the remote URL, else empty. Two DIFFERENT files that
-  /// share a name never share a key when they come from different
-  /// members, or from the same member with different bytes/URLs;
-  /// the same file under two URL spellings still dedups when both
-  /// sides are cached (same hash). Pure, so the harness can test it.
-  /// Stack v0.5.31 (E2): a data: URL with no cache file yet uses
-  /// the SHA-256 first-16 of its decoded payload as identity — the
-  /// same value cache_media_bytes will use as the cache-file prefix
-  /// (see the D1 content_hash rule in protocol_muse.rs /
-  /// media_items_match). Before this, a data: twin keyed on its URL
-  /// string and never met its cached twin (keyed on the hash), so
-  /// the same video attached to two bubbles of one reply (mv4jx
-  /// 3.26 MB, 0.5.30: main bubble via text link, caption bubble via
-  /// part). Different bytes still hash differently — the S5
-  /// same-name-different-file guarantee is unchanged; an
-  /// undecodable/empty payload falls back to the URL string.
-  fn media_retain_key(
-    kind: &str,
-    filename: &str,
-    sender_uuid: &str,
-    cache_file: Option<&str>,
-    url: &str,
-  ) -> String {
-    let identity: String = match cache_file {
-      Some(cf) => cf.split('-').next().unwrap_or("").to_string(),
-      None if url.starts_with("data:") => Self::data_url_payload_hash(url)
-        .unwrap_or_else(|| url.to_string()),
-      None if !url.is_empty() => url.to_string(),
-      None => String::new(),
-    };
-    format!("{kind}\u{1f}{filename}\u{1f}{sender_uuid}\u{1f}{identity}")
-  }
-
-  /// Stack v0.5.31 (E2): SHA-256 first-16-hex of a data: URL's
-  /// decoded payload — the cache-file prefix the bytes will carry
-  /// once cached. None when the payload is missing, empty, or not
-  /// valid base64 (the caller falls back to the URL string).
-  fn data_url_payload_hash(url: &str) -> Option<String> {
-    use base64::Engine;
-    use sha2::{Digest, Sha256};
-    let payload = url.strip_prefix("data:")?.split(',').nth(1)?;
-    if payload.is_empty() {
-      return None;
-    }
-    let bytes = base64::engine::general_purpose::STANDARD
-      .decode(payload)
-      .ok()?;
-    if bytes.is_empty() {
-      return None;
-    }
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    Some(format!("{:x}", hasher.finalize())[..16].to_string())
   }
 
   /// Stack v0.5.28 (S9): true when a moderator's reply @mentions
