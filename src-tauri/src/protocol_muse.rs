@@ -1328,8 +1328,12 @@ impl MuseNoiseConn {
     cand_paths.retain(|p| seen.insert(p.clone()));
 
     let extract_payload_bytes = |bytes: Vec<u8>| -> Option<(Vec<u8>, Option<String>)> {
+      // Stack v0.5.37 (M13): a 0-byte file is a file — let it through
+      // (the HTTP leg already keeps the card; the daemon leg used to
+      // drop it entirely). cache_media_bytes writes empty files fine
+      // and dedup treats them correctly.
       if bytes.is_empty() {
-        return None;
+        return Some((Vec::new(), None));
       }
       if bytes.first().copied() == Some(b'{') {
         if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
@@ -1573,7 +1577,22 @@ fn muse_first_pending_approval(
   val: &Value,
   ignored_ids: &HashSet<String>,
 ) -> Option<DirectApprovalRequest> {
-  let arr = muse_pending_approvals_array(val)?;
+  muse_all_pending_approvals(val, ignored_ids)
+    .into_iter()
+    .next()
+}
+
+/// Stack v0.5.37 (A5): ALL pending approvals, in server order — the
+/// monitor sweep used to stop at the first pending, so a dangerous or
+/// undecidable first item hid every safe approval behind it.
+fn muse_all_pending_approvals(
+  val: &Value,
+  ignored_ids: &HashSet<String>,
+) -> Vec<DirectApprovalRequest> {
+  let mut out = Vec::new();
+  let Some(arr) = muse_pending_approvals_array(val) else {
+    return out;
+  };
   for item in arr {
     let st = item
       .get("status")
@@ -1592,9 +1611,9 @@ fn muse_first_pending_approval(
     if aid.is_empty() || ignored_ids.contains(&aid) {
       continue;
     }
-    return Some(build_muse_approval_request(item, aid));
+    out.push(build_muse_approval_request(item, aid));
   }
-  None
+  out
 }
 
 /// Stack v0.5.21 (F4): one compact Diagnosis line for a /approvals
@@ -3467,6 +3486,17 @@ fn muse_mime_for_filename(name: &str) -> String {
     "mov" => "video/quicktime".to_string(),
     "mp3" => "audio/mpeg".to_string(),
     "zip" => "application/zip".to_string(),
+    // 0.5.37 M47: code source files used to fall through to
+    // application/octet-stream, which the Kotlin shell could not map to a
+    // text viewer ("No app can open this file"). Map them to text types.
+    "py" => "text/x-python".to_string(),
+    "js" => "text/javascript".to_string(),
+    "java" => "text/x-java-source".to_string(),
+    "ts" => "text/typescript".to_string(),
+    "css" => "text/css".to_string(),
+    "xml" => "text/xml".to_string(),
+    "yaml" | "yml" => "text/yaml".to_string(),
+    "go" | "rs" | "kt" | "log" => "text/plain".to_string(),
     _ => "application/octet-stream".to_string(),
   }
 }
@@ -7181,10 +7211,21 @@ pub async fn fetch_muse_side_chat_reply_once(
     return Err("No reply to this message found in the side chat yet".to_string());
   };
   let m = &msgs[idx];
+  // Stack v0.5.37 (M63): Sync collects ONLY this reply. The H2
+  // "all new assistant messages" window used the thread binding's
+  // baseline, which is stale when the turn being synced failed (the
+  // binding still holds the previous turn's baseline), so an older
+  // turn's reply passed the seq guard and its media landed on this
+  // message (the 6-video bubble: 3 old + 3 new). Scope the window to
+  // messages at/after this turn's prompt; when the prompt cannot be
+  // found, fall back to the detected reply's index, so the expansion
+  // never reaches back before the reply itself. The turn/poller path
+  // is untouched — this function serves Sync only.
+  let sync_floor_idx = prompt_idx.unwrap_or(idx);
   // Stack v0.5.18 (H2): media from ALL new assistant messages, not
-  // just the detected reply.
+  // just the detected reply — scoped by the M63 floor above.
   let mut all_parts = m.parts.clone();
-  for p in muse_collect_new_assistant_parts(&msgs, baseline) {
+  for p in muse_collect_new_assistant_parts_from(&msgs, baseline, sync_floor_idx) {
     if !all_parts
       .iter()
       .any(|b| muse_media_part_key(b) == muse_media_part_key(&p))
@@ -7230,8 +7271,9 @@ pub async fn fetch_muse_side_chat_reply_once(
     m.text.clone()
   };
   // Stack v0.5.20 (F2): plain URLs in ALL new assistant texts become
-  // file links — not only the detected reply's text.
-  let extra_texts = muse_collect_new_assistant_texts(&msgs, baseline);
+  // file links — not only the detected reply's text. Scoped by the
+  // M63 floor (same stale-baseline over-collection as the parts).
+  let extra_texts = muse_collect_new_assistant_texts_from(&msgs, baseline, sync_floor_idx);
   let mut plain_added = 0usize;
   for text in std::iter::once(m.text.as_str()).chain(extra_texts.iter().map(|s| s.as_str())) {
     for item in extract_plain_url_media(text) {
@@ -9132,8 +9174,20 @@ fn muse_collect_new_assistant_texts(
   msgs: &[MuseHistoryMessage],
   baseline: &MuseHistoryBaseline,
 ) -> Vec<String> {
+  muse_collect_new_assistant_texts_from(msgs, baseline, 0)
+}
+
+/// Stack v0.5.37 (M63): Sync-scoped variant — same stale-baseline
+/// over-collection as the parts collector (an older turn's text could
+/// contribute plain-URL file links to the synced message). Only
+/// messages at/after `from_idx` (this turn's prompt) are scanned.
+fn muse_collect_new_assistant_texts_from(
+  msgs: &[MuseHistoryMessage],
+  baseline: &MuseHistoryBaseline,
+  from_idx: usize,
+) -> Vec<String> {
   let mut out: Vec<String> = Vec::new();
-  for m in msgs {
+  for m in msgs.iter().skip(from_idx) {
     if !muse_is_new_assistant_message(m, baseline) {
       continue;
     }
@@ -9154,13 +9208,32 @@ fn muse_collect_new_assistant_parts(
   msgs: &[MuseHistoryMessage],
   baseline: &MuseHistoryBaseline,
 ) -> Vec<Value> {
+  muse_collect_new_assistant_parts_from(msgs, baseline, 0)
+}
+
+/// Stack v0.5.37 (M63): Sync-scoped variant — only messages at/after
+/// `from_idx` (this turn's prompt) are considered. The Sync path used
+/// to call the unscoped collector with the thread binding's baseline,
+/// which is stale when the turn being synced failed (the binding
+/// still holds the previous turn's baseline), so an older turn's
+/// reply passed the seq guard and its media landed on this message
+/// (the 6-video bubble: 3 old + 3 new). The turn/poller path keeps
+/// the unscoped variant — only Sync is narrowed.
+fn muse_collect_new_assistant_parts_from(
+  msgs: &[MuseHistoryMessage],
+  baseline: &MuseHistoryBaseline,
+  from_idx: usize,
+) -> Vec<Value> {
   let mut out: Vec<Value> = Vec::new();
-  for m in msgs {
+  for m in msgs.iter().skip(from_idx) {
     if !muse_is_new_assistant_message_for_media(m, baseline) {
       continue;
     }
     for p in &m.parts {
       if out.len() >= 32 {
+        // Stack v0.5.37 (M14): log when the cap cuts — a silent cut
+        // used to lose media with no trace in the Diagnosis log.
+        crate::diag_log::diag_log("[muse-sidechat] media parts cap hit (32) — further parts dropped");
         return out;
       }
       out.push(p.clone());
@@ -9208,6 +9281,9 @@ fn muse_turn_bubbles(
       continue;
     }
     if out.len() >= MAX_BUBBLES {
+      // Stack v0.5.37 (M14): log when the cap cuts — a silent cut
+      // used to lose bubbles with no trace in the Diagnosis log.
+      crate::diag_log::diag_log("[muse-sidechat] turn bubbles cap hit (10) — further bubbles dropped");
       break;
     }
     // The candidate is already known to be a strict reply; later
@@ -9388,16 +9464,18 @@ pub(crate) fn muse_numbered_media_label_kind(text: &str) -> Option<&'static str>
     _ => return None,
   };
   // Optional single number, and nothing else.
-  match words.next() {
-    None => None, // bare word — not a numbered label
-    Some(n) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
-      if words.next().is_some() {
-        None
-      } else {
-        Some(kind)
-      }
+  // Stack v0.5.37 (M33): "Video #1" counts too — strip a leading '#'.
+  let Some(n) = words.next().map(|n| n.strip_prefix('#').unwrap_or(n)) else {
+    return None; // bare word — not a numbered label
+  };
+  if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) {
+    if words.next().is_some() {
+      None
+    } else {
+      Some(kind)
     }
-    Some(_) => None,
+  } else {
+    None
   }
 }
 
@@ -9706,11 +9784,32 @@ async fn submit_muse_approval_decision(
 /// build failure, Noise connect failure, GET failure) are logged
 /// instead of returning None silently. Diagnostic ONLY: the approval
 /// decision itself is unchanged (same parse, same return).
-pub async fn fetch_muse_pending_approval_with_snapshot_log(
+/// Stack v0.5.37 (A5): same fetch as the singular variant, but returns
+/// ALL pending approvals in server order — the sweep iterates them and
+/// resolves the first safe one instead of stopping at a dangerous or
+/// undecidable first item.
+pub async fn fetch_muse_pending_approvals_with_snapshot_log(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
   account_tag: &str,
-) -> Option<DirectApprovalRequest> {
+) -> Vec<DirectApprovalRequest> {
+  let Some(val) =
+    fetch_muse_approvals_value_with_snapshot_log(proxy_url, cookie_header, account_tag).await
+  else {
+    return Vec::new();
+  };
+  let ignored = HashSet::new();
+  muse_all_pending_approvals(&val, &ignored)
+}
+
+/// Shared fetch + snapshot-log for the two variants above: connects,
+/// GETs /approvals, logs the snapshot line (throttled). Returns the
+/// raw value, or None on any skip/failure (already logged).
+async fn fetch_muse_approvals_value_with_snapshot_log(
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  account_tag: &str,
+) -> Option<Value> {
   // Stack v0.5.31 (R1): every line below is throttled (change or
   // 5-min heartbeat per account+reason) — this fn runs every monitor
   // sweep (2 s) per account, and the unthrottled snapshot line used
@@ -9781,8 +9880,7 @@ pub async fn fetch_muse_pending_approval_with_snapshot_log(
       APPROVAL_LOG_HEARTBEAT_MS,
     );
   }
-  let ignored = HashSet::new();
-  muse_first_pending_approval(&val, &ignored)
+  Some(val)
 }
 
 /// Stack v0.5.20 (B0): read-only probe — does the subscribe channel

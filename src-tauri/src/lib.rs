@@ -509,6 +509,24 @@ async fn resolve_direct_approval(
     .await
 }
 
+// Stack v0.5.37 (A20): resolve a group message's pending approval.
+#[tauri::command]
+async fn resolve_group_approval(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  msg_id: String,
+  decision: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("This action is only available from the account manager page".to_string());
+  }
+  mgr
+    .resolve_group_approval(&app, &group_id, &msg_id, &decision)
+    .await
+}
+
 #[tauri::command]
 async fn clear_direct_chat(
   app: AppHandle,
@@ -2701,6 +2719,7 @@ pub fn run() {
       set_account_lightweight_chat,
       send_direct_message,
       resolve_direct_approval,
+      resolve_group_approval,
       clear_direct_chat,
       cancel_direct_message,
       retry_direct_message,

@@ -1010,12 +1010,106 @@ let groupActionSheet: {
 // bubble's screen rect + sanitized HTML, captured when the sheet opens,
 // so the held message can be rendered sharp above the blurred backdrop
 // (see renderGroupActionSheet). Cleared whenever the sheet closes.
-let heldSpotlightRect: { left: number; top: number; width: number } | null = null;
+/** Stack v0.5.37 (U4a/U4b): screen rect of the held bubble. Height is
+ * part of the rect now — without it a bad rect let the clone grow to
+ * full-screen height (screenshot 09:30: 41 px-wide vertical strip). */
+type HeldSpotlightRect = { left: number; top: number; width: number; height: number };
+let heldSpotlightRect: HeldSpotlightRect | null = null;
 let heldSpotlightHtml: string | null = null;
 function closeGroupActionSheet(): void {
   groupActionSheet = null;
   heldSpotlightRect = null;
   heldSpotlightHtml = null;
+}
+
+/** Stack v0.5.37 (U4a): a spotlight rect is only trusted when it looks
+ * like a real bubble — wide enough to hold text, and fully inside the
+ * viewport. Anything else means the node was detached mid-hold (the
+ * wholesale re-render vs the 500 ms long-press timer) and the sheet
+ * must render WITHOUT the spotlight (blur only) rather than with a
+ * squeezed clone. */
+function isValidSpotlightRect(r: HeldSpotlightRect): boolean {
+  return (
+    Number.isFinite(r.left) &&
+    Number.isFinite(r.top) &&
+    Number.isFinite(r.width) &&
+    Number.isFinite(r.height) &&
+    r.width >= 80 &&
+    r.height >= 20 &&
+    r.left >= 0 &&
+    r.top >= 0 &&
+    r.left + r.width <= window.innerWidth + 1 &&
+    r.top + r.height <= window.innerHeight + 1
+  );
+}
+
+/** Stack v0.5.37 (U4a/U4c): the live bubble for a message id — the
+ * node currently in the DOM, not the one captured when the sheet
+ * opened (render() rebuilds #app wholesale, so that node is usually
+ * detached by now). Null when the message is gone from the DOM. */
+function liveHeldBubble(msgId: string): HTMLElement | null {
+  const row = document.querySelector<HTMLElement>(
+    `.group-msg[data-msg-id="${CSS.escape(msgId)}"]`
+  );
+  const bubble = row?.querySelector<HTMLElement>(".group-bubble") ?? null;
+  return bubble && bubble.isConnected ? bubble : null;
+}
+
+/** Stack v0.5.37 (U4d): sanitized clone HTML for the spotlight. Ids
+ * are stripped so the clone never duplicates an id in the live DOM.
+ * A playing <video> is neutered (src/autoplay/sources removed) so
+ * the clone never restarts at 0:00 or decodes twice — a plain
+ * <video> with no src keeps its box and poster, if any. */
+function spotlightHtmlForBubble(bubble: HTMLElement): string {
+  const clone = bubble.cloneNode(true) as HTMLElement;
+  clone.querySelectorAll("video").forEach((v) => {
+    v.removeAttribute("src");
+    v.removeAttribute("autoplay");
+    v.querySelectorAll("source").forEach((s) => s.remove());
+  });
+  return clone.outerHTML.replace(/\sid="[^"]*"/g, "").replace(/\sid='[^']*'/g, "");
+}
+
+/** Stack v0.5.37 (U4c): refresh the spotlight clone from the live
+ * bubble after a re-render — called at the end of render(), after
+ * restoreChatMessageScrollPositions(), and after openSheet's
+ * rebuild. Only the clone's position/visibility is touched: never
+ * the streaming fast path, never scroll logic. When the bubble is
+ * gone or out of the viewport the clone hides and the sheet keeps
+ * working (blur only); the HTML is kept so a later render can bring
+ * the clone back if the bubble returns. */
+function refreshHeldSpotlight(): void {
+  const spotEl = document.querySelector<HTMLElement>(".group-action-sheet-spotlight");
+  if (!groupActionSheet || !heldSpotlightHtml) {
+    if (spotEl) spotEl.style.display = "none";
+    return;
+  }
+  const bubble = liveHeldBubble(groupActionSheet.msgId);
+  if (!bubble) {
+    heldSpotlightRect = null;
+    if (spotEl) spotEl.style.display = "none";
+    return;
+  }
+  const r = bubble.getBoundingClientRect();
+  const candidate: HeldSpotlightRect = {
+    left: r.left,
+    top: r.top,
+    width: r.width,
+    height: r.height,
+  };
+  if (!isValidSpotlightRect(candidate)) {
+    heldSpotlightRect = null;
+    if (spotEl) spotEl.style.display = "none";
+    return;
+  }
+  heldSpotlightRect = candidate;
+  if (spotEl) {
+    spotEl.style.display = "";
+    spotEl.style.left = `${candidate.left}px`;
+    spotEl.style.top = `${candidate.top}px`;
+    spotEl.style.width = `${candidate.width}px`;
+    spotEl.style.height = `${candidate.height}px`;
+  }
 }
 
 /** Stack v0.5.27 (V1/V4): a media attachment as the frontend needs it
@@ -1741,6 +1835,13 @@ let seenGroupMsgGroupId: string | null = null;
 let modalOverlayScrollTop = 0;
 let groupMemberPickerScrollTop = 0;
 let modalCardScrollTop = 0;
+/** Stack v0.5.37 (D2): saved scrollTop of the dashboard list
+ * (.dash-table-wrap) — re-renders (e.g. quota refresh) used to snap
+ * it back to the top. */
+let dashTableScrollTop = 0;
+/** Stack v0.5.37 (X5): whether the group composer had focus when a
+ * modal opened — focus returns to it when the modal closes. */
+let chatInputFocusedBeforeModal = false;
 
 function modalOverlayClass(): string {
   return shouldAnimateModal ? "inline-modal animate-in" : "inline-modal";
@@ -5839,6 +5940,12 @@ function saveScrollPosition(): void {
   if (modalCardEl) {
     modalCardScrollTop = modalCardEl.scrollTop;
   }
+  // Stack v0.5.37 (D2): save the dashboard list's scrollTop before
+  // render — a quota refresh used to snap it back to the top.
+  const dashTableEl = document.querySelector<HTMLElement>(".dash-table-wrap");
+  if (dashTableEl) {
+    dashTableScrollTop = dashTableEl.scrollTop;
+  }
   // Stack v0.5.36 (R18): save the full-screen group-settings body's
   // scrollTop (the fixed drawer is gone); no settings view on screen
   // means the next open starts at the top.
@@ -5886,6 +5993,11 @@ function restoreScrollPosition(): void {
     if (modalCardEl) {
       modalCardEl.scrollTop = modalCardScrollTop;
     }
+  }
+  // Stack v0.5.37 (D2): restore the dashboard list's scroll position.
+  const dashTableEl = document.querySelector<HTMLElement>(".dash-table-wrap");
+  if (dashTableEl) {
+    dashTableEl.scrollTop = dashTableScrollTop;
   }
   // Stack v0.5.36 (R18): restore the full-screen group-settings body's scrollTop.
   const groupDrawerEl = document.querySelector<HTMLElement>(".wx-mob-settings-full-body");
@@ -6015,6 +6127,12 @@ async function setModal(next: ModalMode): Promise<void> {
   const prevKind = modal.kind;
   const wasActive = prevKind !== "none";
   const isActive = next.kind !== "none";
+  // Stack v0.5.37 (X5): remember whether the group composer had
+  // focus when a modal opened, so focus can return to it when the
+  // modal closes. The U5 visualViewport keyboard logic is untouched.
+  if (!wasActive && isActive) {
+    chatInputFocusedBeforeModal = document.activeElement?.id === "group-chat-input";
+  }
   if (isActive) {
     hideQuotaHoverPopover();
   }
@@ -6047,6 +6165,14 @@ async function setModal(next: ModalMode): Promise<void> {
     }
   }
   render();
+  // Stack v0.5.37 (X5): modal closed — return focus to the group
+  // composer if it had focus before the modal opened.
+  if (wasActive && !isActive && chatInputFocusedBeforeModal) {
+    chatInputFocusedBeforeModal = false;
+    document
+      .querySelector<HTMLTextAreaElement>("#group-chat-input")
+      ?.focus({ preventScroll: true });
+  }
   if (next.kind === "add" || next.kind === "rename") {
     const input = document.querySelector<HTMLInputElement>("#modal-alias-input");
     if (input) {
@@ -6568,7 +6694,7 @@ function renderGroupActionSheet(): string {
   // (tap-outside closes the sheet, same as before).
   const spotlight =
     heldSpotlightRect && heldSpotlightHtml
-      ? `<div class="group-action-sheet-spotlight" style="left:${heldSpotlightRect.left}px;top:${heldSpotlightRect.top}px;width:${heldSpotlightRect.width}px;" aria-hidden="true">${heldSpotlightHtml}</div>`
+      ? `<div class="group-action-sheet-spotlight" style="left:${heldSpotlightRect.left}px;top:${heldSpotlightRect.top}px;width:${heldSpotlightRect.width}px;height:${heldSpotlightRect.height}px;" aria-hidden="true">${heldSpotlightHtml}</div>`
       : "";
   return `
     <div class="group-action-sheet-overlay" id="group-action-sheet-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("消息操作")}">
@@ -12067,9 +12193,11 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                       ? `<span class="group-status-pill warn">${tHtml("koneksi putus, mencoba lagi…")}</span>`
                       : msg.status === "needs_auth"
                       ? `<span class="group-status-pill warn">${tHtml("需重新登录")}</span>`
-                      : msg.status === "error"
-                        ? `<span class="group-status-pill err">${tHtml("发送受阻")}</span>`
-                        : "";
+                      : msg.status === "waiting_approval"
+                        ? `<span class="group-status-pill warn">${tHtml("需要授权确认")}</span>`
+                        : msg.status === "error"
+                          ? `<span class="group-status-pill err">${tHtml("发送受阻")}</span>`
+                          : "";
             const stagePill = msg.stageLabel
               ? `<span class="group-stage-pill">${escapeHtml(msg.stageLabel)}</span>`
               : "";
@@ -12174,6 +12302,26 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                   `;
                     })()
                   : "";
+            // Stack v0.5.37 (A20): group approval card — reuses the
+            // direct-chat approval card markup; the buttons resolve
+            // via resolve_group_approval (not the direct command).
+            const approvalCard =
+              msg.status === "waiting_approval" && msg.pendingApproval
+                ? `
+                  <div class="direct-approval-card">
+                    <div class="direct-approval-title">${tHtml("需要授权确认")}</div>
+                    <div class="direct-approval-summary">${escapeHtml(msg.pendingApproval.summary)}</div>
+                    <div class="direct-approval-actions">
+                      ${msg.pendingApproval.options
+                        .map(
+                          (opt) =>
+                            `<button class="btn mini-test-btn direct-approve-action-btn ${opt.destructive ? "danger-outline" : "primary"}" data-group-approve-msg-id="${escapeHtml(msg.id)}" data-group-approve-decision="${escapeHtml(opt.decision)}" type="button">${escapeHtml(opt.label)}</button>`
+                        )
+                        .join("")}
+                    </div>
+                  </div>
+                `
+                : "";
 
             return `
               ${timeDividerHtml}
@@ -12191,10 +12339,11 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                     ${collapseAgainBtnHtml}
                     ${statusPill}
                   </div>
-                  <div class="group-bubble assistant ${msg.status === "needs_auth" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
+                  <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
                     ${bodyContent}
                     ${relayEndNoticeHtml(msg)}
                     ${authCard}
+                    ${approvalCard}
                     ${bubbleTimeHtml(msg)}
                   </div>
                 </div>
@@ -12932,6 +13081,11 @@ function render(): void {
     }
   }
   restoreChatMessageScrollPositions();
+  // Stack v0.5.37 (U4c): refresh the long-press spotlight clone from
+  // the live bubble — the rebuild above replaced the node the sheet
+  // captured, and new messages may have scrolled it away. Only the
+  // clone's position/visibility is touched here.
+  refreshHeldSpotlight();
   shouldAnimateModal = false;
   if (
     activeQuotaHoverKey &&
@@ -14060,6 +14214,23 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  // Stack v0.5.37 (A20): approve/deny buttons on a group message's
+  // WaitingApproval card — resolve via the group command (the
+  // direct-chat buttons use resolve_direct_approval instead).
+  document.querySelectorAll<HTMLButtonElement>("[data-group-approve-msg-id]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if (modal.kind !== "none" || !state.activeGroupId) return;
+      const msgId = btn.dataset.groupApproveMsgId;
+      const decision = btn.dataset.groupApproveDecision;
+      if (!msgId || !decision) return;
+      await callCommand("resolve_group_approval", {
+        groupId: state.activeGroupId,
+        msgId,
+        decision,
+      });
+    });
+  });
+
   // Stack v0.5.6: "Lihat" on an error bubble toggles the raw diagnostic
   // (HTTP status + response snippet) stored with the error.
   document.querySelectorAll<HTMLButtonElement>("[data-show-error-detail]").forEach((btn) => {
@@ -14308,8 +14479,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         // Only a member's message can be replied to (startGroupReply
         // needs a sender); the user's own message gets copy/pin only.
         canReply: msg.role !== "user" && hasText,
+        // Stack v0.5.37 (U4d): no Sync on a still-streaming reply.
         canSync: Boolean(
-          msg.role !== "user" &&
+          msg.status !== "streaming" &&
+            msg.role !== "user" &&
             senderKey &&
             !meta?.isExternal &&
             (isMobilePlatform(state.platform)
@@ -14328,17 +14501,38 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             }
           : null,
       };
-      // Stack v0.5.36 (R21): capture the held bubble for the spotlight
-      // clone — its screen rect + HTML (ids stripped so the clone never
-      // duplicates an id in the live DOM). A static snapshot; the clone
-      // is pointer-events:none, so it cannot intercept taps. Must run
-      // before rerenderPreservingScroll() rebuilds the DOM.
-      const heldRect = bubble.getBoundingClientRect();
-      heldSpotlightRect = { left: heldRect.left, top: heldRect.top, width: heldRect.width };
-      heldSpotlightHtml = bubble.outerHTML
-        .replace(/\sid="[^"]*"/g, "")
-        .replace(/\sid='[^']*'/g, "");
+      // Stack v0.5.37 (U4a/U4b): capture the held bubble for the
+      // spotlight clone — but re-query the LIVE node by msgId first:
+      // the closure's `bubble` may already be detached (a wholesale
+      // re-render lands ~every 450 ms while streaming, the long-press
+      // timer fires at 500 ms), and a detached node's rect is 0 or
+      // stale — that is what squeezed the clone into the 41 px-wide
+      // full-height strip in screenshot 09:30. The rect is validated
+      // before it is trusted; a bad rect renders the sheet WITHOUT
+      // the spotlight (blur only, still fully working). The clone is
+      // pointer-events:none, so it cannot intercept taps. The rect is
+      // re-captured from the freshly rendered node below.
+      const liveBubble = liveHeldBubble(msgId) ?? bubble;
+      if (liveBubble.isConnected) {
+        const heldRect = liveBubble.getBoundingClientRect();
+        const candidate: HeldSpotlightRect = {
+          left: heldRect.left,
+          top: heldRect.top,
+          width: heldRect.width,
+          height: heldRect.height,
+        };
+        heldSpotlightHtml = spotlightHtmlForBubble(liveBubble);
+        heldSpotlightRect = isValidSpotlightRect(candidate) ? candidate : null;
+      } else {
+        heldSpotlightRect = null;
+        heldSpotlightHtml = null;
+      }
       rerenderPreservingScroll();
+      // Stack v0.5.37 (U4a): re-capture the rect from the node the
+      // rebuild just created — the pre-render rect is only as good as
+      // the scroll restore. refreshHeldSpotlight() also runs at the
+      // end of render(); this call makes the re-capture explicit here.
+      refreshHeldSpotlight();
     };
     bubble.addEventListener(
       "touchstart",
@@ -15153,6 +15347,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const mode = btn.dataset.workflowMode as GroupWorkflowMode | undefined;
       const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
       if (!mode || !activeGroup || (activeGroup.workflowMode ?? "parallel") === mode) return;
+      // Stack v0.5.37 (U2): instant local feedback — mark the tapped
+      // mode active in the DOM only. No state change, no optimistic
+      // update; the snapshot re-render remains authoritative.
+      document
+        .querySelectorAll<HTMLButtonElement>("[data-workflow-mode]")
+        .forEach((b) => b.classList.toggle("active", b === btn));
       // Stack v0.5.36 (R19): tapping a mode selects it but does NOT close
       // the sheet — the user must still be able to pick Relay hops in the
       // same open popup (especially when switching to A2A Relay). The
@@ -20688,6 +20888,11 @@ async function bootstrap(): Promise<void> {
       if (streamingRenderTimer !== null) return;
       streamingRenderTimer = window.setTimeout(() => {
         streamingRenderTimer = null;
+        // Stack v0.5.37 (U5): save scroll fresh before the delayed
+        // render, like the 150 ms path below — a scroll made during
+        // the 900 ms wait must not snap back. atBottom/forceBottom
+        // logic is untouched.
+        saveScrollPosition();
         render();
         restoreScrollPosition();
       }, 900);

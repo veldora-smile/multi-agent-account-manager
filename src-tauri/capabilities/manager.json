@@ -47,6 +47,7 @@
     "allow-set-account-lightweight-chat",
     "allow-send-direct-message",
     "allow-resolve-direct-approval",
+    "allow-resolve-group-approval",
     "allow-clear-direct-chat",
     "allow-cancel-direct-message",
     "allow-retry-direct-message",

@@ -4970,6 +4970,21 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
     "akses file",
     "access file",
     "open file",
+    // 0.5.37 A12: plain "read the workspace" without an egress verb
+    // slipped through because "workspace" is not in the egress list.
+    // Workspace-scoped read/view/list/access/search phrases are
+    // dangerous. (Bare "read" alone is deliberately NOT here — it
+    // would over-block "read the message" / "read the reply".)
+    "read the workspace",
+    "read workspace",
+    "view the workspace",
+    "view workspace",
+    "list the workspace",
+    "list workspace",
+    "access the workspace",
+    "access workspace",
+    "search the workspace",
+    "search workspace",
     // Stack v0.5.26 (A8): execute.
     "execute",
     "run",
@@ -5003,6 +5018,15 @@ fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
   // above still blocks a gofile approval (e.g. "delete ... gofile").
   if lower.contains("gofile") {
     return false;
+  }
+  // 0.5.37 A12: an approval whose TYPE says it reads or touches files
+  // is dangerous even when the prose lacks a known phrase. Placed after
+  // the gofile carve-out so the app's own upload is not re-blocked.
+  if let Some(t) = approval.approval_type.as_deref() {
+    let tl = t.to_ascii_lowercase();
+    if tl.contains("read") || tl.contains("file") {
+      return true;
+    }
   }
   let egress_terms = [
     "upload",
@@ -5109,6 +5133,19 @@ fn monitor_approval_decision(
   approval: &DirectApprovalRequest,
 ) -> Option<(String, Option<String>)> {
   let decision = pick_protocol_auto_approve_decision(provider_id, approval)?;
+  // 0.5.37 A10: the monitor loop must NEVER return an always-grant.
+  // Its window is unattended — a standing permission granted while the
+  // user is away cannot be bounded by the auto-approve toggle. The
+  // decision itself is the grant: allow_always / allow_always_scoped /
+  // allow_session are blocked. The approval's allow_always_scope
+  // FIELD does not block a one-time decision (allow_once + scope
+  // still flows, as the v0519 F4g test pins) — the scope only matters
+  // when the decision itself is an always-grant. The turn path calls
+  // the picker directly and is unaffected.
+  let d = decision.trim().to_ascii_lowercase();
+  if d == "allow_always" || d == "allow_always_scoped" || d == "allow_session" {
+    return None;
+  }
   Some((decision, approval.allow_always_scope.clone()))
 }
 
@@ -6578,55 +6615,73 @@ impl SessionManager {
     // /approvals snapshot (pending + recent counts, each item's
     // id/status/scope) and every silent-skip path to Diagnosis.
     // Diagnostic ONLY — the decision/resolve below is unchanged.
-    let Some(approval) =
-      crate::protocol_muse::fetch_muse_pending_approval_with_snapshot_log(
+    // Stack v0.5.37 (A5): fetch ALL pending and iterate them — the
+    // old code stopped at the first pending, so a dangerous or
+    // undecidable first item hid every safe approval behind it.
+    // Cap 1 resolve per sweep is kept (break after the first resolve).
+    let pending =
+      crate::protocol_muse::fetch_muse_pending_approvals_with_snapshot_log(
         proxy_url.as_ref(),
         &cookie_header,
         uuid8,
       )
+      .await;
+    // Stack v0.5.37 (A4): skip lines are throttled (5-min heartbeat
+    // per account+approval+reason) — this fn runs every 2 s per
+    // account, and the unthrottled lines filled the 400-line
+    // Diagnosis ring in minutes.
+    const APPROVAL_SKIP_LOG_HEARTBEAT_MS: u64 = 5 * 60 * 1000;
+    for approval in pending {
+      if is_dangerous_protocol_approval(&approval) {
+        crate::diag_log::diag_log_throttled(
+          &format!("monitor-skip:{uuid8}:{}:dangerous", approval.approval_id),
+          &format!(
+            "[muse-approval] monitor skipped dangerous approval account={uuid8} approval={} summary={}",
+            approval.approval_id, approval.summary
+          ),
+          APPROVAL_SKIP_LOG_HEARTBEAT_MS,
+        );
+        continue;
+      }
+      let Some((decision, scope)) = monitor_approval_decision(&key.provider_id, &approval)
+      else {
+        crate::diag_log::diag_log_throttled(
+          &format!("monitor-skip:{uuid8}:{}:no-decision", approval.approval_id),
+          &format!(
+            "[muse-approval] monitor skipped approval with no auto decision account={uuid8} approval={} summary={}",
+            approval.approval_id, approval.summary
+          ),
+          APPROVAL_SKIP_LOG_HEARTBEAT_MS,
+        );
+        continue;
+      };
+      match crate::protocol_muse::decide_muse_approval(
+        proxy_url.as_ref(),
+        &cookie_header,
+        &approval.approval_id,
+        &decision,
+        approval.message_revision,
+        scope.as_deref(),
+      )
       .await
-    else {
-      return;
-    };
-    if is_dangerous_protocol_approval(&approval) {
-      crate::diag_log::diag_log(&format!(
-        "[muse-approval] monitor skipped dangerous approval account={uuid8} approval={} summary={}",
-        approval.approval_id, approval.summary
-      ));
-      return;
-    }
-    let Some((decision, scope)) = monitor_approval_decision(&key.provider_id, &approval)
-    else {
-      crate::diag_log::diag_log(&format!(
-        "[muse-approval] monitor skipped approval with no auto decision account={uuid8} approval={} summary={}",
-        approval.approval_id, approval.summary
-      ));
-      return;
-    };
-    match crate::protocol_muse::decide_muse_approval(
-      proxy_url.as_ref(),
-      &cookie_header,
-      &approval.approval_id,
-      &decision,
-      approval.message_revision,
-      scope.as_deref(),
-    )
-    .await
-    {
-      Ok(()) => {
-        crate::diag_log::diag_log(&format!(
-          "[muse-approval] auto-resolved account={uuid8} approval={} decision={} scope={}",
-          approval.approval_id,
-          decision,
-          scope.as_deref().unwrap_or("-")
-        ));
+      {
+        Ok(()) => {
+          crate::diag_log::diag_log(&format!(
+            "[muse-approval] auto-resolved account={uuid8} approval={} decision={} scope={}",
+            approval.approval_id,
+            decision,
+            scope.as_deref().unwrap_or("-")
+          ));
+        }
+        Err(e) => {
+          crate::diag_log::diag_log(&format!(
+            "[muse-approval] monitor decide failed account={uuid8} approval={} decision={} err={}",
+            approval.approval_id, decision, e
+          ));
+        }
       }
-      Err(e) => {
-        crate::diag_log::diag_log(&format!(
-          "[muse-approval] monitor decide failed account={uuid8} approval={} decision={} err={}",
-          approval.approval_id, decision, e
-        ));
-      }
+      // A5 cap: at most one resolve per sweep.
+      break;
     }
   }
 
@@ -13970,6 +14025,256 @@ impl SessionManager {
               None,
               None,
               Some(None),
+              true,
+            )
+            .await;
+        }
+      }
+    });
+
+    Ok(snap)
+  }
+
+  /// Stack v0.5.37 (A20): resolve a group message's pending approval —
+  /// decide it on the server, then resume the turn in the member's
+  /// side chat and write the resumed reply into the bubble. Mirrors
+  /// resolve_direct_approval, but looks the message up in group_chats
+  /// (the direct path looks up cue_direct_chats). The command returns
+  /// the snapshot immediately; the resume runs in a spawned task, and
+  /// a further approval that survives auto-resolve is stored back as
+  /// WaitingApproval so the card re-appears instead of dying.
+  pub async fn resolve_group_approval(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    decision: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let clean_decision = decision.trim().to_string();
+    if clean_decision.is_empty() {
+      return Err(crate::ui_strings::tr("审批决策参数不能为空"));
+    }
+    let (member_key, proxy_url, session_id, bound_thread_url, approval, base_text, snap) = {
+      let mut locked = self.inner.lock().await;
+      let g_idx = locked
+        .store
+        .group_chats
+        .iter()
+        .position(|g| g.id == group_id)
+        .ok_or_else(|| crate::ui_strings::tr("未找到对应的群聊"))?;
+      let msg_idx = locked.store.group_chats[g_idx]
+        .messages
+        .iter()
+        .position(|m| m.id == msg_id && m.role == "assistant")
+        .ok_or_else(|| crate::ui_strings::tr("未找到对应的授权消息"))?;
+      let approval = locked.store.group_chats[g_idx].messages[msg_idx]
+        .pending_approval
+        .take()
+        .ok_or_else(|| crate::ui_strings::tr("当前消息没有待处理的授权请求"))?;
+      let member_key = locked.store.group_chats[g_idx].messages[msg_idx]
+        .sender
+        .clone()
+        .ok_or_else(|| crate::ui_strings::tr("找不到该消息对应的成员"))?;
+      let base_text = locked.store.group_chats[g_idx].messages[msg_idx]
+        .content
+        .clone();
+      let (bound_thread_url, session_id) = locked.store.group_chats[g_idx]
+        .thread_bindings
+        .iter()
+        .find(|b| b.member == member_key)
+        .map(|b| {
+          (
+            Some(b.thread_url.clone()),
+            crate::protocol_muse::muse_session_id_from_thread_url(&b.thread_url),
+          )
+        })
+        .unwrap_or((None, None));
+      let acc = locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == member_key.provider_id && a.uuid == member_key.uuid)
+        .ok_or_else(|| crate::ui_strings::tr("未找到对应的账号"))?
+        .clone();
+      if acc.auth_state != AuthState::Authenticated {
+        return Err(crate::ui_strings::tr("请先完成该账号的登录授权"));
+      }
+      let proxy_url = Self::resolve_account_effective_proxy(&locked.store, &acc)?;
+      let msg_mut = &mut locked.store.group_chats[g_idx].messages[msg_idx];
+      msg_mut.status = GroupReplyStatus::Streaming;
+      msg_mut.error = None;
+      msg_mut.stage_label = Some(if clean_decision.to_ascii_lowercase().contains("deny") {
+        crate::ui_strings::tr("已拒绝，等待回复…")
+      } else {
+        crate::ui_strings::tr("已授权，继续执行…")
+      });
+      save_store_atomic(&locked.store_path, &locked.store)?;
+      let snap = Self::snapshot_from_locked(&locked);
+      (
+        member_key,
+        proxy_url,
+        session_id,
+        bound_thread_url,
+        approval,
+        base_text,
+        snap,
+      )
+    };
+    self.emit_snapshot(app, &snap);
+
+    let mgr = Arc::clone(self);
+    let app_handle = app.clone();
+    let gid = group_id.to_string();
+    let mid = msg_id.to_string();
+    tauri::async_runtime::spawn(async move {
+      let cookie_header = mgr
+        .read_protocol_cookie_header_for_key(&app_handle, &member_key)
+        .await
+        .unwrap_or_default();
+      if cookie_header.trim().is_empty() {
+        mgr
+          .update_group_message_state(
+            &app_handle,
+            &gid,
+            &mid,
+            GroupReplyStatus::NeedsAuth,
+            None,
+            Some(Some(crate::ui_strings::tr(
+              "未读取到登录 Cookie，请切回网页端刷新或重新登录",
+            ))),
+            true,
+          )
+          .await;
+        return;
+      }
+      let initial_outcome = if member_key.provider_id.is_hark() {
+        let cid = approval
+          .conversation_id
+          .as_deref()
+          .filter(|s| !s.trim().is_empty())
+          .map(ToString::to_string)
+          .unwrap_or_default();
+        let did = approval.dispatch_id.as_deref().unwrap_or("");
+        crate::protocol_hark::resolve_approval_and_resume(
+          proxy_url.as_ref(),
+          &cookie_header,
+          &cid,
+          did,
+          &approval.approval_id,
+          &clean_decision,
+          None,
+        )
+        .await
+      } else if member_key.provider_id.is_muse() {
+        crate::protocol_muse::resolve_approval_and_resume(
+          proxy_url.as_ref(),
+          &cookie_header,
+          &approval.approval_id,
+          &clean_decision,
+          approval.message_revision,
+          approval.allow_always_scope.as_deref(),
+          None,
+          session_id.as_deref(),
+        )
+        .await
+      } else {
+        crate::protocol_client::ProtocolOutcome::FallbackWebView(crate::ui_strings::tr(
+          "该服务暂不支持原地授权确认",
+        ))
+      };
+      let outcome = auto_resolve_protocol_approvals(
+        &member_key.provider_id,
+        proxy_url.as_ref(),
+        &cookie_header,
+        bound_thread_url.as_deref(),
+        session_id.as_deref(),
+        &mgr.auto_approve,
+        !clean_decision.to_ascii_lowercase().contains("deny"),
+        initial_outcome,
+        None,
+      )
+      .await;
+      match outcome {
+        crate::protocol_client::ProtocolOutcome::Ok(reply) => {
+          let final_text = merge_protocol_reply_text(&base_text, &reply.text);
+          let media = reply.media.clone();
+          let extra_bubbles = reply.extra_bubbles.clone();
+          mgr
+            .update_group_message_state(
+              &app_handle,
+              &gid,
+              &mid,
+              GroupReplyStatus::Done,
+              Some(final_text),
+              Some(None),
+              true,
+            )
+            .await;
+          if !media.is_empty() {
+            mgr
+              .update_group_message_media(&app_handle, &gid, &mid, media)
+              .await;
+          }
+          if !extra_bubbles.is_empty() {
+            mgr
+              .append_extra_reply_bubbles(
+                &app_handle,
+                &gid,
+                &member_key,
+                extra_bubbles,
+                Some(&mid),
+                "group-approval-resume",
+                proxy_url.as_ref(),
+                &cookie_header,
+              )
+              .await;
+          }
+        }
+        crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
+          mgr
+            .update_group_message_state(
+              &app_handle,
+              &gid,
+              &mid,
+              GroupReplyStatus::NeedsAuth,
+              None,
+              Some(Some(msg)),
+              true,
+            )
+            .await;
+        }
+        crate::protocol_client::ProtocolOutcome::NeedsApproval {
+          partial_text,
+          approval: next_ap,
+          ..
+        } => {
+          let merged = merge_protocol_reply_text(&base_text, &partial_text);
+          if !merged.trim().is_empty() {
+            mgr
+              .update_group_message_state(
+                &app_handle,
+                &gid,
+                &mid,
+                GroupReplyStatus::WaitingApproval,
+                Some(merged),
+                Some(None),
+                true,
+              )
+              .await;
+          }
+          mgr
+            .set_group_message_waiting_approval(&app_handle, &gid, &mid, next_ap)
+            .await;
+        }
+        crate::protocol_client::ProtocolOutcome::FallbackWebView(msg) => {
+          mgr
+            .update_group_message_state(
+              &app_handle,
+              &gid,
+              &mid,
+              GroupReplyStatus::Error,
+              None,
+              Some(Some(msg)),
               true,
             )
             .await;
@@ -24411,6 +24716,11 @@ impl SessionManager {
   /// "Task plan ✓"), and each subtask reply is labelled "Subtask".
   /// The planner's own subtask is dispatched like any other
   /// (Stack v0.5.16: the leader does their own part).
+  // Stack v0.5.37 (AR-9): returns true when a subtask runner was
+  // spawned — the caller must NOT release the round lock yet; the
+  // runner releases it at its end (finish_group_round). Returns
+  // false when no runner was spawned (empty / duplicate plan, save
+  // failure), so the caller releases the lock normally.
   async fn execute_group_plan(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -24422,7 +24732,7 @@ impl SessionManager {
     // only for signature stability with the caller.
     _planner_key: &AccountKey,
     reply_text: &str,
-  ) {
+  ) -> bool {
     let plan = {
       let mut locked = self.inner.lock().await;
       let Some(g_idx) = locked
@@ -24431,7 +24741,7 @@ impl SessionManager {
         .iter()
         .position(|g| g.id == group_id)
       else {
-        return;
+        return false;
       };
       let members: Vec<(AccountKey, String)> = locked.store.group_chats[g_idx]
         .members
@@ -24460,6 +24770,22 @@ impl SessionManager {
       // plan text. The planner may re-split, but an explicit user
       // assignment is final and must not be re-planned away.
       let user_parsed = Self::parse_plan_lines(&user_content_full, &members);
+      // Stack v0.5.37 (AR-5): the narrowed target set for this send —
+      // members the user @mentioned in the message. A draft plan may
+      // only assign subtasks to these members; the user's own division
+      // is never filtered (explicit user assignment always wins).
+      let (mention_all, mentioned_keys) = Self::parse_at_mentions(&user_content_full, &members);
+      let narrowed_members: Vec<(AccountKey, String)> =
+        if mention_all || mentioned_keys.is_empty() {
+          members.clone()
+        } else {
+          members
+            .iter()
+            .filter(|(k, _)| mentioned_keys.contains(k))
+            .cloned()
+            .collect()
+        };
+      let mut out_of_target: Vec<(String, String)> = Vec::new();
       let (parsed, plan_source_text) = if !user_parsed.is_empty() {
         crate::diag_log::diag_log(&format!(
           "[plan] user division wins for group {group_id} ({} subtasks from the user message, planner plan ignored)",
@@ -24467,10 +24793,27 @@ impl SessionManager {
         ));
         (user_parsed, user_content_full.clone())
       } else {
-        (Self::parse_plan_lines(reply_text, &members), reply_text.to_string())
+        // AR-5: parse the draft's plan against the narrowed targets
+        // only. Lines assigning outside the send's targets are
+        // dropped (reported in plan_warnings below), not dispatched.
+        let draft_all = Self::parse_plan_lines(reply_text, &members);
+        for (key, subtask) in &draft_all {
+          if !narrowed_members.iter().any(|(k, _)| k == key) {
+            let alias = members
+              .iter()
+              .find(|(k, _)| k == key)
+              .map(|(_, a)| a.clone())
+              .unwrap_or_default();
+            out_of_target.push((alias, subtask.clone()));
+          }
+        }
+        (
+          Self::parse_plan_lines(reply_text, &narrowed_members),
+          reply_text.to_string(),
+        )
       };
       if parsed.is_empty() {
-        return;
+        return false;
       }
       // Stack v0.5.28 (S1/B8): dropped plan lines and duplicate
       // work are reported, never silent. The notice rides on the
@@ -24478,6 +24821,51 @@ impl SessionManager {
       let mut plan_warnings: Vec<String> = Vec::new();
       for dropped in Self::plan_dropped_lines(&plan_source_text, &members) {
         plan_warnings.push(format!("Baris rencana tidak di-dispatch ({dropped})."));
+      }
+      // Stack v0.5.37 (AR-5): draft lines dropped for assigning
+      // outside the send's targets.
+      for (alias, subtask) in &out_of_target {
+        plan_warnings.push(format!(
+          "Baris rencana tidak di-dispatch (@{alias}: {subtask} — di luar target pesan ini)."
+        ));
+      }
+      // Stack v0.5.37 (AR-4): Leader / Final without real work —
+      // notice only, never auto-add a subtask. Leader is the group's
+      // leader; Final is the summary subtask's assignee (it only
+      // synthesizes unless it also holds a non-summary subtask).
+      {
+        let alias_of = |key: &AccountKey| {
+          members
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, a)| a.clone())
+            .unwrap_or_default()
+        };
+        if let Some(leader) = locked.store.group_chats[g_idx].leader.clone() {
+          let has_work = parsed
+            .iter()
+            .any(|(k, s)| k == &leader && !Self::is_summary_subtask(s));
+          if !has_work {
+            plan_warnings.push(format!(
+              "Leader ({}) tidak punya bagian kerja di plan ini — pertimbangkan memberi bagian.",
+              alias_of(&leader)
+            ));
+          }
+        }
+        for (key, subtask) in &parsed {
+          if Self::is_summary_subtask(subtask) {
+            let has_work = parsed
+              .iter()
+              .any(|(k, s)| k == key && !Self::is_summary_subtask(s));
+            if !has_work {
+              plan_warnings.push(format!(
+                "Final ({}) hanya menyintesis tanpa bagian kerja — pertimbangkan memberi bagian.",
+                alias_of(key)
+              ));
+            }
+            break;
+          }
+        }
       }
       {
         let mut seen_texts: Vec<String> = Vec::new();
@@ -24518,7 +24906,7 @@ impl SessionManager {
           let snap = Self::snapshot_from_locked(&locked);
           drop(locked);
           self.emit_snapshot(app, &snap);
-          return;
+          return false;
         }
       }
       // Mark the plan as executed so a duplicate completion cannot
@@ -24599,11 +24987,11 @@ impl SessionManager {
         ));
       }
       if spawned.is_empty() {
-        return;
+        return false;
       }
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         eprintln!("[plan] failed to save subtask messages: {err}");
-        return;
+        return false;
       }
       // Stack v0.5.26 (E11): mark the store dirty on a successful
       // group save so WebDAV auto-push picks the change up.
@@ -24678,7 +25066,35 @@ impl SessionManager {
       ));
       // (alias, subtask, reply or None when failed/timed out).
       let mut results: Vec<(String, String, Option<String>)> = Vec::new();
-      for (target_key, msg_id, subtask_prompt, stage_inst, alias, subtask) in regular_items {
+      // Stack v0.5.37 (AR-3): the plan's alias order, for the
+      // reversed-dependency notice below.
+      let plan_aliases: Vec<String> = regular_items
+        .iter()
+        .map(|(_, _, _, _, alias, _)| alias.clone())
+        .collect();
+      for (pos, (target_key, msg_id, subtask_prompt, stage_inst, alias, subtask)) in
+        regular_items.into_iter().enumerate()
+      {
+        // Stack v0.5.37 (AR-3): this subtask names a member whose
+        // subtask runs LATER — its input does not exist yet. Notice
+        // only: the order is not changed and the plan is not
+        // rejected (the 11 Review rules are guidance, not rigid
+        // enforcement).
+        let later_refs = Self::subtask_later_alias_indices(&subtask, &plan_aliases, pos);
+        if !later_refs.is_empty() {
+          let names: Vec<String> = later_refs.iter().map(|&i| plan_aliases[i].clone()).collect();
+          mgr
+            .post_group_notice(
+              &app_handle,
+              &gid,
+              &format!(
+                "Subtugas {alias} memakai hasil dari {} yang belum dibuat (subtugas ke-{}) — hasilnya belum tersedia saat subtask ini jalan.",
+                names.join(", "),
+                later_refs.iter().map(|i| (i + 1).to_string()).collect::<Vec<_>>().join(", ")
+              ),
+            )
+            .await;
+        }
         // Dependency input: earlier results this subtask needs.
         let prior_aliases: Vec<&str> =
           results.iter().map(|(a, _, _)| a.as_str()).collect();
@@ -24860,6 +25276,10 @@ impl SessionManager {
       // failed/timed-out one EXPLICITLY, never silently dropped from
       // the results (S1/A5). Full results ride the review-stage
       // inline/attachment pattern (B14).
+      // Stack v0.5.37 (AR-11): remember whether a summary ran — the
+      // vec is consumed by the loop below, so the round-end notice
+      // cannot read it afterwards.
+      let had_summary = !summary_items.is_empty();
       for (target_key, msg_id, subtask_prompt, stage_inst) in summary_items {
         let (raw_prompt, fallback_stage_inst, summary_attachment) = if results.is_empty() {
           (subtask_prompt.clone(), None, None)
@@ -24957,7 +25377,27 @@ impl SessionManager {
         results.len(),
         results.len() - ok_count
       ));
+      // Stack v0.5.37 (AR-11): the plan round ended with no summary
+      // subtask — say so, so the user does not assume a conclusion
+      // exists. Notice only; no summary subtask is auto-added.
+      if !had_summary {
+        mgr
+          .post_group_notice(
+            &app_handle,
+            &gid,
+            "Ronde selesai tanpa rangkuman — tidak ada subtask rangkuman di plan.",
+          )
+          .await;
+      }
+      // Stack v0.5.37 (AR-9): the runner releases the round lock —
+      // the pipeline wrapper skipped it because the runner was still
+      // active when the stages finished. The stale-lock guard
+      // (ROUND_LOCK_STALE_MS) still bounds a runner that never ends.
+      mgr
+        .finish_group_round(&app_handle, &gid, &uid)
+        .await;
     });
+    true
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -26130,13 +26570,33 @@ impl SessionManager {
           ));
           m.media.clone()
         } else {
+          // Stack v0.5.37 (M61): UNION, not replace — a partial
+          // re-fetch must not drop media the message already holds
+          // (the mv4jx image lost at 22:04 WIB was exactly this: the
+          // re-fetch found only part of the media and replace wiped
+          // the rest). New items whose identity is already present
+          // are skipped; the merged list is capped at 10 (E8).
           let old_len = m.media.len();
-          let replaced = std::mem::replace(&mut m.media, media);
+          let old_media = std::mem::take(&mut m.media);
+          let old_keys = Self::media_identity_key_set(&old_media);
+          let mut merged = old_media.clone();
+          let mut added = 0usize;
+          for item in media {
+            let dup = crate::protocol_muse::muse_media_identity_keys_from_attachment(&item)
+              .iter()
+              .any(|k| old_keys.contains(k));
+            if !dup {
+              merged.push(item);
+              added += 1;
+            }
+          }
+          let merged = Self::cap_group_media_items(merged);
+          let after = merged.len();
+          m.media = merged;
           crate::diag_log::diag_log(&format!(
-            "[muse-sidechat] sync replaced media group={group_id} msg_id={msg_id} before={old_len} after={}",
-            m.media.len()
+            "[muse-sidechat] sync unioned media group={group_id} msg_id={msg_id} before={old_len} after={after} added={added}"
           ));
-          replaced
+          old_media
         };
         m.status = GroupReplyStatus::Done;
         if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
@@ -26528,6 +26988,40 @@ impl SessionManager {
     } else {
       false
     }
+  }
+
+  /// Stack v0.5.37 (A20): stamp a group reply as WaitingApproval and
+  /// store the pending approval on the message, so the frontend can
+  /// render the approval card (the direct-chat card, reused) instead
+  /// of a dead Error bubble. The turn that hit NeedsApproval already
+  /// ended (Some(None)); the user resolves it via
+  /// resolve_group_approval, which resumes the turn.
+  async fn set_group_message_waiting_approval(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    approval: crate::storage::DirectApprovalRequest,
+  ) -> bool {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) else {
+        return false;
+      };
+      let Some(m) = g.messages.iter_mut().find(|m| m.id == msg_id) else {
+        return false;
+      };
+      m.status = GroupReplyStatus::WaitingApproval;
+      m.pending_approval = Some(approval);
+      m.error = None;
+      if save_store_atomic(&locked.store_path, &locked.store).is_err() {
+        return false;
+      }
+      self.mark_store_dirty();
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    true
   }
 
   #[cfg(desktop)]
@@ -30475,23 +30969,19 @@ impl SessionManager {
         Some(None)
       }
       crate::protocol_client::ProtocolOutcome::NeedsApproval { approval, .. } => {
-        let err_msg = if self.auto_approve.load(Ordering::SeqCst)
-          && is_dangerous_protocol_approval(&approval)
-        {
-          format!("检测到高危授权操作（已跳过自动审批）：{}", approval.summary)
-        } else {
-          format!("当前操作需要授权确认：{}", approval.summary)
-        };
+        // Stack v0.5.37 (A20): a group turn that needs approval used
+        // to die as a bare Error bubble with no way to approve — the
+        // user had to Retry blind. Store the approval on the message
+        // as WaitingApproval so the frontend renders the approval
+        // card; the user resolves it (resolve_group_approval), which
+        // resumes this turn. A dangerous approval is still never
+        // auto-approved — the card is the only way it proceeds.
+        crate::diag_log::diag_log(&format!(
+          "[muse-sidechat] group turn needs approval group={group_id} member={} msg_id={msg_id} approval={} summary={}",
+          member_key.uuid, approval.approval_id, approval.summary
+        ));
         self
-          .update_group_message_state(
-            app,
-            group_id,
-            msg_id,
-            GroupReplyStatus::Error,
-            None,
-            Some(Some(err_msg)),
-            true,
-          )
+          .set_group_message_waiting_approval(app, group_id, msg_id, approval)
           .await;
         Some(None)
       }
@@ -32229,6 +32719,34 @@ impl SessionManager {
   /// (it is reviewing prior work). A plain subtask names nobody and
   /// is not review-ish, so it gets nothing and runs on the original
   /// task alone. Pure, so the harness can test it.
+  /// Stack v0.5.37 (AR-3): indices of plan members this subtask
+  /// explicitly references by alias whose subtask runs LATER in the
+  /// plan (index > current_idx) — a reversed dependency: the input
+  /// does not exist yet when this subtask runs. Only explicit alias
+  /// mentions count (the reviewish/artifactish fallbacks of
+  /// subtask_prior_result_indices are deliberately NOT applied here
+  /// — they match every prior alias and would false-positive on
+  /// every review-style subtask). Notice only; execution order is
+  /// never changed and the plan is never rejected.
+  fn subtask_later_alias_indices(
+    subtask: &str,
+    aliases: &[String],
+    current_idx: usize,
+  ) -> Vec<usize> {
+    let lower = subtask.to_lowercase();
+    let mut out: Vec<usize> = Vec::new();
+    for (i, alias) in aliases.iter().enumerate() {
+      if i <= current_idx {
+        continue;
+      }
+      let a = alias.to_lowercase();
+      if lower.contains(&format!("@{a}")) || lower.contains(a.as_str()) {
+        out.push(i);
+      }
+    }
+    out
+  }
+
   fn subtask_prior_result_indices(subtask: &str, prior_aliases: &[&str]) -> Vec<usize> {
     let lower = subtask.to_lowercase();
     let mut out: Vec<usize> = Vec::new();
@@ -32618,13 +33136,22 @@ impl SessionManager {
         }
         res
       }
-      Ok(Err(_join_err)) => {
+      Ok(Err(join_err)) => {
         // Stack v0.5.29 (F1): the stage task panicked — its reply (if
         // the poller already streamed one) sits in the bubble as
         // Streaming text with no terminal state, and the old bare
         // None left the "Typing..." pill stuck forever. Stamp Error
         // (the text is unconfirmed — a panic means it may be partial)
         // so the pill clears and the user gets a Retry.
+        // Stack v0.5.37 (AR-35): observability only — log whether the
+        // join failed by panic or cancellation, so a future phone log
+        // proves which it was. No rescue here.
+        crate::diag_log::diag_log(&format!(
+          "[muse-round] stage join error group={group_id} member={} msg_id={msg_id} is_panic={} err={:?}",
+          member_key.uuid,
+          join_err.is_panic(),
+          join_err
+        ));
         let _ = mgr
           .mark_stale_group_reply_error(
             app,
@@ -32758,9 +33285,29 @@ impl SessionManager {
           .await;
         None
       }
-      Ok(Ok(res)) => res,
-      Ok(Err(_join_err)) => {
+      Ok(Ok(res)) => {
+        // Stack v0.5.37 (AR-35): observability only — the stage
+        // wrapper logs its outcome, but the subtask wrapper did not,
+        // so a silent-None turn (the Allen 0.5.34 false-Blocked
+        // shape) left no line naming it. No rescue here.
+        if res.is_none() {
+          crate::diag_log::diag_log(&format!(
+            "[muse-round] subtask turn returned no result group={group_id} member={} msg_id={msg_id} (no rescue — a panic would only show in logcat)",
+            member_key.uuid
+          ));
+        }
+        res
+      }
+      Ok(Err(join_err)) => {
         // The turn task panicked — same watchdog as the stage wrapper.
+        // Stack v0.5.37 (AR-35): log panic vs cancellation (see the
+        // stage arm above); no rescue here.
+        crate::diag_log::diag_log(&format!(
+          "[muse-round] subtask join error group={group_id} member={} msg_id={msg_id} is_panic={} err={:?}",
+          member_key.uuid,
+          join_err.is_panic(),
+          join_err
+        ));
         let _ = mgr
           .mark_stale_group_reply_error(
             app,
@@ -33149,7 +33696,13 @@ impl SessionManager {
       self
         .finalize_stale_streaming_messages(&app, &group_id)
         .await;
-      self
+      // Stack v0.5.37 (AR-9): the inner fn reports whether a plan
+      // runner is still active — when it is, the round lock stays
+      // until the runner releases it at its end; the wrapper must
+      // NOT call finish_group_round here (the old code released the
+      // lock while subtasks were still running, so a new message
+      // could start a second round on top of them).
+      let runner_active = self
         .clone()
         .run_group_review_pipeline_inner(
           app.clone(),
@@ -33161,13 +33714,22 @@ impl SessionManager {
           plan_instruction,
         )
         .await;
-      self.finish_group_round(&app, &group_id, &user_msg_id).await;
-      crate::diag_log::diag_log(&format!(
-        "[muse-round] review pipeline done group={group_id} round={user_msg_id}"
-      ));
+      if runner_active {
+        crate::diag_log::diag_log(&format!(
+          "[muse-round] review pipeline done group={group_id} round={user_msg_id} (plan runner still active — round lock held until it finishes)"
+        ));
+      } else {
+        self.finish_group_round(&app, &group_id, &user_msg_id).await;
+        crate::diag_log::diag_log(&format!(
+          "[muse-round] review pipeline done group={group_id} round={user_msg_id}"
+        ));
+      }
     })
   }
 
+  // Stack v0.5.37 (AR-9): returns true when a plan subtask runner is
+  // still active after the stages finish (plan mode only) — the
+  // caller keeps the round lock until the runner releases it.
   async fn run_group_review_pipeline_inner(
     self: Arc<Self>,
     app: AppHandle,
@@ -33177,7 +33739,7 @@ impl SessionManager {
     jobs: Vec<(usize, AccountKey, String, Option<String>, Option<ProviderId>)>,
     plan_mode: bool,
     plan_instruction: Option<String>,
-  ) {
+  ) -> bool {
     // Stack v0.5.5: review instructions follow the active app language.
     // Stack v0.5.24 (F4): also read the previous round's completed
     // Final draft (if any) — it rides into every stage of this round
@@ -33190,7 +33752,7 @@ impl SessionManager {
       )
     };
     if jobs.is_empty() {
-      return;
+      return false;
     }
     // Stack v0.5.26 (C1): this round's attachment size decides every
     // stage window — the same >= 10 MB threshold the poll deadline and
@@ -33338,7 +33900,7 @@ impl SessionManager {
           )
           .await;
       }
-      return;
+      return false;
     };
 
     // (2) Reviewers run SEQUENTIALLY in member order (Stack v0.5.11
@@ -33499,7 +34061,7 @@ impl SessionManager {
       let members: Vec<(AccountKey, String)> = {
         let locked = self.inner.lock().await;
         let Some(g) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
-          return;
+          return false;
         };
         g.members
           .iter()
@@ -33515,7 +34077,10 @@ impl SessionManager {
       }
       match (plan_to_run, draft_planner_key) {
         (Some((plan_msg_id, plan_text)), Some(planner_key)) => {
-          self
+          // Stack v0.5.37 (AR-9): a spawned runner keeps the round
+          // lock until it finishes — return its flag so the wrapper
+          // skips finish_group_round here.
+          return self
             .execute_group_plan(&app, &group_id, &user_msg_id, &plan_msg_id, &planner_key, &plan_text)
             .await;
         }
@@ -33540,7 +34105,7 @@ impl SessionManager {
       // Parallel already effectively skipped it (the hook fired before
       // the subtasks existed and no-op'd), so skipping is consistent,
       // not a regression.
-      return;
+      return false;
     }
 
     // Stack v0.5.9 (F-2): rotating summarizers — 2-member groups have no
@@ -33588,10 +34153,15 @@ impl SessionManager {
       }
     }
     let _ = completed;
+    // Stack v0.5.37 (AR-9): no plan runner is active on this path —
+    // the round lock is released by the wrapper.
+    false
   }
 
   /// Stack v0.5.28 (S12): release a group's round lock and drain its
-  /// queue. Called by the pipeline wrapper on EVERY pipeline exit.
+  /// queue. Called by the pipeline wrapper on every pipeline exit
+  /// WITHOUT an active plan runner — and by the plan runner itself
+  /// at its end when one was spawned (AR-9, v0.5.37).
   /// Only clears the lock when it still belongs to this round (a
   /// newer round can never have started while it was held — sends
   /// queue instead). Queued sends are re-dispatched in arrival
@@ -36508,6 +37078,50 @@ mod tests {
       assert!(
         is_dangerous_protocol_approval(&approval),
         "expected dangerous: {summary}"
+      );
+    }
+  }
+
+  #[test]
+  fn w3_workspace_read_phrase_and_type_are_dangerous() {
+    // 0.5.37 A12: a plain workspace read with no egress verb slipped
+    // through before ("read the workspace" has no "upload"/"share").
+    for summary in [
+      "Allow Muse to read the workspace?",
+      "Allow Muse to view the workspace contents?",
+      "Allow Muse to list the workspace files?",
+      "Allow Muse to access the workspace?",
+      "Allow Muse to search the workspace?",
+    ] {
+      let approval = w3_approval(summary, None, vec![w3_opt("allow_once", false)]);
+      assert!(
+        is_dangerous_protocol_approval(&approval),
+        "expected dangerous: {summary}"
+      );
+    }
+    // approval_type naming a read/file action is dangerous even with a
+    // bland summary.
+    for atype in ["file_read", "read_file", "read_workspace", "file_access"] {
+      let mut approval = w3_approval(
+        "Allow this action?",
+        None,
+        vec![w3_opt("allow_once", false)],
+      );
+      approval.approval_type = Some(atype.to_string());
+      assert!(
+        is_dangerous_protocol_approval(&approval),
+        "expected dangerous for approval_type: {atype}"
+      );
+    }
+    // No over-block: bare "read" without workspace/file stays safe.
+    for summary in [
+      "Allow Muse to read the message?",
+      "Allow Muse to read the reply?",
+    ] {
+      let approval = w3_approval(summary, None, vec![w3_opt("allow_once", false)]);
+      assert!(
+        !is_dangerous_protocol_approval(&approval),
+        "expected safe: {summary}"
       );
     }
   }

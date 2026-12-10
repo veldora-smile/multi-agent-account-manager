@@ -39,6 +39,7 @@ const APP_COMMANDS: &[&str] = &[
   "set_account_lightweight_chat",
   "send_direct_message",
   "resolve_direct_approval",
+  "resolve_group_approval",
   "clear_direct_chat",
   "cancel_direct_message",
   "retry_direct_message",
