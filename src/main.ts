@@ -4761,6 +4761,9 @@ function groupMediaImageSrc(m: GroupMediaAttachment): string {
   const cached = mediaCacheAssetUrl(m);
   if (cached) return cached;
   if (mediaCacheFile(m)) return MEDIA_PLACEHOLDER_1PX;
+  // Stack v0.5.35 (R6): an empty url resolved to the webview base URL
+  // ("image failed to load: http://tauri.localhost/"). Never emit <img src="">.
+  if (!m.url) return MEDIA_PLACEHOLDER_1PX;
   if (mediaIsDataUrl(m) && mediaDataUrlBytes(m) > 2 * 1024 * 1024) {
     return MEDIA_PLACEHOLDER_1PX;
   }
@@ -4888,16 +4891,26 @@ async function resolveMediaCacheFile(ref: MediaRef): Promise<string | null> {
       const materialized = res?.cacheFile ?? res?.cache_file ?? null;
       if (res?.ok && materialized) return materialized;
       // Stack v0.5.28 (S6): materialize was attempted and failed.
-      logFeatureFailure(
-        "materialize",
-        `group=${ref.groupId} msg=${ref.msgId} index=${ref.mediaIndex} ok=${res?.ok ?? "null"}`
-      );
+      // Stack v0.5.35 (R6): log ONCE per (group,msg,index) — the old path
+      // logged on every render and flooded the 400-line Diagnosis ring.
+      const matKey = `mat:${ref.groupId}:${ref.msgId}:${ref.mediaIndex}`;
+      if (!loggedRenderFailures.has(matKey)) {
+        loggedRenderFailures.add(matKey);
+        logFeatureFailure(
+          "materialize",
+          `group=${ref.groupId} msg=${ref.msgId} index=${ref.mediaIndex} ok=${res?.ok ?? "null"}`
+        );
+      }
     } catch (err) {
       // Command missing / materialize failed — caller shows the notice.
-      logFeatureFailure(
-        "materialize",
-        `group=${ref.groupId} msg=${ref.msgId} index=${ref.mediaIndex} threw: ${String(err)}`
-      );
+      const matKey = `mat:${ref.groupId}:${ref.msgId}:${ref.mediaIndex}:threw`;
+      if (!loggedRenderFailures.has(matKey)) {
+        loggedRenderFailures.add(matKey);
+        logFeatureFailure(
+          "materialize",
+          `group=${ref.groupId} msg=${ref.msgId} index=${ref.mediaIndex} threw: ${String(err)}`
+        );
+      }
     }
   }
   return null;
@@ -5049,7 +5062,22 @@ async function openGroupMediaFile(msgId: string, mediaIndex: number): Promise<vo
             setSnapshotNotice(t("文件无法打开"));
           }
         } else if (/not found/i.test(msg)) {
-          setSnapshotNotice(t("文件不存在"));
+          // Stack v0.5.35 (R6): the cache file was wiped — rebuild it from
+          // the stored origin first, then retry the open once.
+          const rep = await repairCachedMedia(groupId, msgId, mediaIndex);
+          if (rep.status === "ok" && rep.cacheFile) {
+            const retry = await invoke<{ ok: boolean; message?: string | null }>(
+              "open_media_file",
+              {
+                fileName: rep.cacheFile,
+                mimeType: ref.mimeType || "application/octet-stream",
+              }
+            ).catch(() => null);
+            if (retry?.ok) return;
+          }
+          setSnapshotNotice(
+            rep.status === "gone" ? t("文件已丢失且无法重建") : t("文件不存在")
+          );
         } else {
           setSnapshotNotice(
             msg ? `${t("文件无法打开")}：${msg}` : t("文件无法打开")

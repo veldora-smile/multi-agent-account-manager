@@ -2186,6 +2186,26 @@ async fn upload_muse_staged_attachments(
   Ok(items)
 }
 
+/// Stack v0.5.35 (R6): one-shot /fs/raw fetch over a fresh Noise
+/// connection, for callers outside this module (media repair). The
+/// connection is opened, used, and dropped — no session is cached.
+pub(crate) async fn fetch_muse_daemon_bytes_via_noise(
+  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  raw_path: &str,
+  max_bytes: usize,
+  timeout: std::time::Duration,
+) -> Option<(Vec<u8>, Option<String>)> {
+  let mut conn = match connect_muse_noise(client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    _ => return None,
+  };
+  conn
+    .fetch_daemon_file_bytes_timeout(raw_path, max_bytes, timeout)
+    .await
+}
+
 async fn connect_muse_noise(
   client: &reqwest::Client,
   proxy_url: Option<&url::Url>,
@@ -2607,7 +2627,8 @@ async fn process_muse_event_line(
           first_assistant = false;
         }
         if !media_parts.is_empty() {
-          for item in extract_muse_media_from_parts(conn, client, cookie_header, &media_parts).await {
+          let skip_media: std::collections::HashSet<String> = std::collections::HashSet::new();
+          for item in extract_muse_media_from_parts(conn, client, cookie_header, &media_parts, &skip_media).await {
             if !state.media.iter().any(|existing| existing.url == item.url) {
               state.media.push(item);
             }
@@ -6687,12 +6708,33 @@ async fn poll_muse_side_chat_reply(
       let mut seen_media: Vec<GroupMediaAttachment> = Vec::new();
       let mut extracted_total = 0usize;
       let mut plain_added = 0usize;
+      // Stack v0.5.35 (R4): the turn path stays unguarded (first capture);
+      // the guard is for sweep/sync callers that pass a real set.
+      let skip_media: std::collections::HashSet<String> = std::collections::HashSet::new();
       for (bi, (btext, bparts)) in bubbles.iter().enumerate() {
         let mut bmedia: Vec<GroupMediaAttachment> = Vec::new();
         if !bparts.is_empty() {
-          bmedia = extract_muse_media_from_parts(conn, client, cookie_header, bparts).await;
+          bmedia = extract_muse_media_from_parts(conn, client, cookie_header, bparts, &skip_media).await;
           extracted_total += bmedia.len();
         }
+        // Stack v0.5.35 (R5): per-bubble shape line — proves on the phone
+        // which bubble carries the source video vs the "Part N" clips.
+        crate::diag_log::diag_log(&format!(
+          "[muse-sidechat] bubble idx={bi} parts={} media={} text_len={} text={:?} media_names=[{}]",
+          bparts.len(),
+          bmedia.len(),
+          btext.chars().count(),
+          btext.chars().take(80).collect::<String>(),
+          bmedia
+            .iter()
+            .map(|m| format!(
+              "{}:{}",
+              m.kind,
+              m.name.clone().or_else(|| crate::protocol_client::media_filename_from_url(&m.url)).unwrap_or_default()
+            ))
+            .collect::<Vec<_>>()
+            .join(", ")
+        ));
         // Markdown-embedded images in this bubble's text — daemon
         // refs (sandbox://...) are resolved over /fs/raw (F1).
         let md_raw = crate::protocol_client::extract_markdown_media(btext);
@@ -6799,7 +6841,8 @@ async fn poll_muse_side_chat_reply(
       // Stack v0.5.20 (F6): the reply carried no parts at all.
       crate::diag_log::diag_log("[muse-sidechat] no parts to extract for this reply");
     } else {
-      media = extract_muse_media_from_parts(conn, client, cookie_header, &all_parts).await;
+      let skip_media: std::collections::HashSet<String> = std::collections::HashSet::new();
+      media = extract_muse_media_from_parts(conn, client, cookie_header, &all_parts, &skip_media).await;
       // Stack v0.5.20 (F6): how much the extractor actually found.
       crate::diag_log::diag_log(&format!(
         "[muse-sidechat] extracted {} media from {} parts",
@@ -7067,6 +7110,9 @@ pub async fn fetch_muse_side_chat_reply_once(
   // reply is anchored to this turn's prompt instead of the lag
   // fallback's newest-unseen guess.
   sent_id: Option<&str>,
+  // Stack v0.5.35 (R4): identities already attached to this message — the
+  // re-poll skips re-downloading them (Sync used to re-fetch every file).
+  skip_media: &std::collections::HashSet<String>,
   // Stack v0.5.14 (P0-5): logging context (sid prefix + group/member);
   // when the caller does not know the group, pass sid_only().
   log_ctx: MusePollLogCtx,
@@ -7143,7 +7189,7 @@ pub async fn fetch_muse_side_chat_reply_once(
     // Stack v0.5.20 (F6): the reply carried no parts at all.
     crate::diag_log::diag_log("[muse-sidechat] no parts to extract for this reply");
   } else {
-    media = extract_muse_media_from_parts(&mut conn, &client, cookie_header, &all_parts).await;
+    media = extract_muse_media_from_parts(&mut conn, &client, cookie_header, &all_parts, skip_media).await;
     // Stack v0.5.20 (F6): how much the extractor actually found.
     crate::diag_log::diag_log(&format!(
       "[muse-sidechat] extracted {} media from {} parts",
@@ -7377,6 +7423,7 @@ async fn sweep_late_side_chat_media_with_conn(
   session_id: &str,
   baseline_seq: i64,
   stop_seq: Option<i64>,
+  skip_media: &std::collections::HashSet<String>,
   log_ctx: &MusePollLogCtx,
 ) -> LateSweepResult {
   let empty = |fetch_failed: bool| LateSweepResult {
@@ -7425,7 +7472,7 @@ async fn sweep_late_side_chat_media_with_conn(
   let parts_seen = parts.len();
   let mut media = Vec::new();
   if !parts.is_empty() {
-    media = extract_muse_media_from_parts(conn, client, cookie_header, &parts).await;
+    media = extract_muse_media_from_parts(conn, client, cookie_header, &parts, skip_media).await;
   }
   // Stack v0.5.23 (F1): daemon-ref markdown images are resolved over
   // /fs/raw; each late text has its placeholders stripped only when
@@ -7491,6 +7538,7 @@ pub async fn sweep_late_side_chat_media(
   session_id: &str,
   baseline_seq: i64,
   stop_seq: Option<i64>,
+  skip_media: &std::collections::HashSet<String>,
   log_ctx: MusePollLogCtx,
 ) -> LateSweepResult {
   let empty = |fetch_failed: bool| LateSweepResult {
@@ -7528,6 +7576,7 @@ pub async fn sweep_late_side_chat_media(
     session_id,
     baseline_seq,
     stop_seq,
+    skip_media,
     &log_ctx,
   )
   .await
@@ -7866,6 +7915,51 @@ fn muse_part_is_media(p: &Value, url: &str) -> bool {
 /// Stack v0.5.17 (d): the `GroupMediaAttachment` kind for a part —
 /// "image" / "video" / "file". Legacy transcript parts without any
 /// kind signal keep the old fallback ("image").
+/// Stack v0.5.35 (R4): identity keys for a raw part — kind + normalized
+/// file name, plus the exact URL. Used to skip a part already attached.
+pub(crate) fn muse_media_identity_keys_from_part(p: &Value) -> Vec<String> {
+  let url = muse_part_media_url(p).unwrap_or_default();
+  let kind = muse_part_kind(p, &url).to_string();
+  muse_media_identity_keys(kind, p.get("name").and_then(|v| v.as_str()), &url)
+}
+
+/// Stack v0.5.35 (R4): identity keys for a stored attachment (cached media
+/// has url == "", so the file-name key is what matches).
+pub(crate) fn muse_media_identity_keys_from_attachment(
+  a: &GroupMediaAttachment,
+) -> Vec<String> {
+  muse_media_identity_keys(a.kind.clone(), a.name.as_deref(), &a.url)
+}
+
+fn muse_media_identity_keys(kind: String, name: Option<&str>, url: &str) -> Vec<String> {
+  let mut keys: Vec<String> = Vec::new();
+  let fname = name
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .or_else(|| {
+      if url.is_empty() {
+        None
+      } else {
+        crate::protocol_client::media_filename_from_url(url)
+      }
+    });
+  if let Some(fname) = fname {
+    let tail = fname
+      .rsplit('/')
+      .next()
+      .unwrap_or(&fname)
+      .trim()
+      .to_ascii_lowercase();
+    if !tail.is_empty() {
+      keys.push(format!("{kind}|{tail}"));
+    }
+  }
+  if !url.is_empty() {
+    keys.push(format!("url|{url}"));
+  }
+  keys
+}
+
 fn muse_part_kind(p: &Value, url: &str) -> &'static str {
   muse_media_kind_for_parts(
     p.get("type")
@@ -8081,6 +8175,9 @@ async fn extract_muse_media_from_parts(
   client: &reqwest::Client,
   cookie_header: &str,
   parts: &[Value],
+  // Stack v0.5.35 (R4): identities already attached to this message/round
+  // — a matching part is skipped BEFORE the network fetch.
+  skip_media: &std::collections::HashSet<String>,
 ) -> Vec<GroupMediaAttachment> {
   let mut out: Vec<GroupMediaAttachment> = Vec::new();
   for (pi, p) in parts.iter().enumerate() {
@@ -8102,6 +8199,18 @@ async fn extract_muse_media_from_parts(
         muse_part_media_url(p).is_some(),
         muse_part_id(p).is_some(),
       ));
+    }
+    // Stack v0.5.35 (R4): skip a part whose file is already attached.
+    // The old guard only rejected it at cache-write time, after the bytes
+    // were already on the wire (5x re-download, HP 2026-12-09).
+    let part_keys = muse_media_identity_keys_from_part(p);
+    if part_keys.iter().any(|k| skip_media.contains(k)) {
+      if pi < 32 {
+        crate::diag_log::diag_log(&format!(
+          "[muse-media] skip known part (already attached): keys={part_keys:?}"
+        ));
+      }
+      continue;
     }
     // Id-only marker from payload.data (see
     // muse_normalize_payload_media_entry).

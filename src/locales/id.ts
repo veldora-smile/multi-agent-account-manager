@@ -1215,6 +1215,7 @@ export const indonesian: Readonly<Record<string, string>> = {
   "点击顶部模式可切换「并行」「评审流」或「A2A 接力」协作模式；输入 @ 可模糊点名，网页成员将自动绑定独立专属会话。": "Ketuk mode di atas untuk ganti mode kolaborasi \"Paralel\", \"Alur review\", atau \"Relay A2A\"; ketik @ untuk menyebut anggota, anggota web otomatis terikat ke sesi khusus terpisah.",
   "分步向导：Muse、API / CLI 等": "Panduan langkah demi langkah: Muse, API / CLI, dan lainnya",
   "__STACK_ERR_DEEPSEEK_WEB_DISABLED__": "Grup chat DeepSeek web dimatikan: akses otomatis berisiko akun disuspend, pakai anggota API DeepSeek.",
+  "文件已丢失且无法重建": "File sudah hilang dan tidak bisa dibangun ulang",
   "尚未发送，应用在发送前已关闭 — 请重试": "Belum sempat dikirim sebelum aplikasi ditutup — coba Retry",
   "__STACK_ERR_STAGE_TIMEOUT__": "Tahapan ini timeout, dilewati",
   "同步应用语言失败，群聊提示可能仍用旧语言": "Gagal menyinkronkan bahasa aplikasi, petunjuk grup mungkin masih memakai bahasa lama",

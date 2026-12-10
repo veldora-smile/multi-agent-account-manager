@@ -26041,6 +26041,19 @@ impl SessionManager {
       } else {
         Some(sent_id.as_str())
       };
+      // Stack v0.5.35 (R4): a Sync must not re-download files the message
+      // already holds — skip their parts before the fetch.
+      let skip_media = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .group_chats
+          .iter()
+          .find(|g| g.id == group_id)
+          .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+          .map(|m| Self::media_identity_key_set(&m.media))
+          .unwrap_or_default()
+      };
       let (final_text, media) = crate::protocol_muse::fetch_muse_side_chat_reply_once(
         proxy_url.as_ref(),
         &cookie_header,
@@ -26048,6 +26061,7 @@ impl SessionManager {
         &raw_user_content,
         &baseline,
         sent_id_opt,
+        &skip_media,
         crate::protocol_muse::MusePollLogCtx::new(
           &session_id,
           &group_id,
@@ -26098,7 +26112,17 @@ impl SessionManager {
         // — otherwise a re-polled data: URL lands in the store raw.
         let media = self.cache_media_attachments(media);
         let media = Self::cap_group_media_items(media);
-        let prev_media = if media.is_empty() && !m.media.is_empty() {
+        // Stack v0.5.35 (R4): an identical identity set is a text-only
+        // refresh — do not rewrite the media (the old path logged
+        // "replaced" even when nothing changed).
+        let same_identity = !media.is_empty()
+          && Self::media_identity_key_set(&media) == Self::media_identity_key_set(&m.media);
+        let prev_media = if same_identity {
+          crate::diag_log::diag_log(&format!(
+            "[muse-sidechat] sync kept existing media group={group_id} msg_id={msg_id} (same identity set)"
+          ));
+          m.media.clone()
+        } else if media.is_empty() && !m.media.is_empty() {
           crate::diag_log::diag_log(&format!(
             "[muse-sidechat] sync kept existing media group={group_id} msg_id={msg_id} before={} after={} (re-fetch empty)",
             m.media.len(),
@@ -28599,6 +28623,20 @@ impl SessionManager {
   /// two URL shapes of ONE file match (muse.ai/sandbox://… vs
   /// <id>.metaaivm.com/media/raw/…). A data: URL has no file name to
   /// derive, so a nameless downloaded item never fuzzy-matches.
+  /// Stack v0.5.35 (R4): identity keys of a media list, for pre-download
+  /// skip and for "same identity set" comparisons (Sync text-only).
+  fn media_identity_key_set(
+    media: &[crate::storage::GroupMediaAttachment],
+  ) -> std::collections::HashSet<String> {
+    let mut set = std::collections::HashSet::new();
+    for a in media {
+      for k in crate::protocol_muse::muse_media_identity_keys_from_attachment(a) {
+        set.insert(k);
+      }
+    }
+    set
+  }
+
   fn media_item_filename(item: &crate::storage::GroupMediaAttachment) -> Option<String> {
     if let Some(n) = item.name.as_deref() {
       let n = n.trim();
@@ -28642,7 +28680,11 @@ impl SessionManager {
     // message already holds the expected (non-empty) text and the
     // sweep actually attaches media; a still-running turn is never
     // in this state (its sweep has not been spawned yet).
-    let (merged, was_streaming): (Vec<crate::storage::GroupMediaAttachment>, bool) = {
+    let (merged, was_streaming, merged_changed): (
+      Vec<crate::storage::GroupMediaAttachment>,
+      bool,
+      bool,
+    ) = {
       let locked = self.inner.lock().await;
       let Some(g) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
         return;
@@ -28783,14 +28825,17 @@ impl SessionManager {
         }
         merged.push(item);
       }
-      (merged, was_streaming)
+      let merged_changed = merged != m.media;
+      (merged, was_streaming, merged_changed)
     };
     if merged.is_empty() {
       return;
     }
-    self
-      .update_group_message_media(app, group_id, msg_id, merged)
-      .await;
+    if merged_changed {
+      self
+        .update_group_message_media(app, group_id, msg_id, merged)
+        .await;
+    }
     // Stack v0.5.28 (S7): the sweep completed this message — flip
     // it to Done so the Typing chip clears and the summary hook
     // unblocks. update_group_message_state only notifies on a
@@ -28812,9 +28857,15 @@ impl SessionManager {
         "[muse-sidechat] late sweep marked streaming message Done msg_id={msg_id}"
       ));
     }
-    crate::diag_log::diag_log(&format!(
-      "[muse-sidechat] late sweep attached media to msg_id={msg_id}"
-    ));
+    if merged_changed {
+      crate::diag_log::diag_log(&format!(
+        "[muse-sidechat] late sweep attached media to msg_id={msg_id}"
+      ));
+    } else {
+      crate::diag_log::diag_log(&format!(
+        "[muse-sidechat] late sweep no-op (media unchanged) msg_id={msg_id}"
+      ));
+    }
   }
 
   /// Stack v0.5.27 (V1): the media dir (`<app_data>/media`, persistent
@@ -28993,21 +29044,18 @@ impl SessionManager {
       ));
       return ("gone", None);
     };
+    let daemon_origin = crate::protocol_client::muse_is_daemon_ref_str(&origin)
+      || crate::protocol_muse::muse_media_url_daemon_rel(&origin).is_some();
     let direct_http = (origin.starts_with("http://") || origin.starts_with("https://"))
-      && !crate::protocol_client::muse_is_daemon_ref_str(&origin)
-      && crate::protocol_muse::muse_media_url_daemon_rel(&origin).is_none();
-    if !direct_http {
+      && !daemon_origin;
+    if !direct_http && !daemon_origin {
       crate::diag_log::diag_log(&format!(
-        "[muse-media] repair: origin needs /fs/raw, no Noise connection on this path (msg_id={msg_id} index={media_index} origin={origin})"
+        "[muse-media] repair: origin unsupported (msg_id={msg_id} index={media_index} origin={origin})"
       ));
       return ("gone", None);
     }
     let Some(sender) = sender else {
       return ("gone", None);
-    };
-    let (client, cookie) = self.group_media_fetch_context(app, &sender).await;
-    let Some(client) = client else {
-      return ("failed", None);
     };
     let (fallback_mime, cap) = if kind == "video" {
       ("video/mp4", crate::protocol_muse::MUSE_DAEMON_DOWNLOAD_MAX_BYTES)
@@ -29016,17 +29064,68 @@ impl SessionManager {
     } else {
       ("application/octet-stream", 16 * 1024 * 1024)
     };
-    let Some(fetched) =
-      crate::protocol_client::fetch_media_bytes(&client, &cookie, &origin, fallback_mime, cap)
+    // Stack v0.5.35 (R6): a daemon/sandbox origin is rebuilt over the live
+    // Noise /fs/raw channel. The capture path always had one; repair did
+    // not, so sandbox-only media was declared "gone" after a cache wipe.
+    let bytes = if daemon_origin {
+      let proxy_url = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .accounts
+          .iter()
+          .find(|a| a.provider_id == sender.provider_id && a.uuid == sender.uuid)
+          .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok())
+          .flatten()
+      };
+      let Some(client) =
+        crate::protocol_client::build_protocol_http_client(proxy_url.as_ref(), 20).ok()
+      else {
+        return ("failed", None);
+      };
+      let cookie = self
+        .read_protocol_cookie_header_for_key(app, &sender)
         .await
-    else {
-      crate::diag_log::diag_log(&format!(
-        "[muse-media] repair: re-download failed (msg_id={msg_id} index={media_index} origin={origin})"
-      ));
-      return ("failed", None);
+        .unwrap_or_default();
+      let timeout = if kind == "video" {
+        std::time::Duration::from_secs(60)
+      } else {
+        std::time::Duration::from_secs(15)
+      };
+      let Some((bytes, _mime)) = crate::protocol_muse::fetch_muse_daemon_bytes_via_noise(
+        &client,
+        proxy_url.as_ref(),
+        &cookie,
+        &origin,
+        cap,
+        timeout,
+      )
+      .await
+      else {
+        crate::diag_log::diag_log(&format!(
+          "[muse-media] repair: daemon /fs/raw fetch failed (msg_id={msg_id} index={media_index} origin={origin})"
+        ));
+        return ("failed", None);
+      };
+      bytes
+    } else {
+      let (client, cookie) = self.group_media_fetch_context(app, &sender).await;
+      let Some(client) = client else {
+        return ("failed", None);
+      };
+      let Some(fetched) =
+        crate::protocol_client::fetch_media_bytes(&client, &cookie, &origin, fallback_mime, cap)
+          .await
+      else {
+        crate::diag_log::diag_log(&format!(
+          "[muse-media] repair: re-download failed (msg_id={msg_id} index={media_index} origin={origin})"
+        ));
+        return ("failed", None);
+      };
+      fetched.bytes
     };
     let file_name = name.unwrap_or_else(|| "file".to_string());
-    let Some(new_file) = crate::storage::cache_media_bytes(&media_dir, &fetched.bytes, &file_name)
+    let Some(new_file) = crate::storage::cache_media_bytes(&media_dir, &bytes, &file_name)
     else {
       return ("failed", None);
     };
@@ -30247,6 +30346,20 @@ impl SessionManager {
             // Run 1 at +25 s, run 2 at +60 s (35 s after run 1).
             for (run_no, delay_secs) in [(1u8, late_media_sweep_delay_secs()), (2u8, 35u64)] {
               tokio::time::sleep(tokio::time::Duration::from_secs(delay_secs)).await;
+              // Stack v0.5.35 (R4): each run skips the files already on
+              // the anchor — run 2 sees run 1's attachments, so only truly
+              // late media is fetched.
+              let skip_media = {
+                let locked = mgr.inner.lock().await;
+                locked
+                  .store
+                  .group_chats
+                  .iter()
+                  .find(|g| g.id == gid)
+                  .and_then(|g| g.messages.iter().find(|m| m.id == mid))
+                  .map(|m| Self::media_identity_key_set(&m.media))
+                  .unwrap_or_default()
+              };
               let sweep = crate::protocol_muse::sweep_late_side_chat_media(
                 proxy_sweep.as_ref(),
                 &cookie_sweep,
@@ -30258,6 +30371,7 @@ impl SessionManager {
                 // never located the prompt: the sweep then falls back
                 // to its old unbounded window.
                 sweep_prompt_seq,
+                &skip_media,
                 crate::protocol_muse::MusePollLogCtx::new(&sweep_sid, &gid, "late-sweep"),
               )
               .await;
