@@ -15,15 +15,14 @@ fn default_true() -> bool {
   true
 }
 
-/// Stack v0.5.26 (A7): auto-approve defaults OFF. The old default was
-/// ON (`default_true` + a one-time migration that forced old stores
-/// OFF -> ON), which turned the monitoring bot on for users who never
-/// enabled it. A stored `true` (an explicit user choice) is still
-/// honoured; only stores without the key get `false`.
-fn default_false() -> bool {
-  false
-}
-
+/// Stack v0.5.37: auto-approve defaults ON. The v0.5.26 default was
+/// OFF (a one-time migration that forced old stores OFF -> ON was
+/// removed then), which respected users who had turned the monitoring
+/// bot off. This is the user's personal build and he explicitly asked
+/// for the default ON (2026-12-10 10:54 WIB, "ya lu ubah default
+/// on"). A stored value is still honoured as-is; only stores without
+/// the key get `true`. The forced migration stays removed — the
+/// default applies only when the field is absent.
 fn default_relay_hops() -> u8 {
   2
 }
@@ -172,7 +171,7 @@ pub struct AppSettings {
   pub global_shortcut: String,
   #[serde(default = "default_ui_zoom_percent")]
   pub ui_zoom_percent: u16,
-  #[serde(default = "default_false")]
+  #[serde(default = "default_true")]
   pub auto_approve: bool,
   #[serde(default = "default_true")]
   pub isolate_same_proxy_keep_alive: bool,
@@ -210,7 +209,7 @@ impl Default for AppSettings {
       minimize_to_tray: true,
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
-      auto_approve: false,
+      auto_approve: true,
       isolate_same_proxy_keep_alive: true,
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
       enable_protocol_transport: true,
@@ -1509,9 +1508,11 @@ fn parse_key_or_legacy_muse(val: &Value) -> Option<AccountKey> {
 /// (`migrate_auto_approve_once`) is REMOVED. It forced stores written
 /// before 0.5.19 from `autoApprove: false` to `true` exactly once —
 /// turning the monitoring bot on for users who had explicitly turned
-/// it off, or never turned it on. The default is now OFF (see
-/// `default_false`); a stored value is always honoured as-is, so
-/// there is nothing left for a migration to do here.
+/// it off, or never turned it on. The default is now ON (0.5.37, the
+/// user's explicit request — see `default_true`); a stored value is
+/// always honoured as-is, so there is nothing left for a migration
+/// to do here. The migration stays removed: the ON default applies
+/// only when the field is absent, never by rewriting a stored `false`.
 
 fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> {
   let obj = root
@@ -3574,10 +3575,10 @@ mod tests {
     assert_eq!(roundtrip.external_agents, store.external_agents);
     assert_eq!(roundtrip.group_chats[0].workflow_mode, GroupWorkflowMode::Review);
     assert_eq!(roundtrip.group_chats[0].thread_bindings, g.thread_bindings);
-    // Stack v0.5.26 (A7): the raw store is version 2 with no
-    // autoApprove field — the new default is OFF, and there is no
-    // migration that turns it on any more.
-    assert!(!roundtrip.settings.auto_approve);
+    // Stack v0.5.37: the raw store is version 2 with no
+    // autoApprove field — the new default is ON, and there is no
+    // migration that turns a stored value on or off.
+    assert!(roundtrip.settings.auto_approve);
 
     let with_auto = serde_json::json!({
       "version": 1,
@@ -3590,11 +3591,11 @@ mod tests {
   }
 
   #[test]
-  fn migrate_auto_approve_defaults_off_and_keeps_explicit_choice() {
-    // Stack v0.5.26 (A7): the v0.5.19 OFF -> ON migration is gone.
-    // An old store (version 2) with autoApprove explicitly false
-    // STAYS false; one with true stays true; one without the key
-    // gets the new OFF default.
+  fn migrate_auto_approve_defaults_on_and_keeps_explicit_choice() {
+    // Stack v0.5.37: the default is ON (explicit user request); the
+    // v0.5.19 OFF -> ON migration stays gone. An old store (version
+    // 2) with autoApprove explicitly false STAYS false; one with
+    // true stays true; one without the key gets the new ON default.
     let old_off = serde_json::json!({
       "version": 2,
       "accounts": [],
@@ -3616,7 +3617,7 @@ mod tests {
       "settings": { "minimizeToTray": false }
     });
     let (migrated_missing, _) = migrate_from_value(old_missing).expect("migrate v2 store without key");
-    assert!(!migrated_missing.settings.auto_approve);
+    assert!(migrated_missing.settings.auto_approve);
     // A v3 store with the bot off keeps it off on the next load.
     let off_v3 = serde_json::json!({
       "version": 3,
@@ -3626,8 +3627,8 @@ mod tests {
     let (kept_off, dirty3) = migrate_from_value(off_v3).expect("migrate v3 store");
     assert!(!dirty3);
     assert!(!kept_off.settings.auto_approve);
-    // Fresh stores default to off.
-    assert!(!super::AppSettings::default().auto_approve);
+    // Fresh stores default to on.
+    assert!(super::AppSettings::default().auto_approve);
   }
 
   #[test]
