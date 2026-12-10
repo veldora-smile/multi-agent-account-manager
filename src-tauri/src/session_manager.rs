@@ -27945,115 +27945,33 @@ impl SessionManager {
         merged_media.push(item);
       }
     }
-    // Stack v0.5.23 (F6): log when the group-wide once-only retain
-    // drops a media item (its URL is already attached to another group
-    // message) — the behaviour is unchanged, but the next Diagnosis
-    // log now proves whether a "missing" card was dropped by the
-    // retain or never extracted at all.
-    let mut retain_dropped: Vec<(String, String)> = Vec::new();
-    let mut retain_name_dropped: Vec<(String, String, String)> = Vec::new();
+    // Stack v0.5.35 (R8): NO cross-message retain on the turn path.
+    // The old group-wide once-only retain compared a NEW message's
+    // media against ALL older messages in the group and dropped
+    // legitimate re-sends (proven HP 2026-12-10: a re-sent test.txt /
+    // test.py identical to an older bubble was dropped, leaving only
+    // the filename text — a logic flaw, not a duplicate). A fresh
+    // turn's media always gets its own card. Dedupe only WITHIN this
+    // reply (parts + markdown + plain-URL twins of the same file).
+    // Cross-message retain lives ONLY in the late sweep
+    // (attach_late_sweep_media), which attaches to an already-existing
+    // message and must not re-attach what is already there.
     {
-      let locked = self.inner.lock().await;
-      if let Some(g) = locked.store.group_chats.iter().find(|g| g.id == group_id) {
-        let mut seen_owner: std::collections::HashMap<&str, &str> =
-          std::collections::HashMap::new();
-        // Stack v0.5.28 (S5): the filename-keyed retain now keys on
-        // (kind, filename, sender, content identity) — see
-        // media_retain_key. The old (kind, filename) key dropped a
-        // DIFFERENT file from a different member that happened to
-        // share a name (proven HP: Allen test.txt 10 B, then Miller
-        // test.txt 39 B dropped). Content identity is the cache hash
-        // when cached, else the URL — so the same file under two URL
-        // spellings still dedups once both sides are cached (same
-        // hash), while different bytes/URLs from anyone never merge.
-        let msg_sender_uuid: String = g
-          .messages
-          .iter()
-          .find(|m| m.id == msg_id)
-          .and_then(|m| m.sender.as_ref())
-          .map(|k| k.uuid.clone())
-          .unwrap_or_default();
-        let mut seen_name_owner: std::collections::HashMap<String, &str> =
-          std::collections::HashMap::new();
-        for m in g.messages.iter().filter(|m| m.id != msg_id) {
-          let owner_uuid: String = m
-            .sender
-            .as_ref()
-            .map(|k| k.uuid.clone())
-            .unwrap_or_default();
-          for a in m.media.iter() {
-            // Stack v0.5.27 (V1): cached/failed items have url == "" —
-            // never index the empty URL, or every cached file would
-            // "already" be on every message.
-            if !a.url.is_empty() {
-              seen_owner.entry(a.url.as_str()).or_insert(m.id.as_str());
-            }
-            if let Some(fname) = Self::media_item_filename(a) {
-              seen_name_owner
-                .entry(Self::media_retain_key(
-                  &a.kind,
-                  &fname,
-                  &owner_uuid,
-                  a.cache_file.as_deref(),
-                  &a.url,
-                ))
-                .or_insert(m.id.as_str());
-            }
-          }
+      let mut deduped: Vec<crate::storage::GroupMediaAttachment> = Vec::new();
+      let mut dropped_within_reply = 0usize;
+      for item in merged_media.into_iter() {
+        if deduped.iter().any(|m| Self::media_items_match(m, &item)) {
+          dropped_within_reply += 1;
+          continue;
         }
-        retain_dropped = merged_media
-          .iter()
-          .filter_map(|m| {
-            seen_owner
-              .get(m.url.as_str())
-              .map(|owner| (m.url.clone(), owner.to_string()))
-          })
-          .collect();
-        retain_name_dropped = merged_media
-          .iter()
-          .filter(|m| !seen_owner.contains_key(m.url.as_str()))
-          .filter_map(|m| {
-            Self::media_item_filename(m).and_then(|fname| {
-              seen_name_owner
-                .get(&Self::media_retain_key(
-                  &m.kind,
-                  &fname,
-                  &msg_sender_uuid,
-                  m.cache_file.as_deref(),
-                  &m.url,
-                ))
-                .map(|owner| (m.kind.clone(), fname, owner.to_string()))
-            })
-          })
-          .collect();
-        merged_media.retain(|m| {
-          if seen_owner.contains_key(m.url.as_str()) {
-            return false;
-          }
-          if let Some(fname) = Self::media_item_filename(m) {
-            if seen_name_owner.contains_key(&Self::media_retain_key(
-              &m.kind,
-              &fname,
-              &msg_sender_uuid,
-              m.cache_file.as_deref(),
-              &m.url,
-            )) {
-              return false;
-            }
-          }
-          true
-        });
+        deduped.push(item);
       }
-    }
-    for (url, owner) in &retain_dropped {
-      crate::diag_log::diag_log(&format!(
-        "[muse-sidechat] retain dropped media url={url} already_on_msg={owner} (msg_id={msg_id})"
-      ));
-    }
-    for (kind, fname, owner) in &retain_name_dropped {
-      crate::diag_log::diag_log(&format!(
-        "[muse-sidechat] retain dropped media name={fname} kind={kind} already_on_msg={owner} (msg_id={msg_id})"
-      ));
+      if dropped_within_reply > 0 {
+        crate::diag_log::diag_log(&format!(
+          "[muse-sidechat] turn dedup dropped {dropped_within_reply} within-reply duplicate media (msg_id={msg_id})"
+        ));
+      }
+      merged_media = deduped;
     }
     if !merged_media.is_empty() {
       let media_client =
@@ -28168,8 +28086,12 @@ impl SessionManager {
         // fold is recorded, not applied here: the media still needs
         // the cache pass, which runs in update_group_message_media
         // after the save below. No anchor keeps the old behaviour.
+        // Stack v0.5.35 (R9): a text that is ONLY the file name of
+        // the file the bubble carries ("test2.txt" carrying test2.txt)
+        // is a label too — same fold, no info lost.
         if !bubble.media.is_empty()
-          && crate::protocol_muse::muse_is_media_label_text(&bubble.text)
+          && (crate::protocol_muse::muse_is_media_label_text(&bubble.text)
+            || Self::media_text_is_filename_label(&bubble.text, &bubble.media))
         {
           if let Some(start) = dedup_start {
             let anchor_id = g.messages[start].id.clone();
@@ -28583,6 +28505,13 @@ impl SessionManager {
         if ah == bh {
           return true;
         }
+        // Stack v0.5.35 (R7): both sides carry a content hash and the
+        // hashes DIFFER — these are clearly different files, so do not
+        // fall through to the kind+name+MIME fallback below (proven HP:
+        // Allen's 4 different "gambar" images collapsed into 1 in the
+        // group bubble). The name fallback only applies when at least
+        // one side has no hash to compare.
+        return false;
       }
     }
     // Stack v0.5.31 (E2): origin bridge — a part-derived twin keeps
@@ -28651,6 +28580,26 @@ impl SessionManager {
       return None;
     }
     crate::protocol_client::media_filename_from_url(&item.url)
+  }
+
+  /// Stack v0.5.35 (R9): is this text ONLY the file name of a file the
+  /// bubble carries (the append-path twin of
+  /// muse_is_filename_label_parts in protocol_muse.rs)? The name is
+  /// already on the file card, so the bubble folds into the anchor
+  /// like a bare media label.
+  fn media_text_is_filename_label(
+    text: &str,
+    media: &[crate::storage::GroupMediaAttachment],
+  ) -> bool {
+    let norm = text.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+      return false;
+    }
+    media.iter().any(|m| {
+      Self::media_item_filename(m)
+        .map(|n| n.trim().to_ascii_lowercase() == norm)
+        .unwrap_or(false)
+    })
   }
 
   /// Stack v0.5.20 (F1): attach late-swept media to an already-Done
@@ -29811,7 +29760,18 @@ impl SessionManager {
           ))
         } else {
           let clipped: String = att.content.trim().chars().take(6000).collect();
-          let header = stage_instruction.unwrap_or(crate::ui_strings::tr_static("请完整阅读以下附加资料并给出回答："));
+          // Stack v0.5.35 (R10): the fallback header must be ID/EN,
+          // never the Mandarin lookup key — this header goes into the
+          // prompt sent to the member's side chat, where the user
+          // reads it. Same strings as the locale table, picked
+          // directly by app language.
+          let header = stage_instruction.unwrap_or_else(|| {
+            if crate::ui_strings::lang() == "id" {
+              "Baca seluruh materi terlampir dan jawab:"
+            } else {
+              "Please read the attached materials in full and answer:"
+            }
+          });
           Some(format!("{header}\n\n[{}]\n{clipped}", att.filename))
         }
       }

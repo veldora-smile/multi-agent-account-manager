@@ -9234,7 +9234,14 @@ fn muse_turn_bubbles(
     // text (downstream dedup and the sweep's expected-text check key
     // off it). Anything that is not a bare label keeps the old
     // behaviour (its own bubble).
-    if i != cand_idx && muse_is_media_label_text(&text) {
+    // Stack v0.5.35 (R9): a text that is ONLY the file name of the
+    // file the event carries ("test2.txt" carrying test2.txt) is a
+    // label too — the name is already on the file card, so folding
+    // loses nothing (proven HP 2026-12-10: 4 files split into 2
+    // bubbles because "test2.txt" is not in the label list).
+    if i != cand_idx
+      && (muse_is_media_label_text(&text) || muse_is_filename_label_parts(&text, &new_parts))
+    {
       if new_parts.is_empty() {
         continue;
       }
@@ -9316,6 +9323,40 @@ pub(crate) fn muse_is_media_label_text(text: &str) -> bool {
       | "videonya"
       | "fotonya"
   )
+}
+
+/// Stack v0.5.35 (R9): is this text ONLY the file name of a file the
+/// bubble carries — e.g. text "test2.txt" carrying file test2.txt?
+/// Such a follow-up bubble carries no information of its own (the file
+/// name is already on the file card), so it folds into the previous
+/// bubble exactly like a bare media label ("gambar"/"video"). The
+/// comparison is case-insensitive on the file-name tail, the same
+/// normalization as the P2 media-identity keys. A text that is NOT a
+/// carried file's name (real sentence, or another file's name) does
+/// not match. Pure, so the harness can test it.
+pub(crate) fn muse_is_filename_label_parts(text: &str, parts: &[Value]) -> bool {
+  let norm = text.trim().to_ascii_lowercase();
+  if norm.is_empty() {
+    return false;
+  }
+  parts.iter().any(|p| {
+    let name = p
+      .get("name")
+      .and_then(|v| v.as_str())
+      .map(|s| s.to_string())
+      .filter(|s| !s.trim().is_empty())
+      .or_else(|| {
+        muse_part_media_url(p)
+          .and_then(|u| crate::protocol_client::media_filename_from_url(&u))
+      });
+    match name {
+      Some(n) => {
+        let tail = n.rsplit('/').next().unwrap_or(&n).trim().to_ascii_lowercase();
+        !tail.is_empty() && tail == norm
+      }
+      None => false,
+    }
+  })
 }
 
 /// Stack v0.5.26 (B5): does this text mention media at all — image

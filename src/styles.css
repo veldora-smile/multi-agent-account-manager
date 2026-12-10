@@ -8615,6 +8615,21 @@ body,
   min-height: 0;
 }
 
+/* Stack v0.5.35 (R11): on phones the detail drawer must be a true
+   full-screen overlay, not the 258px desktop side panel — the panel
+   was cut off at the composer on the phone (0.5.34). Desktop keeps
+   the 258px side panel above. */
+.wx-mobile .wx-detail-drawer {
+  position: fixed;
+  inset: 0;
+  width: auto;
+  min-width: 0;
+  max-width: none;
+  flex: none;
+  z-index: 20;
+  border-left: none;
+}
+
 /* Stack v0.5.25 (F10): slides in from the right. Plays only when main.ts
    adds .animate-in on the closed -> open transition — render() rebuilds
    #app wholesale, so an unconditional animation here would replay on
@@ -10793,12 +10808,18 @@ body,
   right: 8px;
   /* Stack v0.5.28: full height — top at the safe area, bottom at the
      screen edge. No 85vh cap any more. */
+  /* Stack v0.5.35 (R11): NO max-height: 100dvh any more — with top +
+     bottom set, a max-height smaller than the layout viewport (100dvh
+     can compute short in the Android WebView) over-constrains the box
+     and the bottom edge is ignored, so the drawer ended ~240px above
+     the screen bottom with the composer covering its last rows
+     (proven HP 2026-12-10: "Knowledge base"/"Edit member" cut
+     mid-glyph). top + bottom alone pin the height to the viewport. */
   top: env(safe-area-inset-top, 0px);
   bottom: 0;
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 100dvh;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 10px 12px calc(env(safe-area-inset-bottom, 0px) + 16px);

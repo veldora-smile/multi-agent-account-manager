@@ -12829,15 +12829,32 @@ function render(): void {
 
   bindEvents(snapshot, provider);
   if (accountInputSelection) {
-    const input = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(
-      `#${accountInputSelection.id}`
-    );
-    input?.focus({ preventScroll: true });
-    input?.setSelectionRange(
-      accountInputSelection.start,
-      accountInputSelection.end,
-      accountInputSelection.direction ?? undefined
-    );
+    // Stack v0.5.35 (R12): on mobile, do NOT re-focus the group
+    // composer when the soft keyboard is closed — render() rebuilds
+    // #app wholesale on every snapshot, and re-focusing the composer
+    // here pops the keyboard back up after the user dismissed it
+    // (proven HP: the keyboard auto-opened whenever a message arrived
+    // in a group). The keyboard opens only on a real tap. When the
+    // keyboard IS open (user typing) the focus is restored as before
+    // so typing is not interrupted. Keyboard visibility uses the same
+    // visualViewport check as the bootstrap iOS-viewport sync
+    // (height < innerHeight - 80).
+    const keyboardClosed =
+      isMobile &&
+      accountInputSelection.id === "group-chat-input" &&
+      window.visualViewport &&
+      window.visualViewport.height >= window.innerHeight - 80;
+    if (!keyboardClosed) {
+      const input = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+        `#${accountInputSelection.id}`
+      );
+      input?.focus({ preventScroll: true });
+      input?.setSelectionRange(
+        accountInputSelection.start,
+        accountInputSelection.end,
+        accountInputSelection.direction ?? undefined
+      );
+    }
   }
   restoreChatMessageScrollPositions();
   shouldAnimateModal = false;
@@ -20516,6 +20533,10 @@ async function bootstrap(): Promise<void> {
   // Stack v0.5.17 (b-1): coalesced render timer — at most one render per
   // 900 ms while a member is streaming (see the listener below).
   let streamingRenderTimer: number | null = null;
+  // Stack v0.5.35 (R13): full-render rate limit — at most one wholesale
+  // render per 150 ms from snapshot bursts (see the listener below).
+  let lastFullRenderAt = 0;
+  let pendingFullRenderTimer: number | null = null;
 
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;
@@ -20585,8 +20606,30 @@ async function bootstrap(): Promise<void> {
       window.clearTimeout(streamingRenderTimer);
       streamingRenderTimer = null;
     }
-    render();
-    restoreScrollPosition();
+    // Stack v0.5.35 (R13): rate-limit wholesale renders from snapshot
+    // bursts — a turn finishing or a Sync emits several snapshots in
+    // quick succession, and rebuilding #app per snapshot is what made
+    // the refresh flicker/jump on the phone. Isolated snapshots still
+    // render immediately; only bursts coalesce (at most one render per
+    // 150 ms), and a pending render is never dropped — it always runs
+    // with the latest snapshot.
+    const nowMs = Date.now();
+    if (nowMs - lastFullRenderAt >= 150) {
+      lastFullRenderAt = nowMs;
+      render();
+      restoreScrollPosition();
+    } else if (pendingFullRenderTimer === null) {
+      pendingFullRenderTimer = window.setTimeout(() => {
+        pendingFullRenderTimer = null;
+        lastFullRenderAt = Date.now();
+        // Scroll positions are saved fresh here, right before the
+        // rebuild — not at snapshot-arrival time — so a scroll the
+        // user made while waiting is not snapped back.
+        saveScrollPosition();
+        render();
+        restoreScrollPosition();
+      }, 150 - (nowMs - lastFullRenderAt));
+    }
   });
 
   await listen<DownloadNoticeEvent>("download-event", (event) => {
