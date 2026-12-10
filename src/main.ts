@@ -1006,6 +1006,18 @@ let groupActionSheet: {
   imageRef: MediaRef | null;
 } | null = null;
 
+// Stack v0.5.36 (R21): WA-iPhone-style long-press spotlight — the held
+// bubble's screen rect + sanitized HTML, captured when the sheet opens,
+// so the held message can be rendered sharp above the blurred backdrop
+// (see renderGroupActionSheet). Cleared whenever the sheet closes.
+let heldSpotlightRect: { left: number; top: number; width: number } | null = null;
+let heldSpotlightHtml: string | null = null;
+function closeGroupActionSheet(): void {
+  groupActionSheet = null;
+  heldSpotlightRect = null;
+  heldSpotlightHtml = null;
+}
+
 /** Stack v0.5.27 (V1/V4): a media attachment as the frontend needs it
  * for native save/share/open — the cache file name (R1, Rust) plus the
  * ids needed to materialize a legacy data: URL attachment. */
@@ -4587,9 +4599,41 @@ function renderImageRun(
     .map(({ m, mediaIndex }) => renderGroupMediaItem(m, msgId, mediaIndex))
     .join("")}${moreTile}</div>`;
 }
+/** Stack v0.5.36 (R17): video grouping (c) — display-only. A single
+ * video generation yields a source video plus "Part N" cut clips; the
+ * parts land in different bubbles. When one member's reply has
+ * multiple video bubbles AND at least two sibling bubbles' texts
+ * mention "Part N" (case-insensitive) AND this bubble's video does NOT
+ * mention a part, this bubble's video is the source video — label it
+ * "video sumber". NEVER hide, drop or collapse any video. If the
+ * pattern is ambiguous (no Part N mentions, only one, or no
+ * non-referencing video bubble), every video shows normally with NO
+ * grouping. Group view only (the direct-chat call site does not pass
+ * the flag). A "reply" is the consecutive same-sender run around the
+ * message. Pure, so the rule can be unit-tested. */
+function groupVideoIsSourceBubble(msgs: GroupChatMessage[], idx: number): boolean {
+  const msg = msgs[idx];
+  if (!msg || msg.role === "user") return false;
+  if (!(msg.media ?? []).some((m) => m.kind === "video")) return false;
+  if (/part\s*\d+/i.test(msg.content ?? "")) return false;
+  const senderKey = (m: GroupChatMessage): string =>
+    m.sender ? `${m.sender.providerId}:${m.sender.uuid}` : `role:${m.role}`;
+  const key = senderKey(msg);
+  let start = idx;
+  while (start > 0 && senderKey(msgs[start - 1]) === key) start--;
+  let end = idx;
+  while (end + 1 < msgs.length && senderKey(msgs[end + 1]) === key) end++;
+  const run = msgs.slice(start, end + 1);
+  const videoBubbles = run.filter((m) => (m.media ?? []).some((x) => x.kind === "video"));
+  if (videoBubbles.length < 2) return false;
+  const partMentions = run.filter((m) => /part\s*\d+/i.test(m.content ?? "")).length;
+  if (partMentions < 2) return false;
+  return true;
+}
 function renderGroupMessageMedia(
   mediaItems: GroupMediaAttachment[],
-  msgId: string
+  msgId: string,
+  isSourceVideo = false
 ): string {
   if (mediaItems.length === 0) return "";
   const webRefs: Array<{ m: GroupMediaAttachment; mediaIndex: number }> = [];
@@ -4645,7 +4689,10 @@ function renderGroupMessageMedia(
       .map(({ m, mediaIndex }) => renderGroupMediaItem(m, msgId, mediaIndex))
       .join("");
   }
-  return `<div class="group-msg-media">${rest.join("")}${filesHtml}${webHtml}</div>`;
+  const sourceLabel = isSourceVideo
+    ? `<div class="group-media-source-label">${tHtml("源视频")}</div>`
+    : "";
+  return `<div class="group-msg-media">${sourceLabel}${rest.join("")}${filesHtml}${webHtml}</div>`;
 }
 
 /** Stack v0.5.27 (V1): media attachments may carry `cache_file` (R1,
@@ -5792,10 +5839,10 @@ function saveScrollPosition(): void {
   if (modalCardEl) {
     modalCardScrollTop = modalCardEl.scrollTop;
   }
-  // Stack v0.5.30 (D9): save the group-settings drawer's scrollTop
-  // (secondary to the flex-shrink fix); no drawer on screen means the
-  // next open starts at the top.
-  const groupDrawerEl = document.querySelector<HTMLElement>(".wx-mob-group-tools-drawer");
+  // Stack v0.5.36 (R18): save the full-screen group-settings body's
+  // scrollTop (the fixed drawer is gone); no settings view on screen
+  // means the next open starts at the top.
+  const groupDrawerEl = document.querySelector<HTMLElement>(".wx-mob-settings-full-body");
   if (groupDrawerEl) {
     mobileGroupDrawerScrollTop = groupDrawerEl.scrollTop;
   } else {
@@ -5840,8 +5887,8 @@ function restoreScrollPosition(): void {
       modalCardEl.scrollTop = modalCardScrollTop;
     }
   }
-  // Stack v0.5.30 (D9): restore the group-settings drawer's scrollTop.
-  const groupDrawerEl = document.querySelector<HTMLElement>(".wx-mob-group-tools-drawer");
+  // Stack v0.5.36 (R18): restore the full-screen group-settings body's scrollTop.
+  const groupDrawerEl = document.querySelector<HTMLElement>(".wx-mob-settings-full-body");
   if (groupDrawerEl) {
     groupDrawerEl.scrollTop = mobileGroupDrawerScrollTop;
   }
@@ -6513,8 +6560,19 @@ function renderGroupActionSheet(): string {
         <span class="group-action-sheet-icon" aria-hidden="true">${icon}</span>
         <span>${escapeHtml(label)}</span>
       </button>`;
+  // Stack v0.5.36 (R21): WA-iPhone spotlight — the held bubble, rendered
+  // sharp above the blurred backdrop at its original screen position.
+  // The overlay's backdrop-filter blurs only what is BEHIND the overlay;
+  // this clone is a child of the overlay, so it stays sharp. It is
+  // pointer-events:none, so a tap on it passes through to the overlay
+  // (tap-outside closes the sheet, same as before).
+  const spotlight =
+    heldSpotlightRect && heldSpotlightHtml
+      ? `<div class="group-action-sheet-spotlight" style="left:${heldSpotlightRect.left}px;top:${heldSpotlightRect.top}px;width:${heldSpotlightRect.width}px;" aria-hidden="true">${heldSpotlightHtml}</div>`
+      : "";
   return `
     <div class="group-action-sheet-overlay" id="group-action-sheet-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("消息操作")}">
+      ${spotlight}
       <div class="group-action-sheet" role="menu">
         <div class="group-action-sheet-grabber" aria-hidden="true"></div>
         <div class="group-action-sheet-title">${escapeHtml(sheet.senderName)}</div>
@@ -12016,7 +12074,14 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               ? `<span class="group-stage-pill">${escapeHtml(msg.stageLabel)}</span>`
               : "";
 
-            const mediaHtml = renderGroupMessageMedia(msg.media ?? [], msg.id);
+            // Stack v0.5.36 (R17): video grouping (c) — the source video
+            // in a Part-N run gets the "video sumber" label. Group view
+            // only; the direct-chat call site does not pass the flag.
+            const mediaHtml = renderGroupMessageMedia(
+              msg.media ?? [],
+              msg.id,
+              groupVideoIsSourceBubble(visibleGroupMessages, msgIdx)
+            );
 
             // Stack v0.5.7 (item 11a): per-member typing indicator with
             // stage progress, e.g. "Amelia sedang mengetik… · Tahap 2/3".
@@ -12223,81 +12288,11 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     return out;
   })();
 
-  const mobileHeaderHtml = `
-    <div class="group-chat-header wx-mob-group-header">
-      <div class="wx-mob-group-top-row">
-        ${
-          groupSearchOpen
-            ? `
-          <div class="wx-mob-group-search">
-            <span class="wx-mob-group-search-icon">${ICON_SEARCH}</span>
-            <input id="group-search-input" class="wx-mob-group-search-input" placeholder="${tHtml("搜索当前群聊消息内容或成员名称…")}" value="${escapeHtml(groupSearchQuery)}" />
-            ${groupQ ? `<span class="chat-search-count">${tHtml("匹配 {0} / {1}", visibleGroupMessages.length, activeGroup.messages.length)}</span>` : ""}
-            <button id="group-search-clear-btn" class="wx-mob-group-search-close" type="button" aria-label="${tHtml("关闭")}">×</button>
-          </div>
-        `
-            : `
-          <div class="wx-mob-group-left">
-            <button id="mobile-group-back-btn" class="ghost-icon-btn mobile-chat-back-btn" type="button" title="${tHtml("返回消息列表")}">‹</button>
-            <div class="wx-mob-group-avatars">${headerAvatarStackHtml}</div>
-            <button id="wx-mob-group-title-btn" class="wx-mob-group-title-btn" type="button" title="${tHtml("编辑群成员与名称")}">
-              <span class="wx-mob-group-title-line">
-                <span class="group-chat-title wx-mob-group-title">${escapeHtml(activeGroup.name)}</span>
-                ${activeGroup.muted ? `<span class="wx-mute-icon" title="${tHtml("已静音")}">${ICON_MUTE}</span>` : ""}
-              </span>
-              <span class="wx-group-count-txt">${escapeHtml(t("群聊 · {0} 位成员", activeGroup.members.length))}</span>
-            </button>
-          </div>
-          <div class="wx-mob-group-right">
-            <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
-            <button id="mobile-group-tools-toggle-btn" class="wx-hdr-btn icon-only ${mobileGroupHeaderMenuOpen ? "active" : ""}" type="button" title="${tHtml("群成员与工具")}">${ICON_MORE_DOTS}</button>
-          </div>
-        `
-        }
-      </div>
-      <!-- Stack v0.5.18 (c): WA-style "..." menu — Mode opens the existing
-           mode sheet (3 modes, active checked there); chat location flips
-           the same side/main toggle as the drawer row; Pengaturan Grup
-           opens the tools drawer below.
-           Stack v0.5.30 (D10): always rendered — .is-closed hides it, so
-           open/close needs no #app rebuild (see setMobileHeaderMenuOpen). -->
-      <div class="wx-mob-header-menu ${mobileGroupHeaderMenuOpen ? "is-open" : "is-closed"}">
-        <button id="wx-mob-menu-mode-btn" class="wx-mob-header-menu-item" type="button">
-          <span class="wx-mob-header-menu-label">${tHtml("对话模式")}</span>
-          <span class="wx-mob-header-menu-value">${escapeHtml(headerModeLabel)}</span>
-          <span class="wx-mob-header-menu-chev">›</span>
-        </button>
-        ${hasSideChatMembers
-          ? `<button id="wx-mob-menu-side-chat-btn" class="wx-mob-header-menu-item" type="button">
-          <span class="wx-mob-header-menu-label">${tHtml("对话位置")}</span>
-          <span class="wx-mob-header-menu-value">${escapeHtml(sideChatOn ? t("侧边对话") : t("主对话"))}</span>
-          <span class="wx-mob-header-menu-chev">›</span>
-        </button>`
-          : ""}
-        <button id="wx-mob-menu-settings-btn" class="wx-mob-header-menu-item" type="button">
-          <span class="wx-mob-header-menu-label">${tHtml("群组设置")}</span>
-          <span class="wx-mob-header-menu-chev">›</span>
-        </button>
-      </div>
-      ${
-        mobileGroupToolsOpen
-          ? `
-        <div class="wx-mob-group-tools-scrim" aria-hidden="true"></div>
-        <div class="wx-mob-group-tools-drawer">
-          <!-- Stack v0.5.15 (§11): Tele/WA-style group settings menu —
-               header, per-row member list, Settings, Actions. All button
-               ids / data attributes are unchanged, only the layout. -->
-          <div class="group-settings-head">
-            <div class="wx-mob-group-avatars">${headerAvatarStackHtml}</div>
-            <div class="group-settings-head-text">
-              <span class="group-settings-head-name">${escapeHtml(activeGroup.name)}</span>
-              <span class="group-settings-head-sub">${escapeHtml(t("群聊 · {0} 位成员", activeGroup.members.length))} · ${escapeHtml(headerModeLabel)}</span>
-            </div>
-            <!-- Stack v0.5.28 (S8): the full drawer covers the header while
-                 open, so it needs its own close button (scrim edge tap
-                 also still closes it). -->
-            <button id="wx-mob-group-tools-close-btn" class="wx-mob-drawer-close-btn" type="button" aria-label="${tHtml("关闭")}">×</button>
-          </div>
+  // Stack v0.5.36 (R18): group-settings body — member list, Settings,
+  // Actions — shared by the mobile full-screen settings view below.
+  // (Was the inside of the fixed .wx-mob-group-tools-drawer; the drawer
+  // itself is gone — see the R18 note on the full-screen branch.)
+  const groupToolsBodyHtml = `
           <div class="group-settings-section-title">${tHtml("群成员 ({0})", activeGroup.members.length)}</div>
           <div class="group-settings-list">
             ${memberCatsShown
@@ -12399,12 +12394,92 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 `
             }
           </div>
-        </div>
-      `
-          : ""
-      }
+  `;
+
+  const mobileHeaderHtml = `
+    <div class="group-chat-header wx-mob-group-header">
+      <div class="wx-mob-group-top-row">
+        ${
+          groupSearchOpen
+            ? `
+          <div class="wx-mob-group-search">
+            <span class="wx-mob-group-search-icon">${ICON_SEARCH}</span>
+            <input id="group-search-input" class="wx-mob-group-search-input" placeholder="${tHtml("搜索当前群聊消息内容或成员名称…")}" value="${escapeHtml(groupSearchQuery)}" />
+            ${groupQ ? `<span class="chat-search-count">${tHtml("匹配 {0} / {1}", visibleGroupMessages.length, activeGroup.messages.length)}</span>` : ""}
+            <button id="group-search-clear-btn" class="wx-mob-group-search-close" type="button" aria-label="${tHtml("关闭")}">×</button>
+          </div>
+        `
+            : `
+          <div class="wx-mob-group-left">
+            <button id="mobile-group-back-btn" class="ghost-icon-btn mobile-chat-back-btn" type="button" title="${tHtml("返回消息列表")}">‹</button>
+            <div class="wx-mob-group-avatars">${headerAvatarStackHtml}</div>
+            <button id="wx-mob-group-title-btn" class="wx-mob-group-title-btn" type="button" title="${tHtml("编辑群成员与名称")}">
+              <span class="wx-mob-group-title-line">
+                <span class="group-chat-title wx-mob-group-title">${escapeHtml(activeGroup.name)}</span>
+                ${activeGroup.muted ? `<span class="wx-mute-icon" title="${tHtml("已静音")}">${ICON_MUTE}</span>` : ""}
+              </span>
+              <span class="wx-group-count-txt">${escapeHtml(t("群聊 · {0} 位成员", activeGroup.members.length))}</span>
+            </button>
+          </div>
+          <div class="wx-mob-group-right">
+            <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
+            <button id="mobile-group-tools-toggle-btn" class="wx-hdr-btn icon-only ${mobileGroupHeaderMenuOpen ? "active" : ""}" type="button" title="${tHtml("群成员与工具")}">${ICON_MORE_DOTS}</button>
+          </div>
+        `
+        }
+      </div>
+      <!-- Stack v0.5.18 (c): WA-style "..." menu — Mode opens the existing
+           mode sheet (3 modes, active checked there); chat location flips
+           the same side/main toggle as the drawer row; Pengaturan Grup
+           opens the tools drawer below.
+           Stack v0.5.30 (D10): always rendered — .is-closed hides it, so
+           open/close needs no #app rebuild (see setMobileHeaderMenuOpen). -->
+      <div class="wx-mob-header-menu ${mobileGroupHeaderMenuOpen ? "is-open" : "is-closed"}">
+        <button id="wx-mob-menu-mode-btn" class="wx-mob-header-menu-item" type="button">
+          <span class="wx-mob-header-menu-label">${tHtml("对话模式")}</span>
+          <span class="wx-mob-header-menu-value">${escapeHtml(headerModeLabel)}</span>
+          <span class="wx-mob-header-menu-chev">›</span>
+        </button>
+        ${hasSideChatMembers
+          ? `<button id="wx-mob-menu-side-chat-btn" class="wx-mob-header-menu-item" type="button">
+          <span class="wx-mob-header-menu-label">${tHtml("对话位置")}</span>
+          <span class="wx-mob-header-menu-value">${escapeHtml(sideChatOn ? t("侧边对话") : t("主对话"))}</span>
+          <span class="wx-mob-header-menu-chev">›</span>
+        </button>`
+          : ""}
+        <button id="wx-mob-menu-settings-btn" class="wx-mob-header-menu-item" type="button">
+          <span class="wx-mob-header-menu-label">${tHtml("群组设置")}</span>
+          <span class="wx-mob-header-menu-chev">›</span>
+        </button>
+      </div>
     </div>
   `;
+
+  // Stack v0.5.36 (R18): mobile group settings is a TRUE FULL-SCREEN view,
+  // not a fixed drawer. R11 (0.5.35) removed max-height from the fixed
+  // .wx-mob-group-tools-drawer, but the phone still showed the composer
+  // below it — the fixed overlay never reliably covered the composer in
+  // this WebView, so the settings no longer render as an overlay at all:
+  // while open, the stage renders ONLY the settings (own header + a
+  // scrollable body), with no messages and no composer in the DOM, so
+  // nothing can show through or cover the bottom rows. Desktop is
+  // untouched (the side panel .wx-detail-drawer still renders there).
+  if (isMobile && mobileGroupToolsOpen) {
+    return `
+      <main class="group-chat-stage wx-mob-settings-full">
+        <header class="wx-mob-settings-full-head">
+          <button id="wx-mob-group-tools-close-btn" class="wx-mob-settings-full-back" type="button" aria-label="${tHtml("关闭")}">‹</button>
+          <div class="wx-mob-group-avatars">${headerAvatarStackHtml}</div>
+          <div class="group-settings-head-text">
+            <span class="group-settings-head-name">${escapeHtml(activeGroup.name)}</span>
+            <span class="group-settings-head-sub">${escapeHtml(t("群聊 · {0} 位成员", activeGroup.members.length))} · ${escapeHtml(headerModeLabel)}</span>
+          </div>
+        </header>
+        <div class="wx-mob-settings-full-body">
+          ${groupToolsBodyHtml}
+        </div>
+      </main>`;
+  }
 
   return `
     <main class="group-chat-stage">
@@ -14253,6 +14328,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             }
           : null,
       };
+      // Stack v0.5.36 (R21): capture the held bubble for the spotlight
+      // clone — its screen rect + HTML (ids stripped so the clone never
+      // duplicates an id in the live DOM). A static snapshot; the clone
+      // is pointer-events:none, so it cannot intercept taps. Must run
+      // before rerenderPreservingScroll() rebuilds the DOM.
+      const heldRect = bubble.getBoundingClientRect();
+      heldSpotlightRect = { left: heldRect.left, top: heldRect.top, width: heldRect.width };
+      heldSpotlightHtml = bubble.outerHTML
+        .replace(/\sid="[^"]*"/g, "")
+        .replace(/\sid='[^']*'/g, "");
       rerenderPreservingScroll();
     };
     bubble.addEventListener(
@@ -14294,12 +14379,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   // syncGroupMessageById above, pin appends to shared context).
   document.querySelector("#group-action-sheet-overlay")?.addEventListener("click", (e) => {
     if ((e.target as HTMLElement).id === "group-action-sheet-overlay") {
-      groupActionSheet = null;
+      closeGroupActionSheet();
       render();
     }
   });
   document.querySelector("#group-action-sheet-cancel-btn")?.addEventListener("click", () => {
-    groupActionSheet = null;
+    closeGroupActionSheet();
     render();
   });
   document.querySelectorAll<HTMLButtonElement>("[data-sheet-action]").forEach((btn) => {
@@ -14309,7 +14394,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       // Stack v0.5.27 (V4): capture the image ref before the sheet is
       // closed — the download/share actions need it.
       const sheetImageRef = groupActionSheet?.imageRef ?? null;
-      groupActionSheet = null;
+      closeGroupActionSheet();
       if (action === "download-image" && sheetImageRef) {
         await saveOrShareImage(sheetImageRef, "save");
         return;
@@ -15068,12 +15153,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const mode = btn.dataset.workflowMode as GroupWorkflowMode | undefined;
       const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
       if (!mode || !activeGroup || (activeGroup.workflowMode ?? "parallel") === mode) return;
-      const ok = await callCommand("update_group_workflow", {
+      // Stack v0.5.36 (R19): tapping a mode selects it but does NOT close
+      // the sheet — the user must still be able to pick Relay hops in the
+      // same open popup (especially when switching to A2A Relay). The
+      // sheet re-renders from the refreshed snapshot (new mode active,
+      // hops row shown for A2A Relay) and closes only manually (Cancel /
+      // tap outside / swipe-down). Same as the hops buttons, which never
+      // closed the sheet.
+      await callCommand("update_group_workflow", {
         groupId: activeGroup.id,
         workflowMode: mode,
         maxRelayHops: activeGroup.maxRelayHops ?? 2,
       });
-      if (ok && modal.kind === "group-mode") await setModal({ kind: "none" });
     });
   });
 
@@ -20457,7 +20548,7 @@ function handleAndroidBackPress(): "handled" | "exit" {
   // Stack v0.5.26 (W4/D1+D4): back closes the long-press sheet / the
   // media lightbox before anything else below them.
   if (groupActionSheet) {
-    groupActionSheet = null;
+    closeGroupActionSheet();
     render();
     return "handled";
   }
@@ -20805,6 +20896,10 @@ async function bootstrap(): Promise<void> {
     return (
       drawerOpen &&
       !target.closest(".wx-mob-group-tools-drawer") &&
+      // Stack v0.5.36 (R18): the settings are a full-screen view now — a
+      // tap inside it must never close it (it fills the screen, so there
+      // is no "outside" to tap; it closes only via its back button).
+      !target.closest(".wx-mob-settings-full") &&
       !target.closest("#mobile-group-tools-toggle-btn") &&
       !target.closest(".wx-mob-header-menu")
     );

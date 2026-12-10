@@ -1216,6 +1216,7 @@ export const indonesian: Readonly<Record<string, string>> = {
   "分步向导：Muse、API / CLI 等": "Panduan langkah demi langkah: Muse, API / CLI, dan lainnya",
   "__STACK_ERR_DEEPSEEK_WEB_DISABLED__": "Grup chat DeepSeek web dimatikan: akses otomatis berisiko akun disuspend, pakai anggota API DeepSeek.",
   "文件已丢失且无法重建": "File sudah hilang dan tidak bisa dibangun ulang",
+  "源视频": "Video sumber",
   "尚未发送，应用在发送前已关闭 — 请重试": "Belum sempat dikirim sebelum aplikasi ditutup — coba Retry",
   "__STACK_ERR_STAGE_TIMEOUT__": "Tahapan ini timeout, dilewati",
   "同步应用语言失败，群聊提示可能仍用旧语言": "Gagal menyinkronkan bahasa aplikasi, petunjuk grup mungkin masih memakai bahasa lama",

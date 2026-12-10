@@ -1216,6 +1216,7 @@ export const english = {
   "分步向导：Muse、API / CLI 等": "Step-by-step guide: Muse, API / CLI, and more",
   "__STACK_ERR_DEEPSEEK_WEB_DISABLED__": "DeepSeek web group chat is disabled: automated access risks suspension — use an API DeepSeek member instead.",
   "文件已丢失且无法重建": "File is gone and cannot be rebuilt",
+  "源视频": "Source video",
   "尚未发送，应用在发送前已关闭 — 请重试": "Not sent before the app closed — try Retry",
   "__STACK_ERR_STAGE_TIMEOUT__": "This stage timed out and was skipped",
   "同步应用语言失败，群聊提示可能仍用旧语言": "Failed to sync the app language; group prompts may still use the previous language",

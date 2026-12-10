@@ -740,6 +740,17 @@ body,
   margin-top: 8px;
 }
 
+/* Stack v0.5.36 (R17): "video sumber" label above a source video in a
+   Part-N grouping — small and muted, so it reads as a caption, not a
+   button. Display-only; no video is ever hidden or collapsed. */
+.group-media-source-label {
+  flex-basis: 100%;
+  margin: 2px 0 0;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-sub);
+}
+
 /* Stack v0.5.31 (E4): WA/Telegram-style image grid — consecutive
    images in one bubble share a 2-column grid instead of stacking
    vertically. Tiles are square (cover crop); tap still opens the
@@ -10802,6 +10813,55 @@ body,
    strips still close it on tap outside; the "..." toggle stays
    reachable whenever the drawer is closed (it opens the header menu).
    Mode sheet stays above the drawer (z-30 vs z-20, unchanged). */
+/* Stack v0.5.36 (R18): mobile group settings is a TRUE FULL-SCREEN view,
+   not a fixed drawer. The view IS the whole stage (flex column filling
+   the mobile shell — the shell already pads the safe areas): its own
+   header (fixed height) + a scrollable body holding every row, so the
+   composer is never rendered while it is open and no row can be cut off.
+   Normal flex layout — no fixed positioning, no z-index games — so it
+   cannot suffer the R11 failure (fixed overlay not covering the composer).
+   Desktop is untouched: the side panel .wx-detail-drawer still renders there. */
+.wx-mob-settings-full-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-shrink: 0;
+  padding: 10px 12px;
+  border-bottom: 1px solid var(--border);
+  background: var(--stage-bg);
+}
+.wx-mob-settings-full-back {
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-main);
+  font-size: 26px;
+  line-height: 1;
+  cursor: pointer;
+}
+.wx-mob-settings-full-back:active {
+  background: var(--stage-bg);
+}
+.wx-mob-settings-full-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 12px 12px 16px;
+  display: flex;
+  flex-direction: column;
+  background: var(--stage-bg);
+}
+.wx-mob-settings-full-body > * {
+  flex-shrink: 0;
+}
+
+/* Stack v0.5.36 (R18): the fixed drawer below is NO LONGER RENDERED —
+   group settings is the full-screen view above. Kept (with R11) so the
+   history is visible; safe to delete once the view is phone-proven. */
 .wx-mobile .wx-mob-group-tools-drawer {
   position: fixed;
   left: 8px;
@@ -13178,9 +13238,28 @@ body.wx-col-resizing * {
   align-items: flex-end;
   justify-content: center;
   background: rgba(15, 23, 42, 0.45);
+  /* Stack v0.5.36 (R21): same backdrop blur as the Chat mode popup —
+     the chat behind blurs/dims on long-press, while the held message
+     (the spotlight clone, a child of this overlay) stays sharp. */
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
   animation: maam-fade-in 0.14s ease-out;
 }
+/* Stack v0.5.36 (R21): WA-iPhone spotlight — a static clone of the held
+   bubble at its original screen position, sharp above the blurred
+   backdrop. pointer-events:none so taps pass through to the overlay
+   (tap-outside closes the sheet). The clone never animates in. */
+.group-action-sheet-spotlight {
+  position: absolute;
+  z-index: 1;
+  pointer-events: none;
+}
+.group-action-sheet-spotlight .group-bubble {
+  animation: none;
+}
 .group-action-sheet {
+  position: relative;
+  z-index: 2;
   width: 100%;
   max-width: 520px;
   padding: 8px 12px calc(12px + env(safe-area-inset-bottom, 0px));

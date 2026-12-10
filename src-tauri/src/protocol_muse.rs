@@ -9260,6 +9260,33 @@ fn muse_turn_bubbles(
       }
       continue;
     }
+    // Stack v0.5.36 (R16): a NUMBERED media label ("video 1",
+    // "Video 2:") is the same caption as a bare label, but only when
+    // the previous bubble already holds media of that kind — a lone
+    // "video 1" with no video anywhere is kept (it might label media
+    // in a later bubble). With new parts it folds like a bare label;
+    // text-only it drops only when the previous bubble has that kind.
+    if i != cand_idx {
+      if let Some(kind) = muse_numbered_media_label_kind(&text) {
+        if !new_parts.is_empty() {
+          if let Some(last) = out.last_mut() {
+            last.1.extend(new_parts);
+          } else {
+            out.push((String::new(), new_parts));
+          }
+          continue;
+        }
+        let has_kind = out.last().is_some_and(|(_, parts)| {
+          parts.iter().any(|p| {
+            let url = muse_part_media_url(p).unwrap_or_default();
+            muse_part_kind(p, &url) == kind
+          })
+        });
+        if has_kind {
+          continue;
+        }
+      }
+    }
     // Stack v0.5.26 (B3): same normalized text as an earlier bubble
     // means the same reply in a second event — fold its parts into
     // that bubble instead of opening a second bubble with the text
@@ -9331,6 +9358,47 @@ pub(crate) fn muse_is_media_label_text(text: &str) -> bool {
       | "videonya"
       | "fotonya"
   )
+}
+
+/// Stack v0.5.36 (R16): is this text ONLY a NUMBERED media label —
+/// a media word + a number + an optional trailing colon ("video 1",
+/// "Video 2:", "gambar 2", "foto 3")? Muse emits these as follow-up
+/// captions next to the real reply (proven HP 2026-12-10: one turn
+/// made 6 bubbles — 3 videos + 5 text-only "video N" labels). Returns
+/// the media kind ("video" for a video word, "image" for an image
+/// word) so the caller drops the label only when the anchor already
+/// holds media of that kind. A bare word with no number is NOT a
+/// numbered label (muse_is_media_label_text already covers it); a
+/// label with more words ("video yang beda") is real text. Pure, so
+/// the harness can test it.
+pub(crate) fn muse_numbered_media_label_kind(text: &str) -> Option<&'static str> {
+  let norm: String = text
+    .trim()
+    .to_ascii_lowercase()
+    .trim_end_matches(['.', '!', '?', ':'])
+    .trim()
+    .split_whitespace()
+    .collect::<Vec<_>>()
+    .join(" ");
+  let mut words = norm.split_whitespace();
+  let word = words.next()?;
+  let kind = match word {
+    "video" => "video",
+    "gambar" | "foto" | "image" | "picture" => "image",
+    _ => return None,
+  };
+  // Optional single number, and nothing else.
+  match words.next() {
+    None => None, // bare word — not a numbered label
+    Some(n) if !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) => {
+      if words.next().is_some() {
+        None
+      } else {
+        Some(kind)
+      }
+    }
+    Some(_) => None,
+  }
 }
 
 /// Stack v0.5.35 (R9): is this text ONLY the file name of a file the

@@ -28099,6 +28099,28 @@ impl SessionManager {
             continue;
           }
         }
+        // Stack v0.5.36 (R16): a NUMBERED media label ("video 1",
+        // "Video 2:") is the same caption as a bare label. With media
+        // it folds into the anchor; text-only it drops only when the
+        // anchor already holds media of that kind (else it might label
+        // media in a later bubble, so it is kept). No anchor keeps the
+        // old behaviour.
+        if let Some(kind) = crate::protocol_muse::muse_numbered_media_label_kind(&bubble.text) {
+          if let Some(start) = dedup_start {
+            if !bubble.media.is_empty() {
+              let anchor_id = g.messages[start].id.clone();
+              folded.push((anchor_id, bubble.media.clone()));
+              continue;
+            }
+            if g.messages[start].media.iter().any(|a| a.kind.as_str() == kind) {
+              crate::diag_log::diag_log(&format!(
+                "[muse-sidechat] extra bubbles dropped numbered label {:?} (anchor already has {kind})",
+                bubble.text
+              ));
+              continue;
+            }
+          }
+        }
         let new_id = Uuid::new_v4().hyphenated().to_string();
         g.messages.insert(insert_pos, GroupChatMessage {
           id: new_id.clone(),
@@ -30309,7 +30331,13 @@ impl SessionManager {
               // Stack v0.5.35 (R4): each run skips the files already on
               // the anchor — run 2 sees run 1's attachments, so only truly
               // late media is fetched.
-              let skip_media = {
+              // Stack v0.5.36 (R15): also capture the anchor's media
+              // NAMES (lowercased tail filenames, same normalization as
+              // sweep_media_names below) — a sweep text that only
+              // repeats one of them is the card caption even when this
+              // run attached nothing (P2 skipped every part as already
+              // attached). Names only, never the bytes.
+              let (skip_media, anchor_media_names) = {
                 let locked = mgr.inner.lock().await;
                 locked
                   .store
@@ -30317,7 +30345,17 @@ impl SessionManager {
                   .iter()
                   .find(|g| g.id == gid)
                   .and_then(|g| g.messages.iter().find(|m| m.id == mid))
-                  .map(|m| Self::media_identity_key_set(&m.media))
+                  .map(|m| {
+                    (
+                      Self::media_identity_key_set(&m.media),
+                      m.media
+                        .iter()
+                        .filter_map(|item| Self::media_item_filename(item))
+                        .map(|n| n.trim().to_ascii_lowercase())
+                        .filter(|n| !n.is_empty())
+                        .collect::<std::collections::HashSet<String>>(),
+                    )
+                  })
                   .unwrap_or_default()
               };
               let sweep = crate::protocol_muse::sweep_late_side_chat_media(
@@ -30402,19 +30440,31 @@ impl SessionManager {
                     continue;
                   }
                   // Stack v0.5.30 (D2): a sweep text that is ONLY the
-                  // file name of media this run attached to the anchor
-                  // ("test.pdf", "test.md"), or a bare media label
-                  // ("video"), is the card own caption, not a bubble:
-                  // the anchor already shows the name. Drop it instead
-                  // of opening a second bubble. A real sentence never
-                  // matches: the name match is whole-text equality
-                  // against an attached file, and the label list is
-                  // explicit (muse_is_media_label_text). Only when
-                  // this run attached media at all — a lone "video"
-                  // with no media attached stays a bubble.
-                  if sweep_had_media
-                    && (crate::protocol_muse::muse_is_media_label_text(&tt_stripped)
-                      || sweep_media_names.contains(&tt_stripped.to_ascii_lowercase()))
+                  // file name of media on the anchor ("test.pdf",
+                  // "test.md"), or a bare media label ("video"), is the
+                  // card own caption, not a bubble: the anchor already
+                  // shows the name. Drop it instead of opening a second
+                  // bubble. A real sentence never matches: the name
+                  // match is whole-text equality against an attached
+                  // file, and the label list is explicit
+                  // (muse_is_media_label_text).
+                  // Stack v0.5.36 (R15): the filename arm ALSO matches
+                  // media ALREADY on the anchor (anchor_media_names),
+                  // not only media this run attached
+                  // (sweep_media_names). The 08:22 case proved the old
+                  // gate: P2 skipped all 4 parts as already attached,
+                  // so sweep.media was empty, sweep_had_media was
+                  // false, and "delta.md"/"fajar.py"/"gema.js" became
+                  // text bubbles. The filename arm needs NO
+                  // sweep_had_media gate — the file is visibly on the
+                  // anchor. The bare-label arm ("video") keeps the old
+                  // gate: a lone label with no media attached (this run
+                  // or before) stays a bubble.
+                  let tt_lower = tt_stripped.to_ascii_lowercase();
+                  if (sweep_had_media
+                    && crate::protocol_muse::muse_is_media_label_text(&tt_stripped))
+                    || sweep_media_names.contains(&tt_lower)
+                    || anchor_media_names.contains(&tt_lower)
                   {
                     crate::diag_log::diag_log(&format!(
                       "[muse-sidechat] late sweep run {run_no} dropped filename-only text {tt_stripped:?} (caption of attached media)"
