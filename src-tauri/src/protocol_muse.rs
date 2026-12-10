@@ -6985,6 +6985,12 @@ async fn poll_muse_side_chat_reply(
   // Stack v0.5.25 (F6): the timeout sweep is bounded to this turn's
   // prompt — `prompt_seq` is this turn's own prompt when the poller
   // located it (None = the prompt was never found, old behaviour).
+  // Stack v0.5.35 (R14): P2 added a skip_media parameter to the sweep
+  // fns but missed these two timeout-sweep call sites (compile error
+  // E0061). The timeout sweep has no anchor message — it hunts media
+  // the poller never captured — so the skip set is empty, preserving
+  // the pre-P2 behaviour exactly for this path.
+  let empty_skip_media: std::collections::HashSet<String> = std::collections::HashSet::new();
   let mut late_sweep = sweep_late_side_chat_media_with_conn(
     conn,
     client,
@@ -6992,6 +6998,7 @@ async fn poll_muse_side_chat_reply(
     session_id,
     baseline.max_seq,
     prompt_seq,
+    &empty_skip_media,
     &log_ctx,
   )
   .await;
@@ -7002,6 +7009,7 @@ async fn poll_muse_side_chat_reply(
       session_id,
       baseline.max_seq,
       prompt_seq,
+      &empty_skip_media,
       log_ctx.clone(),
     )
     .await;
