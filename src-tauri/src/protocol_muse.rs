@@ -3468,7 +3468,10 @@ fn muse_inline_file_content(entry: &Value) -> Option<(String, String)> {
 
 /// Stack v0.5.18: best-guess MIME from a filename extension, for
 /// inline-content files whose entry carries no mime type.
-fn muse_mime_for_filename(name: &str) -> String {
+/// Stack v0.5.38: pub(crate) so the Review media-forwarding stager in
+/// session_manager.rs can reuse the same mapping (M47: code files get
+/// a text MIME, never application/octet-stream).
+pub(crate) fn muse_mime_for_filename(name: &str) -> String {
   let lower = name.to_ascii_lowercase();
   let ext = lower.rsplit('.').next().unwrap_or("");
   match ext {

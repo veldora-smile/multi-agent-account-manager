@@ -4706,6 +4706,17 @@ struct InnerState {
   /// Tammy already wrote in the previous round). Only the Final stage
   /// writes it; plan mode has no Final slot, so it never overwrites.
   review_last_final_draft: HashMap<String, (String, String)>,
+  /// Stack v0.5.38: media forwarded between Review stages, keyed by
+  /// (group_id, next member alias) — the staged files the NEXT stage
+  /// member receives, built by the Review pipeline from the previous
+  /// stage's bubble and drained by the member's turn. In-memory only,
+  /// per app session, like review_last_final_draft; a stale entry is
+  /// dropped (not re-sent) when the next turn starts for that member
+  /// in another round, so a failed round never leaks old files into a
+  /// new round. Files are the staged-attachment copies (real files
+  /// under the app staging dir), so they survive the turn even if the
+  /// group's media cache is cleared meanwhile.
+  review_forwarded_staged: HashMap<(String, String), Vec<crate::storage::StagedAttachment>>,
   /// Stack v0.5.25 (F6): late-sweep generation per (group, member) —
   /// bumped every time a new turn starts for that member, so a sweep
   /// spawned by an older turn can tell its results are stale and drop
@@ -5612,6 +5623,7 @@ impl SessionManager {
         group_relay_generation: HashMap::new(),
         group_relay_superseded_notice: HashMap::new(),
         review_last_final_draft: HashMap::new(),
+        review_forwarded_staged: HashMap::new(),
         sweep_generation: HashMap::new(),
         account_page_errors: HashMap::new(),
         cookie_identity_hints: HashMap::new(),
@@ -29099,6 +29111,264 @@ impl SessionManager {
     crate::protocol_client::media_filename_from_url(&item.url)
   }
 
+  /// Stack v0.5.38: collect the media the next Review stage member
+  /// receives, from the finished stages' bubbles. `stages` is
+  /// (author alias, that stage bubble's media) in stage order.
+  /// Only items with a display name count (a name, or a filename
+  /// derivable from the URL) — a media item without any name cannot
+  /// be staged as a file. Dedup by media_items_match (the same
+  /// identity rule as the sweep retain): the same file made twice, or
+  /// re-attached by a later stage, is forwarded once. Order is stage
+  /// order, first occurrence wins; capped at 10 items so one
+  /// media-heavy round cannot flood the next side chat with staged
+  /// files. Text-only stages contribute nothing — their (alias, text)
+  /// is still forwarded by the pipeline as before.
+  fn collect_review_forwarded_media(
+    stages: &[(String, Vec<crate::storage::GroupMediaAttachment>)],
+  ) -> Vec<(String, crate::storage::GroupMediaAttachment)> {
+    let mut out: Vec<(String, crate::storage::GroupMediaAttachment)> = Vec::new();
+    for (author, media) in stages {
+      for item in media {
+        if Self::media_item_filename(item).is_none() {
+          continue;
+        }
+        if out
+          .iter()
+          .any(|(_, prev)| Self::media_items_match(prev, item))
+        {
+          continue;
+        }
+        out.push((author.clone(), item.clone()));
+        if out.len() >= 10 {
+          return out;
+        }
+      }
+    }
+    out
+  }
+
+  /// Stack v0.5.38: the "{0}" list for review_forwarded_media_fmt —
+  /// one "author: file, file" segment per author in first-seen order,
+  /// segments joined by "; ". Input is (author, staged filename)
+  /// pairs, so the note names exactly the files that were actually
+  /// staged — never a file that failed to resolve. A file named twice
+  /// by the same author lists once. Empty input gives an empty string;
+  /// the pipeline only appends the note when it is non-empty.
+  fn review_forwarded_media_note_list(items: &[(String, String)]) -> String {
+    let mut by_author: Vec<(String, Vec<String>)> = Vec::new();
+    for (author, name) in items {
+      let name = name.trim();
+      if name.is_empty() {
+        continue;
+      }
+      match by_author.iter_mut().find(|(a, _)| a == author) {
+        Some((_, names)) => {
+          if !names.iter().any(|n| n == name) {
+            names.push(name.to_string());
+          }
+        }
+        None => by_author.push((author.clone(), vec![name.to_string()])),
+      }
+    }
+    by_author
+      .iter()
+      .map(|(a, names)| format!("{a}: {}", names.join(", ")))
+      .collect::<Vec<_>>()
+      .join("; ")
+  }
+
+  /// Stack v0.5.38: safe staged filename for a forwarded media item.
+  /// The staged copy must be a plain file name under the staging dir:
+  /// no path separators, no dot-only name, no ".." anywhere (path
+  /// traversal guard, same bar as begin_upload). Returns None when
+  /// the item has no usable name — the pipeline skips it + diag_log.
+  fn review_forwarded_filename(
+    item: &crate::storage::GroupMediaAttachment,
+  ) -> Option<String> {
+    let name = Self::media_item_filename(item)?;
+    let tail = name.rsplit('\\').next().unwrap_or(&name);
+    let tail = tail.trim();
+    if tail.is_empty() || tail == "." || tail == ".." || tail.contains("..") {
+      return None;
+    }
+    Some(tail.to_string())
+  }
+
+  /// Stack v0.5.38: resolve one forwarded media item to bytes. Same
+  /// sources as the group media cache: the cached file first, then a
+  /// data: URL payload. Origin URLs are NOT re-downloaded here — a
+  /// stage bubble's media whose cache is gone and whose origin cannot
+  /// be read from disk is skipped, never retried, so forwarding can
+  /// never stall a Review round on the network.
+  fn review_forwarded_media_bytes(
+    item: &crate::storage::GroupMediaAttachment,
+    media_dir: &std::path::Path,
+  ) -> Option<Vec<u8>> {
+    if let Some(cf) = item.cache_file.as_deref() {
+      if !cf.is_empty() {
+        if let Ok(bytes) = std::fs::read(media_dir.join(cf)) {
+          if !bytes.is_empty() {
+            return Some(bytes);
+          }
+        }
+      }
+    }
+    if let Some(rest) = item.url.strip_prefix("data:") {
+      if let Some(payload) = rest.split(',').nth(1) {
+        if !payload.is_empty() {
+          use base64::Engine;
+          if let Ok(bytes) =
+            base64::engine::general_purpose::STANDARD.decode(payload)
+          {
+            if !bytes.is_empty() {
+              return Some(bytes);
+            }
+          }
+        }
+      }
+    }
+    None
+  }
+
+  /// Stack v0.5.38: stage the media collected from finished Review
+  /// stages as real files under `staging_dir`, ready to attach to the
+  /// next stage member's turn via the existing staged-attachment
+  /// upload path (upload_muse_staged_attachments, /fs/write).
+  /// `items` is the (author, attachment) list from
+  /// collect_review_forwarded_media; the return is (author, staged
+  /// file) pairs in the same order. An item whose bytes cannot be
+  /// resolved (cache gone, data: payload undecodable) or whose staged
+  /// copy is over MAX_STAGED_FILE_BYTES is skipped + diag_log — it
+  /// never fails the round. Mirrors stage_context_file: one dir per
+  /// file (fwd-<uuid8>-<ms>), payload in data.bin.
+  async fn stage_review_forwarded_media(
+    staging_dir: &std::path::Path,
+    media_dir: &std::path::Path,
+    member_uuid: &str,
+    items: &[(String, crate::storage::GroupMediaAttachment)],
+  ) -> Vec<(String, crate::storage::StagedAttachment)> {
+    let mut staged: Vec<(String, crate::storage::StagedAttachment)> = Vec::new();
+    for (author, item) in items {
+      let Some(name) = Self::review_forwarded_filename(item) else {
+        crate::diag_log::diag_log(&format!(
+          "[review-forward] skip unnameable media from {author} kind={}",
+          item.kind,
+        ));
+        continue;
+      };
+      let Some(bytes) = Self::review_forwarded_media_bytes(item, media_dir) else {
+        crate::diag_log::diag_log(&format!(
+          "[review-forward] skip unresolvable media from {author}: {name}"
+        ));
+        continue;
+      };
+      if bytes.len() as u64 > MAX_STAGED_FILE_BYTES {
+        crate::diag_log::diag_log(&format!(
+          "[review-forward] skip oversize media from {author}: {name} {} bytes",
+          bytes.len(),
+        ));
+        continue;
+      }
+      let short = &member_uuid[..member_uuid.len().min(8)];
+      let upload_id = format!("fwd-{}-{}", short, now_ms());
+      let Some(dir) = Self::staging_upload_dir(staging_dir, &upload_id) else {
+        continue;
+      };
+      if std::fs::create_dir_all(&dir).is_err() {
+        continue;
+      }
+      if std::fs::write(dir.join("data.bin"), &bytes).is_err() {
+        continue;
+      }
+      let mime = item
+        .mime_type
+        .clone()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| crate::protocol_muse::muse_mime_for_filename(&name));
+      staged.push((
+        author.clone(),
+        crate::storage::StagedAttachment {
+          upload_id,
+          name,
+          mime_type: mime,
+          size: bytes.len() as u64,
+        },
+      ));
+    }
+    staged
+  }
+
+  /// Stack v0.5.38: prepare the media forwarding for one Review stage
+  /// member — collect the finished stages' bubble media, stage the
+  /// files, store them for the member's turn to drain, and build the
+  /// prompt note naming them. Returns the note ("" when nothing was
+  /// staged for this member). The media is read fresh from the store
+  /// (by completed stage message id), so a late sweep that landed
+  /// after a stage returned is still caught. The note is built from
+  /// the STAGED files only, so it never promises a file that failed
+  /// to resolve. A stage that fails after this still leaves nothing
+  /// behind: the next stage re-derives its forwarding from the
+  /// completed stages, and the drained-or-overwritten map entry never
+  /// leaks into another round.
+  async fn prepare_review_forwarded_media(
+    &self,
+    prompts: &'static GroupPromptStrings,
+    group_id: &str,
+    member_key: &AccountKey,
+    completed: &[(String, String, String)],
+  ) -> String {
+    let completed_media: Vec<(String, Vec<crate::storage::GroupMediaAttachment>)> = {
+      let locked = self.inner.lock().await;
+      completed
+        .iter()
+        .map(|(mid, alias, _)| {
+          let media = locked
+            .store
+            .group_chats
+            .iter()
+            .find(|g| g.id == group_id)
+            .and_then(|g| g.messages.iter().find(|m| m.id == *mid))
+            .map(|m| m.media.clone())
+            .unwrap_or_default();
+          (alias.clone(), media)
+        })
+        .collect()
+    };
+    let forwarded = Self::collect_review_forwarded_media(&completed_media);
+    if forwarded.is_empty() {
+      return String::new();
+    }
+    let next_alias = {
+      let locked = self.inner.lock().await;
+      Self::resolve_member_alias_locked(&locked, member_key)
+        .unwrap_or_else(|| member_key.uuid.chars().take(6).collect())
+    };
+    let staging_dir = self.staging_dir().await;
+    let media_dir = self.media_cache_dir();
+    let staged_pairs =
+      Self::stage_review_forwarded_media(&staging_dir, &media_dir, &member_key.uuid, &forwarded)
+        .await;
+    if staged_pairs.is_empty() {
+      return String::new();
+    }
+    {
+      let mut locked = self.inner.lock().await;
+      locked.review_forwarded_staged.insert(
+        (group_id.to_string(), next_alias),
+        staged_pairs.iter().map(|(_, s)| s.clone()).collect(),
+      );
+    }
+    let list: Vec<(String, String)> = staged_pairs
+      .iter()
+      .map(|(a, s)| (a.clone(), s.name.clone()))
+      .collect();
+    let list_str = Self::review_forwarded_media_note_list(&list);
+    if list_str.is_empty() {
+      return String::new();
+    }
+    GroupPromptStrings::fill(prompts.review_forwarded_media_fmt, &list_str)
+  }
+
   /// Stack v0.5.35 (R9): is this text ONLY the file name of a file the
   /// bubble carries (the append-path twin of
   /// muse_is_filename_label_parts in protocol_muse.rs)? The name is
@@ -29997,7 +30267,32 @@ impl SessionManager {
     hop_depth: u8,
   ) -> Option<Option<String>> {
     let (enabled, proxy_url, timezone, entry_url, bound_thread_url, group_name, staged_attachments, use_side_chat) = {
-      let locked = self.inner.lock().await;
+      // Stack v0.5.38: mut — the Review media-forwarding drain at the
+      // top of this block removes this member's entry from
+      // review_forwarded_staged.
+      let mut locked = self.inner.lock().await;
+      // Stack v0.5.38: drain the Review media forwarding FIRST, before
+      // any other borrow of `locked` — the account lookup below borrows
+      // it immutably (acc), so the mutable remove() must not overlap
+      // it. The drained files are an owned Vec, so no borrow survives
+      // into the rest of the block. A turn that aborts after this still
+      // loses nothing: the next stage re-derives its forwarding from
+      // the completed stages.
+      let forwarded_staged: Vec<crate::storage::StagedAttachment> = {
+        let alias = Self::resolve_member_alias_locked(&locked, member_key)
+          .unwrap_or_else(|| member_key.uuid.chars().take(6).collect());
+        let drained = locked
+          .review_forwarded_staged
+          .remove(&(group_id.to_string(), alias.clone()))
+          .unwrap_or_default();
+        if !drained.is_empty() {
+          crate::diag_log::diag_log(&format!(
+            "[review-forward] drain {} file(s) for {alias} group={group_id}",
+            drained.len(),
+          ));
+        }
+        drained
+      };
       let Some(acc) = locked
         .store
         .accounts
@@ -30050,10 +30345,15 @@ impl SessionManager {
       // Stack v0.5.10 (R-4): group name for the Dot side-chat profile.
       let group_name = group_opt.map(|g| g.name.clone()).unwrap_or_default();
       // Stack v0.5.11 (item 11): files staged on the user message.
-      let staged_attachments = group_opt
+      let mut staged_attachments = group_opt
         .and_then(|g| g.messages.iter().find(|m| m.id == user_msg_id))
         .map(|m| m.attachments.clone())
         .unwrap_or_default();
+      // Stack v0.5.38: media forwarded from earlier Review stages for
+      // THIS member (drained at the top of this block) rides along with
+      // the user message's own attachments — same /fs/write upload path,
+      // same 50 MB/file cap.
+      staged_attachments.extend(forwarded_staged);
       // Stack v0.5.12 (P1-6): per-group main/side chat switch (default
       // side chat). The saved binding is kept but unused for main-chat
       // groups — the turn goes to the main chat. Only Muse + Dot have
@@ -32855,6 +33155,13 @@ impl SessionManager {
     // Reviewers/final/summarizer get None: they already see the
     // speakers in order through `prev`.
     roster: Option<&str>,
+    // Stack v0.5.38: the filled review_forwarded_media_fmt note
+    // naming the files staged for THIS member from earlier stages
+    // ("" when nothing was staged — the Draft and the summarizer
+    // always get ""). It rides at the end of the previous-work
+    // section, so it survives both the inline body and the .md
+    // attachment (full_prev_summary feeds both).
+    forwarded_note: &str,
   ) -> (String, Option<String>, Option<GroupAttachment>) {
     let is_hark = member_key.provider_id.is_hark();
     let is_external = member_key.provider_id.is_external();
@@ -32934,6 +33241,13 @@ impl SessionManager {
       };
       format!("### {clean_label}\n{}", text.trim())
     }));
+    // Stack v0.5.38: the forwarded-media note rides LAST among the
+    // previous work, right before the member's own instruction — the
+    // files it names are already attached to this turn, so the note
+    // is the pointer to them. Empty when nothing was staged.
+    if !forwarded_note.is_empty() {
+      prev_sections.push(forwarded_note.to_string());
+    }
     let full_prev_summary = prev_sections.join("\n\n");
 
     // Plan mode: the reviewer gives FEEDBACK on the plan (not a
@@ -33632,6 +33946,9 @@ impl SessionManager {
           None,
           // Stack v0.5.25 (F9): no roster for the summarizer.
           None,
+          // Stack v0.5.38: the summarizer gets no forwarded media —
+          // it summarizes this round's text only.
+          "",
         );
       let _ = Self::run_review_stage_with_timeout(
         mgr,
@@ -33846,6 +34163,8 @@ impl SessionManager {
         plan_mode,
         plan_instruction.as_deref(),
         Some(&roster_text),
+        // Stack v0.5.38: the Draft has no earlier stage to forward from.
+        "",
       );
       let reply_opt = Self::run_review_stage_with_timeout(
         Arc::clone(&self),
@@ -33917,6 +34236,12 @@ impl SessionManager {
         .iter()
         .map(|(_, alias, text)| (alias.clone(), text.clone()))
         .collect();
+      // Stack v0.5.38: forward the finished stages' media to this
+      // reviewer (staged files + prompt note); "" when nothing was
+      // staged for them.
+      let forwarded_note = self
+        .prepare_review_forwarded_media(prompts, &group_id, member_key, &completed)
+        .await;
       let (stage_inst, fallback_stage_inst, attachment) = Self::build_review_stage_args(
         prompts,
         member_key,
@@ -33931,6 +34256,7 @@ impl SessionManager {
         // Stack v0.5.25 (F9): no roster for reviewers — they see the
         // speakers in order through `prev`.
         None,
+        &forwarded_note,
       );
       let reply_opt = Self::run_review_stage_with_timeout(
         Arc::clone(&self),
@@ -33983,6 +34309,11 @@ impl SessionManager {
         .iter()
         .map(|(_, alias, text)| (alias.clone(), text.clone()))
         .collect();
+      // Stack v0.5.38: forward the finished stages' media to the
+      // Final member (staged files + prompt note), same as reviewers.
+      let forwarded_note = self
+        .prepare_review_forwarded_media(prompts, &group_id, member_key, &completed)
+        .await;
       let (stage_inst, fallback_stage_inst, attachment) = Self::build_review_stage_args(
         prompts,
         member_key,
@@ -33996,6 +34327,7 @@ impl SessionManager {
         None,
         // Stack v0.5.25 (F9): no roster for the Final stage.
         None,
+        &forwarded_note,
       );
       if let Some((actual_key, reply_text)) = Self::run_review_stage_with_timeout(
         Arc::clone(&self),
