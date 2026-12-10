@@ -201,6 +201,12 @@ pub struct AppSettings {
   pub relay_proxy: RelayProxyConfig,
   #[serde(default)]
   pub webdav: WebDavConfig,
+  /// Stack v0.5.40: Gofile guest token for the Review large-media
+  /// fallback (zero-config — the app creates the guest account
+  /// itself on first upload and reuses this token; the user never
+  /// sets it). None until the first fallback upload succeeds.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub gofile_guest_token: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -223,6 +229,7 @@ impl Default for AppSettings {
       notify_only_when_background: false,
       relay_proxy: RelayProxyConfig::default(),
       webdav: WebDavConfig::default(),
+      gofile_guest_token: None,
     }
   }
 }

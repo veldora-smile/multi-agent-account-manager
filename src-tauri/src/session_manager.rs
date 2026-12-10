@@ -4636,6 +4636,21 @@ fn evaluate_account_quota(acc: &AccountRecord) -> AccountQuotaEval {
   }
 }
 
+/// Stack v0.5.40 (F1): live state of the Review round currently
+/// running in one group — the ordered stage list plus the index of
+/// the next stage not yet dispatched. Set by the Review pipeline at
+/// round start, advanced after each stage's prepare returns, cleared
+/// by the pipeline wrapper when the round ends. `next_idx` starts at
+/// `usize::MAX` (no stage is pending yet — the Draft loop is still
+/// trying candidates, so no member is a safe forward target) and is
+/// set to `draft_pos + 1` once a Draft stage succeeds. The late
+/// sweep consults it to forward late media to the next still-pending
+/// stage — never to a running or finished one.
+struct ReviewRoundLive {
+  stages: Vec<(String, String, String)>,
+  next_idx: usize,
+}
+
 struct InnerState {
   store_path: PathBuf,
   app_data_dir: PathBuf,
@@ -4717,6 +4732,16 @@ struct InnerState {
   /// under the app staging dir), so they survive the turn even if the
   /// group's media cache is cleared meanwhile.
   review_forwarded_staged: HashMap<(String, String), Vec<crate::storage::StagedAttachment>>,
+  /// Stack v0.5.40 (F1): live Review round state per group (see
+  /// ReviewRoundLive). In-memory only, per app session.
+  review_round_live: HashMap<String, ReviewRoundLive>,
+  /// Stack v0.5.40: public-link fallback cache for oversize Review
+  /// media — media identity key -> (download URL, host, uploaded
+  /// ms). A file uploaded once is reused for later stages/rounds
+  /// instead of re-uploading (rate-limit + traffic). Entries older
+  /// than 6 h are re-uploaded (guest links expire in ~10 days).
+  /// Bounded: the map is cleared when it grows past 50 entries.
+  review_fallback_link_cache: HashMap<String, (String, String, u64)>,
   /// Stack v0.5.25 (F6): late-sweep generation per (group, member) —
   /// bumped every time a new turn starts for that member, so a sweep
   /// spawned by an older turn can tell its results are stale and drop
@@ -5624,6 +5649,8 @@ impl SessionManager {
         group_relay_superseded_notice: HashMap::new(),
         review_last_final_draft: HashMap::new(),
         review_forwarded_staged: HashMap::new(),
+        review_round_live: HashMap::new(),
+        review_fallback_link_cache: HashMap::new(),
         sweep_generation: HashMap::new(),
         account_page_errors: HashMap::new(),
         cookie_identity_hints: HashMap::new(),
@@ -29139,6 +29166,121 @@ impl SessionManager {
       || anchor_media_names.contains(&tt_lower)
   }
 
+  /// Stack v0.5.40 (F1): how long prepare_review_forwarded_media
+  /// waits for late media when the last stage's reply promises files
+  /// but recorded 0 media (the late sweep lands at +25 s, so 35 s
+  /// covers it). Polls the store every 2 s and breaks early when
+  /// media appears. A round never fails because of this hold.
+  const REVIEW_LATE_MEDIA_HOLD_MAX_SECS: u64 = 35;
+  const REVIEW_LATE_MEDIA_HOLD_POLL_SECS: u64 = 2;
+  /// Stack v0.5.40: max Gofile uploads per prepare call (rate-limit
+  /// guard — one upload per oversize file, at most 3 per stage).
+  const REVIEW_FALLBACK_MAX_UPLOADS_PER_CALL: usize = 3;
+  /// Stack v0.5.40: link-cache TTL (6 h) and size cap (see
+  /// InnerState::review_fallback_link_cache).
+  const REVIEW_FALLBACK_LINK_CACHE_TTL_MS: u64 = 6 * 60 * 60 * 1000;
+  const REVIEW_FALLBACK_LINK_CACHE_MAX: usize = 50;
+
+  /// Stack v0.5.40 (F1): does this reply text promise files that
+  /// have not arrived yet? Token-based (not substring) so "profile"
+  /// does not match "file". A filename token counts only when it
+  /// has a known file extension.
+  fn review_reply_promises_files(text: &str) -> bool {
+    let has_ext = |tok: &str| -> bool {
+      let t = tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '.' && c != '_' && c != '-');
+      let lower = t.to_ascii_lowercase();
+      let exts = [
+        "py", "txt", "md", "rs", "ts", "js", "json", "zip", "pdf", "docx", "xlsx", "csv", "png",
+        "jpg", "jpeg", "mp4", "mp3", "wav", "toml", "yaml", "yml", "html", "css", "sh", "apk",
+      ];
+      if let Some(dot) = lower.rfind('.') {
+        let base = &lower[..dot];
+        let ext = &lower[dot + 1..];
+        !base.is_empty() && exts.contains(&ext)
+      } else {
+        false
+      }
+    };
+    let mut saw_file_word = false;
+    for raw in text.split(|c: char| !c.is_alphanumeric() && c != '.' && c != '_' && c != '-') {
+      if raw.is_empty() {
+        continue;
+      }
+      let tok = raw.to_ascii_lowercase();
+      if tok == "file" || tok == "files" || tok == "lampiran" {
+        saw_file_word = true;
+        break;
+      }
+      if has_ext(&tok) {
+        return true;
+      }
+    }
+    saw_file_word
+  }
+
+  /// Stack v0.5.40 (F1): hold the next dispatch when the last
+  /// stage's reply promises files but recorded 0 media — the files
+  /// are probably still on their way (late sweep lands at +25 s).
+  fn review_should_hold_for_late_media(reply_text: &str, recorded_media_empty: bool) -> bool {
+    recorded_media_empty && Self::review_reply_promises_files(reply_text)
+  }
+
+  /// Stack v0.5.40: human-readable size for the link note
+  /// ("19 B", "1.5 KB", "52.0 MB", "1.2 GB").
+  fn review_human_file_size(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut v = bytes as f64;
+    let mut u = 0usize;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+      v /= 1024.0;
+      u += 1;
+    }
+    if u == 0 {
+      format!("{bytes} B")
+    } else {
+      format!("{v:.1} {}", UNITS[u])
+    }
+  }
+
+  /// Stack v0.5.40: build the "{author}: name (size) — url"
+  /// segments for the link note. Input: (author, name, size_bytes,
+  /// url) per oversize file. Same author+name twice is deduped
+  /// (the file was forwarded once). Returns "" when there is
+  /// nothing to note.
+  fn review_forwarded_link_note_list(items: &[(String, String, u64, String)]) -> String {
+    let mut seen: Vec<(String, String)> = Vec::new();
+    let mut per_author: Vec<(String, Vec<String>)> = Vec::new();
+    for (author, name, size, url) in items {
+      let key = (author.clone(), name.clone());
+      if seen.contains(&key) {
+        continue;
+      }
+      seen.push(key);
+      let seg = format!("{} ({}) — {url}", name, Self::review_human_file_size(*size));
+      match per_author.iter_mut().find(|(a, _)| a == author) {
+        Some((_, segs)) => segs.push(seg),
+        None => per_author.push((author.clone(), vec![seg])),
+      }
+    }
+    per_author
+      .into_iter()
+      .map(|(a, segs)| format!("{a}: {}", segs.join(", ")))
+      .collect::<Vec<_>>()
+      .join("; ")
+  }
+
+  /// Stack v0.5.40: cache identity for one media item — the same
+  /// file (same origin URL + cached file + kind) uploads once and
+  /// is reused for later stages/rounds.
+  fn review_fallback_link_cache_key(item: &crate::storage::GroupMediaAttachment) -> String {
+    format!(
+      "{}|{}|{}",
+      item.kind,
+      item.url,
+      item.cache_file.as_deref().unwrap_or("")
+    )
+  }
+
   /// Stack v0.5.38: collect the media the next Review stage member
   /// receives, from the finished stages' bubbles. `stages` is
   /// (author alias, that stage bubble's media) in stage order.
@@ -29269,13 +29411,129 @@ impl SessionManager {
   /// copy is over MAX_STAGED_FILE_BYTES is skipped + diag_log — it
   /// never fails the round. Mirrors stage_context_file: one dir per
   /// file (fwd-<uuid8>-<ms>), payload in data.bin.
+  /// Stack v0.5.40: upload bytes to Gofile as an anonymous guest
+  /// (zero-config — no account, no token; the app creates the guest
+  /// account itself on the first fallback upload and reuses the
+  /// returned guestToken afterwards). Returns (download page URL,
+  /// guest token from the response, if any). 429 / 5xx / transport
+  /// errors are retried (max 3 attempts, backoff 5 s then 15 s);
+  /// anything else fails fast. The body is hand-rolled multipart
+  /// (reqwest here has no multipart feature): one file part plus
+  /// the token part when a stored token exists.
+  async fn upload_review_fallback_gofile(
+    bytes: Vec<u8>,
+    name: &str,
+    mime: &str,
+    guest_token: Option<&str>,
+  ) -> Result<(String, Option<String>), String> {
+    let boundary = format!("----stackfallback{:x}", now_ms());
+    let safe_name: String = name
+      .chars()
+      .filter(|c| *c != '"' && *c != '\r' && *c != '\n')
+      .collect();
+    let mut body: Vec<u8> = Vec::new();
+    if let Some(token) = guest_token {
+      body.extend_from_slice(
+        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"token\"\r\n\r\n{token}\r\n")
+          .as_bytes(),
+      );
+    }
+    body.extend_from_slice(
+      format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{safe_name}\"\r\nContent-Type: {mime}\r\n\r\n"
+      )
+      .as_bytes(),
+    );
+    body.extend_from_slice(&bytes);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let client = crate::platform::new_reqwest_client_builder()
+      .timeout(std::time::Duration::from_secs(600))
+      .build()
+      .map_err(|e| format!("gofile client: {e}"))?;
+    let mut last_err = String::from("no attempt");
+    for attempt in 0..3usize {
+      let resp = client
+        .post("https://store1.gofile.io/uploadFile")
+        .header(
+          "Content-Type",
+          format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(body.clone())
+        .send()
+        .await;
+      match resp {
+        Ok(r) => {
+          let status = r.status();
+          if status.as_u16() == 429 || status.is_server_error() {
+            last_err = format!("gofile HTTP {status}");
+            crate::diag_log::diag_log(&format!(
+              "[review-fallback] gofile attempt {attempt} HTTP {status} for {name} — backing off"
+            ));
+          } else if !status.is_success() {
+            return Err(format!("gofile HTTP {status} for {name}"));
+          } else {
+            let text = r.text().await.map_err(|e| format!("gofile read: {e}"))?;
+            let v: serde_json::Value =
+              serde_json::from_str(&text).map_err(|e| format!("gofile JSON: {e}"))?;
+            let ok = v.get("status").and_then(|s| s.as_str()) == Some("ok");
+            let page = v
+              .get("data")
+              .and_then(|d| d.get("downloadPage"))
+              .and_then(|p| p.as_str())
+              .map(|p| p.to_string());
+            if ok {
+              if let Some(page) = page {
+                let token = v
+                  .get("data")
+                  .and_then(|d| d.get("guestToken"))
+                  .and_then(|t| t.as_str())
+                  .map(|t| t.to_string());
+                return Ok((page, token));
+              }
+              return Err(format!("gofile ok but no downloadPage for {name}"));
+            }
+            return Err(format!(
+              "gofile status {} for {name}",
+              v.get("status").and_then(|s| s.as_str()).unwrap_or("?")
+            ));
+          }
+        }
+        Err(e) => {
+          last_err = format!("gofile transport: {e}");
+          crate::diag_log::diag_log(&format!(
+            "[review-fallback] gofile attempt {attempt} transport error for {name}: {e} — backing off"
+          ));
+        }
+      }
+      if attempt < 2 {
+        tokio::time::sleep(std::time::Duration::from_secs(if attempt == 0 {
+          5
+        } else {
+          15
+        }))
+        .await;
+      }
+    }
+    Err(last_err)
+  }
+
   async fn stage_review_forwarded_media(
+    &self,
     staging_dir: &std::path::Path,
     media_dir: &std::path::Path,
     member_uuid: &str,
     items: &[(String, crate::storage::GroupMediaAttachment)],
-  ) -> Vec<(String, crate::storage::StagedAttachment)> {
+  ) -> (
+    Vec<(String, crate::storage::StagedAttachment)>,
+    Vec<(String, String, u64, String)>,
+  ) {
     let mut staged: Vec<(String, crate::storage::StagedAttachment)> = Vec::new();
+    let mut links: Vec<(String, String, u64, String)> = Vec::new();
+    let mut guest_token = {
+      let locked = self.inner.lock().await;
+      locked.store.settings.gofile_guest_token.clone()
+    };
+    let mut uploads_this_call = 0usize;
     for (author, item) in items {
       let Some(name) = Self::review_forwarded_filename(item) else {
         crate::diag_log::diag_log(&format!(
@@ -29290,11 +29548,78 @@ impl SessionManager {
         ));
         continue;
       };
-      if bytes.len() as u64 > MAX_STAGED_FILE_BYTES {
-        crate::diag_log::diag_log(&format!(
-          "[review-forward] skip oversize media from {author}: {name} {} bytes",
-          bytes.len(),
-        ));
+      let size = bytes.len() as u64;
+      let mime = item
+        .mime_type
+        .clone()
+        .filter(|m| !m.trim().is_empty())
+        .unwrap_or_else(|| crate::protocol_muse::muse_mime_for_filename(&name));
+      if size > MAX_STAGED_FILE_BYTES {
+        // Stack v0.5.40: oversize (>50 MB) — forward as a public
+        // link instead of staging (the /fs/write cap cannot carry
+        // it). Gofile-only chain: catbox/x0/fileditch failed the
+        // live test from the VM (unreachable), so they are not
+        // wired in. Zero-config: the guest token is created by the
+        // app on first upload and reused afterwards.
+        let cache_key = Self::review_fallback_link_cache_key(item);
+        let cached = {
+          let locked = self.inner.lock().await;
+          locked
+            .review_fallback_link_cache
+            .get(&cache_key)
+            .cloned()
+        };
+        if let Some((url, _host, ts)) = cached {
+          if now_ms().saturating_sub(ts) < Self::REVIEW_FALLBACK_LINK_CACHE_TTL_MS {
+            crate::diag_log::diag_log(&format!(
+              "[review-fallback] reuse cached link for {name} ({url})"
+            ));
+            links.push((author.clone(), name, size, url));
+            continue;
+          }
+        }
+        if uploads_this_call >= Self::REVIEW_FALLBACK_MAX_UPLOADS_PER_CALL {
+          crate::diag_log::diag_log(&format!(
+            "[review-fallback] skip oversize media from {author}: {name} (per-stage upload cap {})",
+            Self::REVIEW_FALLBACK_MAX_UPLOADS_PER_CALL
+          ));
+          continue;
+        }
+        uploads_this_call += 1;
+        match Self::upload_review_fallback_gofile(bytes, &name, &mime, guest_token.as_deref())
+          .await
+        {
+          Ok((url, new_token)) => {
+            if let Some(token) = &new_token {
+              if Some(token.as_str()) != guest_token.as_deref() {
+                guest_token = Some(token.clone());
+                let mut locked = self.inner.lock().await;
+                locked.store.settings.gofile_guest_token = Some(token.clone());
+                let store_path = locked.store_path.clone();
+                let store = locked.store.clone();
+                drop(locked);
+                let _ = save_store_atomic(&store_path, &store);
+              }
+            }
+            {
+              let mut locked = self.inner.lock().await;
+              if locked.review_fallback_link_cache.len() >= Self::REVIEW_FALLBACK_LINK_CACHE_MAX
+              {
+                locked.review_fallback_link_cache.clear();
+              }
+              locked
+                .review_fallback_link_cache
+                .insert(cache_key, (url.clone(), "gofile".to_string(), now_ms()));
+            }
+            crate::diag_log::diag_log(&format!("[review-fallback] uploaded {name} -> {url}"));
+            links.push((author.clone(), name, size, url));
+          }
+          Err(e) => {
+            crate::diag_log::diag_log(&format!(
+              "[review-fallback] upload failed for {name}: {e}"
+            ));
+          }
+        }
         continue;
       }
       let short = &member_uuid[..member_uuid.len().min(8)];
@@ -29308,22 +29633,17 @@ impl SessionManager {
       if std::fs::write(dir.join("data.bin"), &bytes).is_err() {
         continue;
       }
-      let mime = item
-        .mime_type
-        .clone()
-        .filter(|m| !m.trim().is_empty())
-        .unwrap_or_else(|| crate::protocol_muse::muse_mime_for_filename(&name));
       staged.push((
         author.clone(),
         crate::storage::StagedAttachment {
           upload_id,
           name,
           mime_type: mime,
-          size: bytes.len() as u64,
+          size,
         },
       ));
     }
-    staged
+    (staged, links)
   }
 
   /// Stack v0.5.38: prepare the media forwarding for one Review stage
@@ -29338,6 +29658,17 @@ impl SessionManager {
   /// behind: the next stage re-derives its forwarding from the
   /// completed stages, and the drained-or-overwritten map entry never
   /// leaks into another round.
+  /// Stack v0.5.40 (F1): when the last completed stage's reply
+  /// promises files but recorded 0 media, the dispatch is HELD
+  /// (bounded ~35 s, polling the store every 2 s, breaking early
+  /// when media appears) so the late sweep can land first — the
+  /// 2026-12-10 15:32 WIB failure was exactly this: Allen's text
+  /// arrived at 15:33:11, Miller was dispatched at 15:33:12 with
+  /// 0 media, the files only landed at 15:33:40. The hold never
+  /// fails the round: after the bound it proceeds with whatever
+  /// media is there. Oversize files (>50 MB) are forwarded as
+  /// public Gofile links (see stage_review_forwarded_media) and
+  /// named in a second note line after the staged-files note.
   async fn prepare_review_forwarded_media(
     &self,
     prompts: &'static GroupPromptStrings,
@@ -29345,7 +29676,7 @@ impl SessionManager {
     member_key: &AccountKey,
     completed: &[(String, String, String)],
   ) -> String {
-    let completed_media: Vec<(String, Vec<crate::storage::GroupMediaAttachment>)> = {
+    let mut completed_media: Vec<(String, Vec<crate::storage::GroupMediaAttachment>)> = {
       let locked = self.inner.lock().await;
       completed
         .iter()
@@ -29362,6 +29693,69 @@ impl SessionManager {
         })
         .collect()
     };
+    // Stack v0.5.40 (F1): hold the dispatch when the last stage's
+    // reply promises files but the store still shows 0 media.
+    let mut held = false;
+    if let Some((last_mid, _, last_text)) = completed.last() {
+      let last_empty = completed_media
+        .last()
+        .map(|(_, m)| m.is_empty())
+        .unwrap_or(true);
+      if Self::review_should_hold_for_late_media(last_text, last_empty) {
+        held = true;
+        crate::diag_log::diag_log(&format!(
+          "[review-forward] hold dispatch group={group_id} stage={last_mid} (reply promises files, 0 media — waiting for late sweep, max {}s)",
+          Self::REVIEW_LATE_MEDIA_HOLD_MAX_SECS
+        ));
+        let mut waited_secs = 0u64;
+        let mut arrived = false;
+        while waited_secs < Self::REVIEW_LATE_MEDIA_HOLD_MAX_SECS {
+          tokio::time::sleep(tokio::time::Duration::from_secs(
+            Self::REVIEW_LATE_MEDIA_HOLD_POLL_SECS,
+          ))
+          .await;
+          waited_secs += Self::REVIEW_LATE_MEDIA_HOLD_POLL_SECS;
+          let has_media = {
+            let locked = self.inner.lock().await;
+            locked
+              .store
+              .group_chats
+              .iter()
+              .find(|g| g.id == group_id)
+              .and_then(|g| g.messages.iter().find(|m| m.id == *last_mid))
+              .map(|m| !m.media.is_empty())
+              .unwrap_or(false)
+          };
+          if has_media {
+            arrived = true;
+            break;
+          }
+        }
+        crate::diag_log::diag_log(&format!(
+          "[review-forward] hold done group={group_id} stage={last_mid} arrived={arrived} waited={waited_secs}s"
+        ));
+      }
+    }
+    if held {
+      // Re-read fresh — the late media may have landed during the hold.
+      completed_media = {
+        let locked = self.inner.lock().await;
+        completed
+          .iter()
+          .map(|(mid, alias, _)| {
+            let media = locked
+              .store
+              .group_chats
+              .iter()
+              .find(|g| g.id == group_id)
+              .and_then(|g| g.messages.iter().find(|m| m.id == *mid))
+              .map(|m| m.media.clone())
+              .unwrap_or_default();
+            (alias.clone(), media)
+          })
+          .collect()
+      };
+    }
     let forwarded = Self::collect_review_forwarded_media(&completed_media);
     if forwarded.is_empty() {
       return String::new();
@@ -29373,28 +29767,164 @@ impl SessionManager {
     };
     let staging_dir = self.staging_dir().await;
     let media_dir = self.media_cache_dir();
-    let staged_pairs =
-      Self::stage_review_forwarded_media(&staging_dir, &media_dir, &member_key.uuid, &forwarded)
-        .await;
-    if staged_pairs.is_empty() {
-      return String::new();
-    }
-    {
+    let (staged_pairs, link_items) = self
+      .stage_review_forwarded_media(&staging_dir, &media_dir, &member_key.uuid, &forwarded)
+      .await;
+    if !staged_pairs.is_empty() {
       let mut locked = self.inner.lock().await;
       locked.review_forwarded_staged.insert(
         (group_id.to_string(), next_alias),
         staged_pairs.iter().map(|(_, s)| s.clone()).collect(),
       );
     }
+    let mut notes: Vec<String> = Vec::new();
     let list: Vec<(String, String)> = staged_pairs
       .iter()
       .map(|(a, s)| (a.clone(), s.name.clone()))
       .collect();
     let list_str = Self::review_forwarded_media_note_list(&list);
-    if list_str.is_empty() {
-      return String::new();
+    if !list_str.is_empty() {
+      notes.push(GroupPromptStrings::fill(
+        prompts.review_forwarded_media_fmt,
+        &list_str,
+      ));
     }
-    GroupPromptStrings::fill(prompts.review_forwarded_media_fmt, &list_str)
+    let link_str = Self::review_forwarded_link_note_list(&link_items);
+    if !link_str.is_empty() {
+      notes.push(GroupPromptStrings::fill(
+        prompts.review_forwarded_link_fmt,
+        &link_str,
+      ));
+    }
+    notes.join("\n")
+  }
+
+  /// Stack v0.5.40 (F1): set the live Review round marker at round
+  /// start (stages in dispatch order; next_idx = usize::MAX until
+  /// a Draft stage succeeds — no member is a safe forward target
+  /// while the Draft loop is still trying candidates).
+  async fn set_review_round_live(&self, group_id: String, stages: Vec<(String, String, String)>) {
+    let mut locked = self.inner.lock().await;
+    locked.review_round_live.insert(
+      group_id,
+      ReviewRoundLive {
+        stages,
+        next_idx: usize::MAX,
+      },
+    );
+  }
+
+  /// Stack v0.5.40 (F1): advance the marker after a stage's
+  /// prepare returns — the next stage is now the pending one.
+  async fn set_review_round_next_idx(&self, group_id: &str, next_idx: usize) {
+    let mut locked = self.inner.lock().await;
+    if let Some(round) = locked.review_round_live.get_mut(group_id) {
+      round.next_idx = next_idx;
+    }
+  }
+
+  /// Stack v0.5.40 (F1): clear the marker when the round ends.
+  async fn clear_review_round_live(&self, group_id: &str) {
+    let mut locked = self.inner.lock().await;
+    locked.review_round_live.remove(group_id);
+  }
+
+  /// Stack v0.5.40 (F1): the late sweep just attached `added` media
+  /// to a finished Review stage message — forward it onward to the
+  /// next stage that has not been dispatched yet, if any. Deliberately
+  /// does NOT inject into a running member's side chat (that would
+  /// corrupt the running turn's reply detection). Oversize items are
+  /// left to the next stage's prepare (fresh read + link note).
+  /// The merge dedups by staged name against the entry prepare
+  /// already stored, so a file is never staged twice for the same
+  /// member; prepare's own fresh read overwrites the merged entry
+  /// with the same files when it runs later, so nothing leaks.
+  async fn maybe_forward_late_review_media(
+    &self,
+    group_id: &str,
+    source_msg_id: &str,
+    added: &[crate::storage::GroupMediaAttachment],
+  ) {
+    if added.is_empty() {
+      return;
+    }
+    let (forward, no_pending) = {
+      let locked = self.inner.lock().await;
+      let Some(round) = locked.review_round_live.get(group_id) else {
+        return;
+      };
+      if round.next_idx == usize::MAX || round.next_idx >= round.stages.len() {
+        (None, true)
+      } else {
+        match round
+          .stages
+          .iter()
+          .position(|(mid, _, _)| mid == source_msg_id)
+        {
+          None => (None, false),
+          Some(source_idx) if source_idx >= round.next_idx => (None, false),
+          Some(source_idx) => (
+            Some((
+              round.stages[source_idx].1.clone(),
+              round.stages[round.next_idx].clone(),
+            )),
+            false,
+          ),
+        }
+      }
+    };
+    if no_pending {
+      crate::diag_log::diag_log(&format!(
+        "[review-forward] late media on {source_msg_id} arrived with no later stage pending in group {group_id} — nothing to forward to"
+      ));
+      return;
+    }
+    let Some((source_alias, (_target_mid, target_alias, target_uuid))) = forward else {
+      return;
+    };
+    let staging_dir = self.staging_dir().await;
+    let media_dir = self.media_cache_dir();
+    let items: Vec<(String, crate::storage::GroupMediaAttachment)> = added
+      .iter()
+      .map(|a| (source_alias.clone(), a.clone()))
+      .collect();
+    let (staged_pairs, link_items) = self
+      .stage_review_forwarded_media(&staging_dir, &media_dir, &target_uuid, &items)
+      .await;
+    if !link_items.is_empty() {
+      crate::diag_log::diag_log(&format!(
+        "[review-forward] late media for pending stage {target_alias} has {} oversize item(s) — left to its prepare link note",
+        link_items.len()
+      ));
+    }
+    if staged_pairs.is_empty() {
+      return;
+    }
+    let merged_names: Vec<String> = {
+      let mut locked = self.inner.lock().await;
+      let mut existing = locked
+        .review_forwarded_staged
+        .remove(&(group_id.to_string(), target_alias.clone()))
+        .unwrap_or_default();
+      let mut names: Vec<String> = Vec::new();
+      for (_, s) in staged_pairs {
+        if existing.iter().any(|e| e.name == s.name) {
+          continue;
+        }
+        names.push(s.name.clone());
+        existing.push(s);
+      }
+      locked
+        .review_forwarded_staged
+        .insert((group_id.to_string(), target_alias.clone()), existing);
+      names
+    };
+    if !merged_names.is_empty() {
+      crate::diag_log::diag_log(&format!(
+        "[review-forward] late media forwarded to pending stage {target_alias} in group {group_id}: {}",
+        merged_names.join(", ")
+      ));
+    }
   }
 
   /// Stack v0.5.35 (R9): is this text ONLY the file name of a file the
@@ -29444,10 +29974,11 @@ impl SessionManager {
     // message already holds the expected (non-empty) text and the
     // sweep actually attaches media; a still-running turn is never
     // in this state (its sweep has not been spawned yet).
-    let (merged, was_streaming, merged_changed): (
+    let (merged, was_streaming, merged_changed, newly_added): (
       Vec<crate::storage::GroupMediaAttachment>,
       bool,
       bool,
+      Vec<crate::storage::GroupMediaAttachment>,
     ) = {
       let locked = self.inner.lock().await;
       let Some(g) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
@@ -29485,6 +30016,10 @@ impl SessionManager {
       // plus the P2 pre-download skip guard upstream, which already
       // stops re-downloading what the anchor holds.
       let mut merged = m.media.clone();
+      // Stack v0.5.40 (F1): the items this sweep run actually ADDS
+      // (upgrades in place are not new files) — the hook below
+      // forwards them onward to the next still-pending Review stage.
+      let mut newly_added: Vec<crate::storage::GroupMediaAttachment> = Vec::new();
       for item in sweep_media {
         // Stack v0.5.26 (B5): UPGRADE, don't drop — the sweep managed
         // to download this file as a `data:` URL while the message
@@ -29525,10 +30060,11 @@ impl SessionManager {
         if merged.iter().any(|x| Self::media_items_match(x, &item)) {
           continue;
         }
-        merged.push(item);
+        merged.push(item.clone());
+        newly_added.push(item);
       }
       let merged_changed = merged != m.media;
-      (merged, was_streaming, merged_changed)
+      (merged, was_streaming, merged_changed, newly_added)
     };
     if merged.is_empty() {
       return;
@@ -29567,6 +30103,14 @@ impl SessionManager {
       crate::diag_log::diag_log(&format!(
         "[muse-sidechat] late sweep no-op (media unchanged) msg_id={msg_id}"
       ));
+    }
+    if merged_changed && !newly_added.is_empty() {
+      // Stack v0.5.40 (F1): the sweep just attached media to a
+      // finished Review stage message — forward it onward to the
+      // next still-pending stage, if any.
+      self
+        .maybe_forward_late_review_media(group_id, msg_id, &newly_added)
+        .await;
     }
   }
 
@@ -34072,6 +34616,10 @@ impl SessionManager {
           plan_instruction,
         )
         .await;
+      // Stack v0.5.40 (F1): the round is over — clear the live
+      // round marker so a late sweep can no longer forward media
+      // into this round's (now drained) stage entries.
+      self.clear_review_round_live(&group_id).await;
       if runner_active {
         crate::diag_log::diag_log(&format!(
           "[muse-round] review pipeline done group={group_id} round={user_msg_id} (plan runner still active — round lock held until it finishes)"
@@ -34176,6 +34724,25 @@ impl SessionManager {
       format!("{}\n{}", prompts.review_roster_marker, lines.join("\n"))
     };
 
+    // Stack v0.5.40 (F1): the live round marker — the late sweep
+    // uses it to forward late media to the next still-pending
+    // stage. Set here (round start); next_idx stays usize::MAX
+    // until a Draft stage succeeds.
+    let round_stages: Vec<(String, String, String)> = {
+      let locked = self.inner.lock().await;
+      jobs
+        .iter()
+        .map(|(_, member_key, msg_id, _, _)| {
+          let alias = Self::resolve_member_alias_locked(&locked, member_key)
+            .unwrap_or_else(|| member_key.uuid.chars().take(6).collect());
+          (msg_id.clone(), alias, member_key.uuid.clone())
+        })
+        .collect()
+    };
+    self
+      .set_review_round_live(group_id.clone(), round_stages)
+      .await;
+
     // (1) Draft. A dead draft member (e.g. a suspended DeepSeek web
     // member) must not block the round: fall through to the next
     // non-final member and let it draft instead (item 11c). In plan
@@ -34262,6 +34829,12 @@ impl SessionManager {
       }
       return false;
     };
+    // Stack v0.5.40 (F1): a Draft stage succeeded at draft_pos —
+    // the next stage is now the pending one for late-media
+    // forwarding.
+    self
+      .set_review_round_next_idx(&group_id, draft_pos + 1)
+      .await;
 
     // (2) Reviewers run SEQUENTIALLY in member order (Stack v0.5.11
     // item 8): each reviewer reads the draft AND all previous reviews,
@@ -34283,6 +34856,9 @@ impl SessionManager {
       let forwarded_note = self
         .prepare_review_forwarded_media(prompts, &group_id, member_key, &completed)
         .await;
+      // Stack v0.5.40 (F1): this reviewer's prepare has run — the
+      // next stage is now the pending one for late-media forwarding.
+      self.set_review_round_next_idx(&group_id, pos + 1).await;
       let (stage_inst, fallback_stage_inst, attachment) = Self::build_review_stage_args(
         prompts,
         member_key,
@@ -34355,6 +34931,9 @@ impl SessionManager {
       let forwarded_note = self
         .prepare_review_forwarded_media(prompts, &group_id, member_key, &completed)
         .await;
+      // Stack v0.5.40 (F1): the Final is the last stage — after its
+      // prepare there is no later stage pending.
+      self.set_review_round_next_idx(&group_id, total).await;
       let (stage_inst, fallback_stage_inst, attachment) = Self::build_review_stage_args(
         prompts,
         member_key,

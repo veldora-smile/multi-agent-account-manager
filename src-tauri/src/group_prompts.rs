@@ -106,6 +106,10 @@ pub struct GroupPromptStrings {
   // Review stages to this stage's member. {0} = "author: file, file"
   // lines joined by "; ".
   pub review_forwarded_media_fmt: &'static str,
+  // Stack v0.5.40: note naming the large files forwarded as public
+  // links (over the 50 MB /fs/write cap) to this stage's member.
+  // {0} = "author: name (size) — url" segments joined by "; ".
+  pub review_forwarded_link_fmt: &'static str,
   pub truncated_note: &'static str,
   // -- stage labels (stored on reply messages, shown as pills) --
   pub stage_draft: &'static str,
@@ -318,6 +322,7 @@ const ZH: GroupPromptStrings = GroupPromptStrings {
   final_attach_fmt: "请完整阅读附件 `{0}` 中的初稿与审阅意见，整合输出最终可直接落地的完整结论。如果只是简短的打招呼/测试，最终回答也保持简短（一两句话）。",
   review_attach_fmt: "请完整阅读附件 `{0}` 中的前期方案内容，检查其中的漏洞、边界风险与遗漏，并给出具体修正建议。如果初稿只是对打招呼/测试的简短回复，简短确认即可，不要展开成长篇分析。",
   review_forwarded_media_fmt: "附带了来自 {0} 的文件——请打开并检查这些文件，作为你任务的一部分。",
+  review_forwarded_link_fmt: "来自 {0} 的大文件（超过 50 MB）——请通过上面的链接下载并检查，作为你任务的一部分。该链接是公开的，约 10 天后可能失效；如果链接打不开，请报告，不要假装已经检查过文件。",
   truncated_note: "...(后续超长内容已略)",
   stage_draft: "方案初稿",
   stage_review: "交叉评审",
@@ -424,6 +429,7 @@ const ID: GroupPromptStrings = GroupPromptStrings {
   final_attach_fmt: "Baca lengkap draf awal dan masukan review dalam lampiran `{0}`, lalu susun kesimpulan akhir yang lengkap dan siap diterapkan. Jawab dengan ringkas dan langsung ke inti. Kalau pesannya hanya sapaan/tes singkat, jawaban akhirnya tetap singkat (1-2 kalimat).",
   review_attach_fmt: "Baca lengkap isi rencana sebelumnya dalam lampiran `{0}`, lalu periksa celah, risiko batas, dan hal yang terlewat, serta berikan saran perbaikan yang konkret. Jawab dengan ringkas dan langsung ke inti. Kalau drafnya hanya jawaban singkat untuk sapaan/tes, cukup konfirmasi singkat — jangan kembangkan menjadi analisis panjang.",
   review_forwarded_media_fmt: "File terlampir dari {0} — buka dan periksa file-file ini sebagai bagian dari tugasmu.",
+  review_forwarded_link_fmt: "File besar (di atas 50 MB) dari {0} — unduh dari tautan di atas dan periksa sebagai bagian dari tugasmu. Tautan ini publik dan bisa kedaluwarsa dalam ~10 hari; kalau tautan mati, laporkan dan jangan pura-pura sudah memeriksa file-nya.",
   truncated_note: "...(konten selanjutnya yang terlalu panjang telah dipotong)",
   stage_draft: "Draf awal",
   stage_review: "Review silang",
@@ -530,6 +536,7 @@ const EN: GroupPromptStrings = GroupPromptStrings {
   final_attach_fmt: "Read the draft and review comments in the attached `{0}` in full, then produce a complete, ready-to-use final conclusion. Keep it brief and to the point. If the message is just a short greeting/test, keep the final reply brief (1-2 sentences).",
   review_attach_fmt: "Read the earlier plan in the attached `{0}` in full, then check it for gaps, edge risks, and omissions, and give concrete suggestions for fixes. Keep it brief and to the point. If the draft is just a brief reply to a greeting/test, a short confirmation is enough — don't expand it into a long analysis.",
   review_forwarded_media_fmt: "Files attached from {0} — open and check these files as part of your task.",
+  review_forwarded_link_fmt: "Large files (over 50 MB) from {0} — download them from the links above and check them as part of your task. These links are public and may expire in ~10 days; if a link is dead, report it instead of pretending you checked the file.",
   truncated_note: "...(remaining overlong content omitted)",
   stage_draft: "Draft",
   stage_review: "Cross-review",
@@ -1159,6 +1166,10 @@ mod tests {
         !p.review_forwarded_media_fmt.is_empty(),
         "forwarded-media note missing ({lang})"
       );
+      assert!(
+        !p.review_forwarded_link_fmt.is_empty(),
+        "forwarded-link note missing ({lang})"
+      );
     }
     assert!(ZH.relay_note_fmt.contains("alex.allen1991@haimail.top"));
     assert!(!ZH.relay_note_fmt.contains("@小明"));
@@ -1168,5 +1179,6 @@ mod tests {
     assert!(ZH.review_plan_fmt.contains("完整名字"));
     assert!(ZH.side_ctx_mode_relay_fmt.contains("完整名字"));
     assert!(!ZH.review_forwarded_media_fmt.is_empty());
+    assert!(!ZH.review_forwarded_link_fmt.is_empty());
   }
 }
