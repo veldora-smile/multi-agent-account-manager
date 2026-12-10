@@ -1049,6 +1049,8 @@ function closeGroupActionSheet(): void {
   heldSpotlightRect = null;
   heldSpotlightHtml = null;
   heldMenuAnimateIn = false;
+  heldMenuFallbackPoint = null;
+  heldSpotlightLoggedGeom = null;
 }
 
 /** Stack v0.5.38: dismiss with the exit animation (tap-outside /
@@ -1093,6 +1095,109 @@ function isValidSpotlightRect(r: HeldSpotlightRect): boolean {
   );
 }
 
+/** Stack v0.5.39 (B2): the long-press point (touch / right-click),
+ * so the floating menu can be placed near the finger when the row
+ * rect is gone entirely (SS1 Miller: menu stranded at the CSS
+ * fallback top:8px; left:8px). Set in the touchstart / contextmenu
+ * handlers, cleared when the sheet closes. */
+let heldMenuFallbackPoint: { x: number; y: number } | null = null;
+/** Stack v0.5.39 (B2/B3): geometry key of the last logged
+ * long-press layout, so the Diagnosis log records geometry CHANGES
+ * (capture / refresh / menu move) instead of one line per render. */
+let heldSpotlightLoggedGeom: string | null = null;
+
+/** Stack v0.5.39 (B2): clamp a spotlight rect into the viewport —
+ * a row clipped by the viewport keeps its VISIBLE part as the clone
+ * instead of losing the clone entirely (SS1: the old code returned
+ * null for any out-of-viewport rect, so the sheet rendered blur +
+ * menu only). Null only when the visible part is a sliver (width
+ * < 80 or height < 20) or the numbers are not finite. Pure, so the
+ * Node geometry test reads it verbatim from this file. */
+function clampSpotlightRectToViewport(r: HeldSpotlightRect, vw: number, vh: number): HeldSpotlightRect | null {
+  const left = Math.max(0, r.left);
+  const top = Math.max(0, r.top);
+  const right = Math.min(vw, r.left + r.width);
+  const bottom = Math.min(vh, r.top + r.height);
+  const width = right - left;
+  const height = bottom - top;
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 80 || height < 20) return null;
+  return { left, top, width, height };
+}
+
+/** Stack v0.5.39 (B3): does a placed menu rect intersect the held
+ * row rect? Pure (see clampSpotlightRectToViewport). */
+function heldMenuIntersectsRow(top: number, left: number, mw: number, mh: number, r: HeldSpotlightRect): boolean {
+  return top < r.top + r.height && top + mh > r.top && left < r.left + r.width && left + mw > r.left;
+}
+
+/** Stack v0.5.39 (B3): overlap area of a placed menu rect with the
+ * held row rect (0 when they do not touch). Pure. */
+function heldMenuOverlapArea(top: number, left: number, mw: number, mh: number, r: HeldSpotlightRect): number {
+  const xOverlap = Math.max(0, Math.min(left + mw, r.left + r.width) - Math.max(left, r.left));
+  const yOverlap = Math.max(0, Math.min(top + mh, r.top + r.height) - Math.max(top, r.top));
+  return xOverlap * yOverlap;
+}
+
+type HeldMenuPlacement = { top: number; left: number };
+
+/** Stack v0.5.39 (B3): pure floating-menu placement for a held row —
+ * the same side preference as 0.5.38 (below when the row sits high,
+ * above when it sits low, roomier side when neither fits, clamped
+ * into the viewport), PLUS the intersection guard: a clamped
+ * placement that still covers the row loses to the other side when
+ * the other side is clear; when both sides intersect, the smaller
+ * overlap wins. The row is NEVER covered when a clear side exists.
+ * Pure, so the Node geometry test reads it verbatim from this file. */
+function computeHeldMenuPlacement(r: HeldSpotlightRect, mw: number, mh: number, vw: number, vh: number): HeldMenuPlacement {
+  const gap = 8;
+  const rowBottom = r.top + r.height;
+  const rowRight = r.left + r.width;
+  const rowCenter = r.left + r.width / 2;
+  let left = rowCenter < vw / 2 ? r.left : rowRight - mw;
+  left = Math.max(gap, Math.min(left, vw - mw - gap));
+  const clampTop = (t: number) => Math.max(gap, Math.min(t, vh - mh - gap));
+  const below = clampTop(rowBottom + gap);
+  const above = clampTop(r.top - gap - mh);
+  const belowFits = rowBottom + gap + mh <= vh - gap;
+  const aboveFits = r.top - gap - mh >= gap;
+  const first = belowFits || (!aboveFits && vh - (rowBottom + gap) >= r.top - gap) ? below : above;
+  const second = first === below ? above : below;
+  if (!heldMenuIntersectsRow(first, left, mw, mh, r)) return { top: first, left };
+  if (!heldMenuIntersectsRow(second, left, mw, mh, r)) return { top: second, left };
+  return heldMenuOverlapArea(first, left, mw, mh, r) <= heldMenuOverlapArea(second, left, mw, mh, r)
+    ? { top: first, left }
+    : { top: second, left };
+}
+
+/** Stack v0.5.39 (B2): menu placement when there is NO row rect at
+ * all — centered on the long-press point, or centered in the viewport
+ * when there is no point. Clamped inside the viewport, never the CSS
+ * fallback (top:8px; left:8px). Pure, Node-tested like the others. */
+function computeHeldMenuFallbackPlacement(mw: number, mh: number, vw: number, vh: number, point: { x: number; y: number } | null): HeldMenuPlacement {
+  const gap = 8;
+  const top = point ? point.y - mh / 2 : (vh - mh) / 2;
+  const left = point ? point.x - mw / 2 : (vw - mw) / 2;
+  return {
+    top: Math.max(gap, Math.min(top, vh - mh - gap)),
+    left: Math.max(gap, Math.min(left, vw - mw - gap)),
+  };
+}
+
+/** Stack v0.5.39 (B2/B3): log one Diagnosis line for a long-press
+ * layout, but only when the geometry actually changed — the layout
+ * is recomputed at the end of every render(), so logging every time
+ * would flood the ring buffer while the sheet is open. */
+function logHeldSpotlightGeom(stage: string): void {
+  const menuEl = document.querySelector<HTMLElement>(".group-action-menu");
+  const r = heldSpotlightRect;
+  const key = r
+    ? `${stage}|${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)}x${Math.round(r.height)}|menu ${menuEl?.style.top ?? "?"},${menuEl?.style.left ?? "?"}`
+    : `${stage}|null`;
+  if (key === heldSpotlightLoggedGeom) return;
+  heldSpotlightLoggedGeom = key;
+  logDiag(`[muse-longpress] ${key}`);
+}
+
 /** Stack v0.5.38: the live message ROW for a message id — the whole
  * .group-msg node (avatar + sender name + bubble), not just the
  * bubble. The clone is the full row, so the held message reads as one
@@ -1128,42 +1233,33 @@ function spotlightHtmlForRow(row: HTMLElement): string {
  * viewport. Horizontally the menu hugs the row's own edge (left edge
  * for a row on the left half, right edge for a row on the right half),
  * clamped to 8 px margins. Runs synchronously at the end of render(),
- * so the menu never flashes at a stale spot. When neither side fits
- * (a very tall row), the roomier side wins, clamped into the
- * viewport. No-op when there is no menu or no valid row rect. */
+ * so the menu never flashes at a stale spot.
+ * Stack v0.5.39 (B2/B3): the placement math lives in the pure
+ * computeHeldMenuPlacement (intersection guard included); when there
+ * is NO row rect at all the menu goes near the long-press point (or
+ * viewport center) via computeHeldMenuFallbackPlacement — it must
+ * never sit at the CSS fallback top:8px; left:8px (SS1 Miller). */
 function positionHeldMenu(): void {
   const menuEl = document.querySelector<HTMLElement>(".group-action-menu");
-  if (!menuEl || !heldSpotlightRect) return;
-  const r = heldSpotlightRect;
+  if (!menuEl) return;
   const vw = window.innerWidth;
   const vh = window.innerHeight;
-  const gap = 8;
   const mw = menuEl.offsetWidth;
   const mh = menuEl.offsetHeight;
   if (mw === 0 || mh === 0) return;
-  const rowBottom = r.top + r.height;
-  const rowRight = r.left + r.width;
-  let top: number;
-  if (rowBottom + gap + mh <= vh - gap) {
-    top = rowBottom + gap;
-  } else if (r.top - gap - mh >= gap) {
-    top = r.top - gap - mh;
-  } else if (vh - (rowBottom + gap) >= r.top - gap) {
-    top = Math.min(rowBottom + gap, vh - mh - gap);
-  } else {
-    top = Math.max(gap, r.top - gap - mh);
+  if (!heldSpotlightRect) {
+    // Stack v0.5.39 (B2): no row rect — near the press point / center.
+    // (No logDiag here: positionHeldMenu runs at the end of every
+    // render(), and the change-gated logHeldSpotlightGeom in
+    // refreshHeldSpotlight already records this placement once.)
+    const placed = computeHeldMenuFallbackPlacement(mw, mh, vw, vh, heldMenuFallbackPoint);
+    menuEl.style.top = `${placed.top}px`;
+    menuEl.style.left = `${placed.left}px`;
+    return;
   }
-  top = Math.max(gap, Math.min(top, vh - mh - gap));
-  const rowCenter = r.left + r.width / 2;
-  let left: number;
-  if (rowCenter < vw / 2) {
-    left = r.left;
-  } else {
-    left = rowRight - mw;
-  }
-  left = Math.max(gap, Math.min(left, vw - mw - gap));
-  menuEl.style.top = `${top}px`;
-  menuEl.style.left = `${left}px`;
+  const placed = computeHeldMenuPlacement(heldSpotlightRect, mw, mh, vw, vh);
+  menuEl.style.top = `${placed.top}px`;
+  menuEl.style.left = `${placed.left}px`;
 }
 
 /** Stack v0.5.38: refresh the spotlight clone AND the floating menu
@@ -1171,11 +1267,16 @@ function positionHeldMenu(): void {
  * after restoreChatMessageScrollPositions(), and after openSheet's
  * rebuild. Only the clone/menu position is touched: never the
  * streaming fast path, never scroll logic. When the row is gone from
- * the DOM the sheet closes (the held message no longer exists); when
- * the rect is invalid the clone hides and the menu keeps the last
- * good rect, so the sheet keeps working (blur + menu only). The HTML
- * is kept so a later render can bring the clone back if the row
- * returns. */
+ * the DOM the sheet closes (the held message no longer exists).
+ * Stack v0.5.39 (B2): when the row is clipped by the viewport the
+ * rect is CLAMPED to the visible part (clone kept) instead of hiding
+ * the clone and stranding the menu; only a sliver hides the clone,
+ * and the menu then goes to the press point. (B3): after the clone
+ * mounts, its real content height (scrollHeight) is measured — if
+ * the content is taller than the box (SS3: file card clipped by
+ * overflow:hidden), the box GROWS to fit (capped to the viewport)
+ * before the menu is placed from it. Geometry changes are logged
+ * once via logHeldSpotlightGeom (see there). */
 function refreshHeldSpotlight(): void {
   const spotEl = document.querySelector<HTMLElement>(".group-action-sheet-spotlight");
   const menuEl = document.querySelector<HTMLElement>(".group-action-menu");
@@ -1199,21 +1300,38 @@ function refreshHeldSpotlight(): void {
     width: r.width,
     height: r.height,
   };
-  if (!isValidSpotlightRect(candidate)) {
-    // Keep the last good rect for the menu; hide only the clone.
+  const clamped = isValidSpotlightRect(candidate)
+    ? candidate
+    : clampSpotlightRectToViewport(candidate, window.innerWidth, window.innerHeight);
+  if (!clamped) {
+    // No usable visible part — hide only the clone; the menu goes to
+    // the press point (B2), never the 8,8 fallback.
     if (spotEl) spotEl.style.display = "none";
+    heldSpotlightRect = null;
     positionHeldMenu();
+    logHeldSpotlightGeom("refresh-no-rect");
     return;
   }
-  heldSpotlightRect = candidate;
+  heldSpotlightRect = clamped;
   if (spotEl) {
     spotEl.style.display = "";
-    spotEl.style.left = `${candidate.left}px`;
-    spotEl.style.top = `${candidate.top}px`;
-    spotEl.style.width = `${candidate.width}px`;
-    spotEl.style.height = `${candidate.height}px`;
+    spotEl.style.left = `${clamped.left}px`;
+    spotEl.style.top = `${clamped.top}px`;
+    spotEl.style.width = `${clamped.width}px`;
+    spotEl.style.height = `${clamped.height}px`;
+    const contentHeight = spotEl.scrollHeight;
+    if (contentHeight > clamped.height) {
+      const maxHeight = Math.max(20, window.innerHeight - clamped.top - 8);
+      const grown = Math.min(contentHeight, maxHeight);
+      if (grown > clamped.height) {
+        heldSpotlightRect = { left: clamped.left, top: clamped.top, width: clamped.width, height: grown };
+        spotEl.style.height = `${grown}px`;
+        logDiag(`[muse-longpress] spotlight grew height ${Math.round(clamped.height)} -> ${Math.round(grown)} (content ${contentHeight})`);
+      }
+    }
   }
   positionHeldMenu();
+  logHeldSpotlightGeom("refresh");
 }
 
 /** Stack v0.5.27 (V1/V4): a media attachment as the frontend needs it
@@ -14645,10 +14763,22 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           height: heldRect.height,
         };
         heldSpotlightHtml = spotlightHtmlForRow(liveRow);
-        heldSpotlightRect = isValidSpotlightRect(candidate) ? candidate : null;
+        // Stack v0.5.39 (B2): clamp instead of dropping — a row
+        // clipped by the viewport keeps its visible part as the clone
+        // (SS1: the old null here hid the clone AND stranded the menu
+        // at the 8,8 fallback). The refresh after the rebuild
+        // re-measures from the live row anyway.
+        const valid = isValidSpotlightRect(candidate);
+        heldSpotlightRect = valid
+          ? candidate
+          : clampSpotlightRectToViewport(candidate, window.innerWidth, window.innerHeight);
+        logDiag(
+          `[muse-longpress] open capture rect=${Math.round(candidate.left)},${Math.round(candidate.top)},${Math.round(candidate.width)}x${Math.round(candidate.height)} outcome=${valid ? "valid" : heldSpotlightRect ? "clamped" : "null"}`
+        );
       } else {
         heldSpotlightRect = null;
         heldSpotlightHtml = null;
+        logDiag("[muse-longpress] open capture: no live row");
       }
       // Stack v0.5.38: this rebuild is the opening render — the menu
       // + spotlight animate in here, and render() clears the flag so
@@ -14663,7 +14793,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     };
     bubble.addEventListener(
       "touchstart",
-      () => {
+      (e) => {
+        // Stack v0.5.39 (B2): remember the press point — if the row
+        // rect is gone when the sheet opens, the menu goes here.
+        const touch = e.touches[0];
+        if (touch) heldMenuFallbackPoint = { x: touch.clientX, y: touch.clientY };
         lpFired = false;
         if (lpTimer !== null) window.clearTimeout(lpTimer);
         lpTimer = window.setTimeout(() => {
@@ -14690,6 +14824,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
     bubble.addEventListener("contextmenu", (e) => {
       e.preventDefault();
+      // Stack v0.5.39 (B2): press point for the menu fallback (desktop).
+      heldMenuFallbackPoint = { x: e.clientX, y: e.clientY };
       openSheet();
     });
   });

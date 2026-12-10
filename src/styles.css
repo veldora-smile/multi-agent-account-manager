@@ -13250,12 +13250,15 @@ body.wx-col-resizing * {
   position: fixed;
   inset: 0;
   z-index: 70;
-  background: rgba(15, 23, 42, 0.45);
+  background: rgba(15, 23, 42, 0.60);
   /* Stack v0.5.36 (R21): same backdrop blur as the Chat mode popup —
      the chat behind blurs/dims on long-press, while the held message
-     (the spotlight clone, a child of this overlay) stays sharp. */
-  backdrop-filter: blur(8px);
-  -webkit-backdrop-filter: blur(8px);
+     (the spotlight clone, a child of this overlay) stays sharp.
+     Stack v0.5.39 (B1): blur 8px -> 16px + scrim 0.45 -> 0.60 —
+     phone test 13:45 WIB proved 8px too weak (background text still
+     readable); WA iPhone blurs much harder. */
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
 }
 /* Stack v0.5.38: the overlay fades in only on the opening render
    (the .animate-in class comes from renderGroupActionSheet) — render()
