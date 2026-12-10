@@ -1124,6 +1124,32 @@ function clampSpotlightRectToViewport(r: HeldSpotlightRect, vw: number, vh: numb
   return { left, top, width, height };
 }
 
+/** Stack v0.5.40 (L1): center a spotlight rect in the viewport when
+ * the row is clipped top/bottom — the 0.5.39 clamp keeps only the
+ * visible part as the clone (SS1), so a row near the bottom edge
+ * still sits half off-screen (phone test 2026-12-10 15:38 WIB: the
+ * "5 files" card's bottom rows were cut off). A rect that already
+ * fits fully is returned unchanged (0.5.39 behaviour kept); a
+ * clipped rect that fits the viewport is shifted vertically to the
+ * center; a rect taller than the viewport is pinned to top:8 (show
+ * its top). Left/width never change. Pure, so the Node geometry
+ * test reads it verbatim from this file. */
+function computeCenteredSpotlightRect(r: HeldSpotlightRect, vw: number, vh: number): HeldSpotlightRect | null {
+  if (
+    !Number.isFinite(r.left) ||
+    !Number.isFinite(r.top) ||
+    !Number.isFinite(r.width) ||
+    !Number.isFinite(r.height) ||
+    !Number.isFinite(vw) ||
+    !Number.isFinite(vh)
+  )
+    return null;
+  if (r.top >= 0 && r.top + r.height <= vh) return r;
+  if (r.height > vh - 16) return { left: r.left, top: 8, width: r.width, height: r.height };
+  const top = Math.max(8, Math.min((vh - r.height) / 2, vh - r.height - 8));
+  return { left: r.left, top, width: r.width, height: r.height };
+}
+
 /** Stack v0.5.39 (B3): does a placed menu rect intersect the held
  * row rect? Pure (see clampSpotlightRectToViewport). */
 function heldMenuIntersectsRow(top: number, left: number, mw: number, mh: number, r: HeldSpotlightRect): boolean {
@@ -1320,18 +1346,44 @@ function refreshHeldSpotlight(): void {
     spotEl.style.width = `${clamped.width}px`;
     spotEl.style.height = `${clamped.height}px`;
     const contentHeight = spotEl.scrollHeight;
-    if (contentHeight > clamped.height) {
-      const maxHeight = Math.max(20, window.innerHeight - clamped.top - 8);
-      const grown = Math.min(contentHeight, maxHeight);
-      if (grown > clamped.height) {
-        heldSpotlightRect = { left: clamped.left, top: clamped.top, width: clamped.width, height: grown };
-        spotEl.style.height = `${grown}px`;
-        logDiag(`[muse-longpress] spotlight grew height ${Math.round(clamped.height)} -> ${Math.round(grown)} (content ${contentHeight})`);
-      }
+    // Stack v0.5.40 (L1, follow-up): the final box height comes from
+    // the CONTENT capped to the viewport — NOT from the 0.5.39 grow
+    // cap (vh - clamped.top - 8). The old cap kept a bottom-clipped
+    // row short even after centering, so its lower rows stayed hidden
+    // behind overflow:hidden (proven 15:38 WIB: row 296 px at top
+    // 751, vh ~900 — clamp left ~149 px, grow cap ~141 px, so the
+    // centered box still showed only the top 149 px). Final height =
+    // full content, capped to vh - 16; the helper below centers the
+    // rect (and returns it unchanged when it already fits, so 0.5.39
+    // positions are identical in that case).
+    const maxHeight = Math.max(20, window.innerHeight - 16);
+    const finalHeight = Math.max(clamped.height, Math.min(contentHeight, maxHeight));
+    if (finalHeight > clamped.height) {
+      logDiag(`[muse-longpress] spotlight grew height ${Math.round(clamped.height)} -> ${Math.round(finalHeight)} (content ${contentHeight})`);
+    }
+    heldSpotlightRect = { left: clamped.left, top: clamped.top, width: clamped.width, height: finalHeight };
+  }
+  // Stack v0.5.40 (L1): a row clipped top/bottom is CENTERED in the
+  // viewport so the whole clone is on screen (phone test 2026-12-10
+  // 15:38 WIB: the "5 files" card's bottom rows were cut off). The
+  // menu is placed from the centered rect by positionHeldMenu below,
+  // with the B3 intersection guard unchanged. A rect that already
+  // fits is returned unchanged by the helper, so 0.5.39 positions
+  // are identical in that case.
+  const finalRect = heldSpotlightRect;
+  const centered = computeCenteredSpotlightRect(finalRect, window.innerWidth, window.innerHeight);
+  const centeredMoved = centered !== null && (centered.top !== finalRect.top || centered.left !== finalRect.left);
+  if (centered) {
+    heldSpotlightRect = centered;
+    if (spotEl) {
+      spotEl.style.left = `${centered.left}px`;
+      spotEl.style.top = `${centered.top}px`;
+      spotEl.style.width = `${centered.width}px`;
+      spotEl.style.height = `${centered.height}px`;
     }
   }
   positionHeldMenu();
-  logHeldSpotlightGeom("refresh");
+  logHeldSpotlightGeom(centeredMoved ? "refresh-centered" : "refresh");
 }
 
 /** Stack v0.5.27 (V1/V4): a media attachment as the frontend needs it
