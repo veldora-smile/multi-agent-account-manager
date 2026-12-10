@@ -11696,6 +11696,24 @@ body.wx-col-resizing * {
   border-radius: 12px;
 }
 
+/* Stack v0.5.36 (R22): the dashboard account list on mobile — the
+   300px cap showed only ~2 cards of 38, so scrolling 38 accounts was
+   tedious, and the scroll chained to the .inline-modal overlay (nested
+   scroll fighting the finger). On mobile the list flexes to fill the
+   modal card (86vh minus header/KPI/filters/footer) and its touch
+   scroll is self-contained (overscroll-behavior keeps the swipe in
+   the list instead of handing it to the overlay). Only the list
+   shrinks/scrolls; the other rows and the Close footer never shrink.
+   Desktop keeps the 300px cap. Data, filters and Switch untouched. */
+.wx-mobile .dashboard-modal-card .dash-table-wrap {
+  max-height: none;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+.wx-mobile .dashboard-modal-card > :not(.dash-table-wrap) {
+  flex-shrink: 0;
+}
+
 .dash-table {
   width: 100%;
   border-collapse: collapse;
