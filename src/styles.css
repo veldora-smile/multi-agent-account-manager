@@ -13250,21 +13250,40 @@ body.wx-col-resizing * {
   position: fixed;
   inset: 0;
   z-index: 70;
-  display: flex;
-  align-items: flex-end;
-  justify-content: center;
   background: rgba(15, 23, 42, 0.45);
   /* Stack v0.5.36 (R21): same backdrop blur as the Chat mode popup —
      the chat behind blurs/dims on long-press, while the held message
      (the spotlight clone, a child of this overlay) stays sharp. */
   backdrop-filter: blur(8px);
   -webkit-backdrop-filter: blur(8px);
+}
+/* Stack v0.5.38: the overlay fades in only on the opening render
+   (the .animate-in class comes from renderGroupActionSheet) — render()
+   rebuilds #app wholesale, so an unconditional animation would replay
+   on every later render and the backdrop would pulse. */
+.group-action-sheet-overlay.animate-in {
   animation: maam-fade-in 0.14s ease-out;
 }
+/* Stack v0.5.38: exit animation — the overlay fades out and the menu
+   + spotlight scale/fade out with it. Applied by
+   dismissGroupActionSheetAnimated; the sheet is removed 120 ms later.
+   The overlay keeps intercepting taps while closing, so a second tap
+   just re-arms the same (harmless) dismiss. */
+.group-action-sheet-overlay.group-action-sheet-closing {
+  animation: held-overlay-out 0.12s ease-in forwards;
+}
+.group-action-sheet-overlay.group-action-sheet-closing .group-action-menu,
+.group-action-sheet-overlay.group-action-sheet-closing .group-action-sheet-spotlight {
+  animation: held-out 0.12s ease-in forwards;
+}
 /* Stack v0.5.36 (R21): WA-iPhone spotlight — a static clone of the held
-   bubble at its original screen position, sharp above the blurred
+   row at its original screen position, sharp above the blurred
    backdrop. pointer-events:none so taps pass through to the overlay
-   (tap-outside closes the sheet). The clone never animates in. */
+   (tap-outside closes the sheet). Stack v0.5.38: the clone is the whole
+   .group-msg row now (avatar + name + bubble) — it must fill the
+   spotlight box exactly, so the row's max-width: 88% (relative to its
+   parent) is overridden here, and the row's own entry animation is
+   switched off like the bubble's. */
 .group-action-sheet-spotlight {
   position: absolute;
   z-index: 1;
@@ -13276,26 +13295,74 @@ body.wx-col-resizing * {
   overflow: hidden;
   max-width: 100vw;
 }
+.group-action-sheet-spotlight.animate-in {
+  animation: held-spotlight-in 0.15s ease-out;
+}
+.group-action-sheet-spotlight .group-msg {
+  animation: none;
+  max-width: 100%;
+}
 .group-action-sheet-spotlight .group-bubble {
   animation: none;
 }
-.group-action-sheet {
-  position: relative;
+/* Stack v0.5.38: WA-iPhone floating menu — replaces the bottom sheet
+   (.group-action-sheet, deleted: it covered the bottom-most message).
+   A compact menu floating next to the held row, positioned by
+   positionHeldMenu (inline top/left, set synchronously at the end of
+   render()). The 8 px top/left is only the fallback when no valid row
+   rect exists yet. */
+.group-action-menu {
+  position: absolute;
   z-index: 2;
-  width: 100%;
-  max-width: 520px;
-  padding: 8px 12px calc(12px + env(safe-area-inset-bottom, 0px));
+  top: 8px;
+  left: 8px;
+  min-width: 200px;
+  max-width: 260px;
+  padding: 6px;
   background: var(--list-bg, #ffffff);
-  border-radius: 20px 20px 0 0;
-  box-shadow: 0 -8px 32px rgba(15, 23, 42, 0.25);
-  animation: maam-modal-card-in 0.16s ease-out;
+  border-radius: 14px;
+  box-shadow: 0 8px 32px rgba(15, 23, 42, 0.25);
 }
-.group-action-sheet-grabber {
-  width: 40px;
-  height: 4px;
-  margin: 2px auto 8px;
-  border-radius: 999px;
-  background: var(--border-strong);
+.group-action-menu.animate-in {
+  animation: held-menu-in 0.15s ease-out;
+}
+@keyframes held-spotlight-in {
+  from {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+@keyframes held-menu-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+@keyframes held-out {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.96);
+  }
+}
+@keyframes held-overlay-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
 }
 .group-action-sheet-title {
   padding: 4px 8px 8px;

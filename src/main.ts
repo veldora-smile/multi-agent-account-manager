@@ -835,6 +835,25 @@ function findBestAvailableAccount(
   return candidates[0];
 }
 
+// Stack v0.5.38: dashboard order — most quota USED first (usage =
+// 100 - quotaPercent); accounts with no quota number go last, so the
+// most-drained accounts are always at the top of the cards/table.
+// (Different from findBestAvailableAccount above, which treats a
+// missing quota as 50 — the middle — when picking a fallback.)
+// Applies on top of the existing status/provider filters.
+function sortDashboardAccountsByUsage(accs: AccountRecord[]): AccountRecord[] {
+  return [...accs].sort((a, b) => {
+    const aHas = typeof a.quotaPercent === "number";
+    const bHas = typeof b.quotaPercent === "number";
+    if (aHas && !bHas) return -1;
+    if (!aHas && bHas) return 1;
+    if (!aHas && !bHas) return 0;
+    const usageA = 100 - (a.quotaPercent as number);
+    const usageB = 100 - (b.quotaPercent as number);
+    return usageB - usageA;
+  });
+}
+
 interface GlobalSearchHit {
   kind: "group" | "direct";
   groupId?: string;
@@ -995,8 +1014,9 @@ const syncingMsgIds = new Set<string>();
  * syncingMsgIds, so a double-tap cannot fire two retries. */
 const retryingMsgIds = new Set<string>();
 
-/** Stack v0.5.26 (W4/D1): Telegram-style long-press action sheet for one
- * group message. Null when closed. Rendered next to renderModal. */
+/** Stack v0.5.38: WA-iPhone-style long-press floating menu for one
+ * group message (was a Telegram-style bottom sheet until v0.5.37).
+ * Null when closed. Rendered next to renderModal. */
 let groupActionSheet: {
   msgId: string;
   senderName: string;
@@ -1016,18 +1036,48 @@ let groupActionSheet: {
 type HeldSpotlightRect = { left: number; top: number; width: number; height: number };
 let heldSpotlightRect: HeldSpotlightRect | null = null;
 let heldSpotlightHtml: string | null = null;
+/** Stack v0.5.38: the floating menu + spotlight animate in ONLY on the
+ * render that opens the sheet. render() rebuilds #app wholesale, so a
+ * plain CSS entry animation would replay on every later render (a new
+ * message, a streaming tick) and the menu would keep sliding in.
+ * openSheet sets this before its rebuild; render() clears it after
+ * refreshHeldSpotlight(). */
+let heldMenuAnimateIn = false;
+
 function closeGroupActionSheet(): void {
   groupActionSheet = null;
   heldSpotlightRect = null;
   heldSpotlightHtml = null;
+  heldMenuAnimateIn = false;
+}
+
+/** Stack v0.5.38: dismiss with the exit animation (tap-outside /
+ * Cancel only) — the overlay gets .group-action-sheet-closing and is
+ * removed after the 120 ms fade/scale-out, so the menu does not just
+ * vanish. Action buttons close instantly instead: their action runs
+ * right away and provides its own feedback. */
+function dismissGroupActionSheetAnimated(): void {
+  const overlay = document.querySelector<HTMLElement>("#group-action-sheet-overlay");
+  if (!overlay) {
+    closeGroupActionSheet();
+    render();
+    return;
+  }
+  overlay.classList.add("group-action-sheet-closing");
+  window.setTimeout(() => {
+    closeGroupActionSheet();
+    render();
+  }, 120);
 }
 
 /** Stack v0.5.37 (U4a): a spotlight rect is only trusted when it looks
- * like a real bubble — wide enough to hold text, and fully inside the
- * viewport. Anything else means the node was detached mid-hold (the
+ * like a real message row — wide enough to hold text, and fully inside
+ * the viewport. Anything else means the node was detached mid-hold (the
  * wholesale re-render vs the 500 ms long-press timer) and the sheet
  * must render WITHOUT the spotlight (blur only) rather than with a
- * squeezed clone. */
+ * squeezed clone. Stack v0.5.38: the rect is the whole .group-msg row
+ * now (avatar + name + bubble), so it is wider than the old
+ * bubble-only rect — the 80 px floor still holds. */
 function isValidSpotlightRect(r: HeldSpotlightRect): boolean {
   return (
     Number.isFinite(r.left) &&
@@ -1043,25 +1093,25 @@ function isValidSpotlightRect(r: HeldSpotlightRect): boolean {
   );
 }
 
-/** Stack v0.5.37 (U4a/U4c): the live bubble for a message id — the
- * node currently in the DOM, not the one captured when the sheet
- * opened (render() rebuilds #app wholesale, so that node is usually
- * detached by now). Null when the message is gone from the DOM. */
-function liveHeldBubble(msgId: string): HTMLElement | null {
+/** Stack v0.5.38: the live message ROW for a message id — the whole
+ * .group-msg node (avatar + sender name + bubble), not just the
+ * bubble. The clone is the full row, so the held message reads as one
+ * unit (WA iPhone). Null when the message is gone from the DOM. */
+function liveHeldRow(msgId: string): HTMLElement | null {
   const row = document.querySelector<HTMLElement>(
     `.group-msg[data-msg-id="${CSS.escape(msgId)}"]`
   );
-  const bubble = row?.querySelector<HTMLElement>(".group-bubble") ?? null;
-  return bubble && bubble.isConnected ? bubble : null;
+  return row && row.isConnected ? row : null;
 }
 
-/** Stack v0.5.37 (U4d): sanitized clone HTML for the spotlight. Ids
- * are stripped so the clone never duplicates an id in the live DOM.
- * A playing <video> is neutered (src/autoplay/sources removed) so
- * the clone never restarts at 0:00 or decodes twice — a plain
- * <video> with no src keeps its box and poster, if any. */
-function spotlightHtmlForBubble(bubble: HTMLElement): string {
-  const clone = bubble.cloneNode(true) as HTMLElement;
+/** Stack v0.5.38: sanitized clone HTML for the spotlight — the whole
+ * row this time (see liveHeldRow). Ids are stripped so the clone never
+ * duplicates an id in the live DOM. A playing <video> is neutered
+ * (src/autoplay/sources removed) so the clone never restarts at 0:00
+ * or decodes twice — a plain <video> with no src keeps its box and
+ * poster, if any. */
+function spotlightHtmlForRow(row: HTMLElement): string {
+  const clone = row.cloneNode(true) as HTMLElement;
   clone.querySelectorAll("video").forEach((v) => {
     v.removeAttribute("src");
     v.removeAttribute("autoplay");
@@ -1070,27 +1120,79 @@ function spotlightHtmlForBubble(bubble: HTMLElement): string {
   return clone.outerHTML.replace(/\sid="[^"]*"/g, "").replace(/\sid='[^']*'/g, "");
 }
 
-/** Stack v0.5.37 (U4c): refresh the spotlight clone from the live
- * bubble after a re-render — called at the end of render(), after
- * restoreChatMessageScrollPositions(), and after openSheet's
- * rebuild. Only the clone's position/visibility is touched: never
- * the streaming fast path, never scroll logic. When the bubble is
- * gone or out of the viewport the clone hides and the sheet keeps
- * working (blur only); the HTML is kept so a later render can bring
- * the clone back if the bubble returns. */
+/** Stack v0.5.38: position the floating action menu next to the held
+ * row — above the row when the row sits low (the proven 0.5.37
+ * failure: a bottom sheet covering the bottom-most message), below
+ * it when the row sits high. The held row is NEVER covered: the menu
+ * edge stops 8 px clear of the row, and the menu is clamped into the
+ * viewport. Horizontally the menu hugs the row's own edge (left edge
+ * for a row on the left half, right edge for a row on the right half),
+ * clamped to 8 px margins. Runs synchronously at the end of render(),
+ * so the menu never flashes at a stale spot. When neither side fits
+ * (a very tall row), the roomier side wins, clamped into the
+ * viewport. No-op when there is no menu or no valid row rect. */
+function positionHeldMenu(): void {
+  const menuEl = document.querySelector<HTMLElement>(".group-action-menu");
+  if (!menuEl || !heldSpotlightRect) return;
+  const r = heldSpotlightRect;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const gap = 8;
+  const mw = menuEl.offsetWidth;
+  const mh = menuEl.offsetHeight;
+  if (mw === 0 || mh === 0) return;
+  const rowBottom = r.top + r.height;
+  const rowRight = r.left + r.width;
+  let top: number;
+  if (rowBottom + gap + mh <= vh - gap) {
+    top = rowBottom + gap;
+  } else if (r.top - gap - mh >= gap) {
+    top = r.top - gap - mh;
+  } else if (vh - (rowBottom + gap) >= r.top - gap) {
+    top = Math.min(rowBottom + gap, vh - mh - gap);
+  } else {
+    top = Math.max(gap, r.top - gap - mh);
+  }
+  top = Math.max(gap, Math.min(top, vh - mh - gap));
+  const rowCenter = r.left + r.width / 2;
+  let left: number;
+  if (rowCenter < vw / 2) {
+    left = r.left;
+  } else {
+    left = rowRight - mw;
+  }
+  left = Math.max(gap, Math.min(left, vw - mw - gap));
+  menuEl.style.top = `${top}px`;
+  menuEl.style.left = `${left}px`;
+}
+
+/** Stack v0.5.38: refresh the spotlight clone AND the floating menu
+ * from the live row after a re-render — called at the end of render(),
+ * after restoreChatMessageScrollPositions(), and after openSheet's
+ * rebuild. Only the clone/menu position is touched: never the
+ * streaming fast path, never scroll logic. When the row is gone from
+ * the DOM the sheet closes (the held message no longer exists); when
+ * the rect is invalid the clone hides and the menu keeps the last
+ * good rect, so the sheet keeps working (blur + menu only). The HTML
+ * is kept so a later render can bring the clone back if the row
+ * returns. */
 function refreshHeldSpotlight(): void {
   const spotEl = document.querySelector<HTMLElement>(".group-action-sheet-spotlight");
+  const menuEl = document.querySelector<HTMLElement>(".group-action-menu");
   if (!groupActionSheet || !heldSpotlightHtml) {
     if (spotEl) spotEl.style.display = "none";
+    if (menuEl) menuEl.style.display = "none";
     return;
   }
-  const bubble = liveHeldBubble(groupActionSheet.msgId);
-  if (!bubble) {
-    heldSpotlightRect = null;
-    if (spotEl) spotEl.style.display = "none";
+  const row = liveHeldRow(groupActionSheet.msgId);
+  if (!row) {
+    // Stack v0.5.38: the held message left the DOM (deleted/trimmed)
+    // — close the sheet instead of floating a menu over nothing.
+    closeGroupActionSheet();
+    render();
     return;
   }
-  const r = bubble.getBoundingClientRect();
+  const r = row.getBoundingClientRect();
   const candidate: HeldSpotlightRect = {
     left: r.left,
     top: r.top,
@@ -1098,8 +1200,9 @@ function refreshHeldSpotlight(): void {
     height: r.height,
   };
   if (!isValidSpotlightRect(candidate)) {
-    heldSpotlightRect = null;
+    // Keep the last good rect for the menu; hide only the clone.
     if (spotEl) spotEl.style.display = "none";
+    positionHeldMenu();
     return;
   }
   heldSpotlightRect = candidate;
@@ -1110,6 +1213,7 @@ function refreshHeldSpotlight(): void {
     spotEl.style.width = `${candidate.width}px`;
     spotEl.style.height = `${candidate.height}px`;
   }
+  positionHeldMenu();
 }
 
 /** Stack v0.5.27 (V1/V4): a media attachment as the frontend needs it
@@ -6674,10 +6778,15 @@ function renderSharePickModal(state: ManagerSnapshot): string {
     </div>`;
 }
 
-/** Stack v0.5.26 (W4/D1): Telegram-style long-press action sheet for one
- * group message. All buttons are 44 px with labels; nothing overlays
- * media. Actions reuse the existing data-attribute handlers via the
- * sheet-action binding in bindEvents. */
+/** Stack v0.5.38: WA-iPhone-style long-press floating menu for one
+ * group message. The bottom sheet is gone (it covered the bottom-most
+ * message, proven 2026-12-10 11:42–11:43) — the menu floats next to
+ * the held row instead (positionHeldMenu: above it when the row sits
+ * low, below it when it sits high; never covering it). Same actions
+ * as before, reusing the existing data-attribute handlers via the
+ * sheet-action binding in bindEvents. The menu has no inline top/left:
+ * positionHeldMenu sets them synchronously at the end of render(),
+ * before paint. */
 function renderGroupActionSheet(): string {
   const sheet = groupActionSheet;
   if (!sheet) return "";
@@ -6686,21 +6795,23 @@ function renderGroupActionSheet(): string {
         <span class="group-action-sheet-icon" aria-hidden="true">${icon}</span>
         <span>${escapeHtml(label)}</span>
       </button>`;
-  // Stack v0.5.36 (R21): WA-iPhone spotlight — the held bubble, rendered
-  // sharp above the blurred backdrop at its original screen position.
-  // The overlay's backdrop-filter blurs only what is BEHIND the overlay;
-  // this clone is a child of the overlay, so it stays sharp. It is
-  // pointer-events:none, so a tap on it passes through to the overlay
-  // (tap-outside closes the sheet, same as before).
+  // Stack v0.5.36 (R21): WA-iPhone spotlight — the held ROW (avatar +
+  // name + bubble), rendered sharp above the blurred backdrop at its
+  // original screen position. The overlay's backdrop-filter blurs only
+  // what is BEHIND the overlay; this clone is a child of the overlay,
+  // so it stays sharp. It is pointer-events:none, so a tap on it
+  // passes through to the overlay (tap-outside closes the sheet, same
+  // as before). The animate-in class runs only on the opening render
+  // (heldMenuAnimateIn), never on later re-renders.
+  const animateClass = heldMenuAnimateIn ? " animate-in" : "";
   const spotlight =
     heldSpotlightRect && heldSpotlightHtml
-      ? `<div class="group-action-sheet-spotlight" style="left:${heldSpotlightRect.left}px;top:${heldSpotlightRect.top}px;width:${heldSpotlightRect.width}px;height:${heldSpotlightRect.height}px;" aria-hidden="true">${heldSpotlightHtml}</div>`
+      ? `<div class="group-action-sheet-spotlight${animateClass}" style="left:${heldSpotlightRect.left}px;top:${heldSpotlightRect.top}px;width:${heldSpotlightRect.width}px;height:${heldSpotlightRect.height}px;" aria-hidden="true">${heldSpotlightHtml}</div>`
       : "";
   return `
-    <div class="group-action-sheet-overlay" id="group-action-sheet-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("消息操作")}">
+    <div class="group-action-sheet-overlay${animateClass}" id="group-action-sheet-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("消息操作")}">
       ${spotlight}
-      <div class="group-action-sheet" role="menu">
-        <div class="group-action-sheet-grabber" aria-hidden="true"></div>
+      <div class="group-action-menu${animateClass}" role="menu">
         <div class="group-action-sheet-title">${escapeHtml(sheet.senderName)}</div>
         ${sheet.canReply ? item("reply", ICON_REPLY, t("回复")) : ""}
         ${sheet.hasText ? item("copy", ICON_COPY, t("复制")) : ""}
@@ -8369,24 +8480,30 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       }
     }
 
-    const filteredAccs = allAccs.filter((a) => {
-      if (dModal.providerFilter !== "all" && a.providerId !== dModal.providerFilter) {
-        return false;
-      }
-      const pres = resolveAccountPresence(state, a);
-      const err = findAccountPageError(state, a);
-      const ck = formatCookieExpiry(a);
-      const hasIssue =
-        a.authState !== "authenticated" ||
-        Boolean(err) ||
-        pres.state === "limited" ||
-        (ck && (ck.tone === "critical" || ck.tone === "expired"));
-      if (dModal.statusFilter === "alerts") return Boolean(hasIssue);
-      if (dModal.statusFilter === "available") {
-        return a.authState === "authenticated" && !err && pres.state !== "limited";
-      }
-      return true;
-    });
+    // Stack v0.5.38: dashboard is ordered by most quota used first
+    // (sortDashboardAccountsByUsage) — the filter below only narrows,
+    // the sort orders. Applies to the phone cards and the desktop
+    // table alike (both render this same list).
+    const filteredAccs = sortDashboardAccountsByUsage(
+      allAccs.filter((a) => {
+        if (dModal.providerFilter !== "all" && a.providerId !== dModal.providerFilter) {
+          return false;
+        }
+        const pres = resolveAccountPresence(state, a);
+        const err = findAccountPageError(state, a);
+        const ck = formatCookieExpiry(a);
+        const hasIssue =
+          a.authState !== "authenticated" ||
+          Boolean(err) ||
+          pres.state === "limited" ||
+          (ck && (ck.tone === "critical" || ck.tone === "expired"));
+        if (dModal.statusFilter === "alerts") return Boolean(hasIssue);
+        if (dModal.statusFilter === "available") {
+          return a.authState === "authenticated" && !err && pres.state !== "limited";
+        }
+        return true;
+      })
+    );
 
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
@@ -13082,10 +13199,14 @@ function render(): void {
   }
   restoreChatMessageScrollPositions();
   // Stack v0.5.37 (U4c): refresh the long-press spotlight clone from
-  // the live bubble — the rebuild above replaced the node the sheet
+  // the live row — the rebuild above replaced the node the sheet
   // captured, and new messages may have scrolled it away. Only the
-  // clone's position/visibility is touched here.
+  // clone/menu position is touched here.
   refreshHeldSpotlight();
+  // Stack v0.5.38: the opening render just consumed the animate-in
+  // flag (the menu/spotlight animated in) — clear it so later
+  // re-renders do not replay the animation.
+  heldMenuAnimateIn = false;
   shouldAnimateModal = false;
   if (
     activeQuotaHoverKey &&
@@ -14501,32 +14622,38 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             }
           : null,
       };
-      // Stack v0.5.37 (U4a/U4b): capture the held bubble for the
-      // spotlight clone — but re-query the LIVE node by msgId first:
-      // the closure's `bubble` may already be detached (a wholesale
-      // re-render lands ~every 450 ms while streaming, the long-press
-      // timer fires at 500 ms), and a detached node's rect is 0 or
-      // stale — that is what squeezed the clone into the 41 px-wide
-      // full-height strip in screenshot 09:30. The rect is validated
-      // before it is trusted; a bad rect renders the sheet WITHOUT
-      // the spotlight (blur only, still fully working). The clone is
+      // Stack v0.5.38: capture the held ROW for the spotlight clone —
+      // the whole .group-msg (avatar + name + bubble), not just the
+      // bubble. Re-query the LIVE node by msgId first: the closure's
+      // `bubble` may already be detached (a wholesale re-render lands
+      // ~every 450 ms while streaming, the long-press timer fires at
+      // 500 ms), and a detached node's rect is 0 or stale — that is
+      // what squeezed the clone into the 41 px-wide full-height strip
+      // in screenshot 09:30. The rect is validated before it is
+      // trusted; a bad rect renders the sheet WITHOUT the spotlight
+      // (blur + menu only, still fully working). The clone is
       // pointer-events:none, so it cannot intercept taps. The rect is
       // re-captured from the freshly rendered node below.
-      const liveBubble = liveHeldBubble(msgId) ?? bubble;
-      if (liveBubble.isConnected) {
-        const heldRect = liveBubble.getBoundingClientRect();
+      const liveRow =
+        liveHeldRow(msgId) ?? (bubble.closest(".group-msg") as HTMLElement | null);
+      if (liveRow && liveRow.isConnected) {
+        const heldRect = liveRow.getBoundingClientRect();
         const candidate: HeldSpotlightRect = {
           left: heldRect.left,
           top: heldRect.top,
           width: heldRect.width,
           height: heldRect.height,
         };
-        heldSpotlightHtml = spotlightHtmlForBubble(liveBubble);
+        heldSpotlightHtml = spotlightHtmlForRow(liveRow);
         heldSpotlightRect = isValidSpotlightRect(candidate) ? candidate : null;
       } else {
         heldSpotlightRect = null;
         heldSpotlightHtml = null;
       }
+      // Stack v0.5.38: this rebuild is the opening render — the menu
+      // + spotlight animate in here, and render() clears the flag so
+      // later re-renders do not replay the animation.
+      heldMenuAnimateIn = true;
       rerenderPreservingScroll();
       // Stack v0.5.37 (U4a): re-capture the rect from the node the
       // rebuild just created — the pre-render rect is only as good as
@@ -14573,13 +14700,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   // syncGroupMessageById above, pin appends to shared context).
   document.querySelector("#group-action-sheet-overlay")?.addEventListener("click", (e) => {
     if ((e.target as HTMLElement).id === "group-action-sheet-overlay") {
-      closeGroupActionSheet();
-      render();
+      // Stack v0.5.38: tap-outside dismisses with the exit animation.
+      dismissGroupActionSheetAnimated();
     }
   });
   document.querySelector("#group-action-sheet-cancel-btn")?.addEventListener("click", () => {
-    closeGroupActionSheet();
-    render();
+    // Stack v0.5.38: Cancel dismisses with the exit animation.
+    dismissGroupActionSheetAnimated();
   });
   document.querySelectorAll<HTMLButtonElement>("[data-sheet-action]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -20748,8 +20875,8 @@ function handleAndroidBackPress(): "handled" | "exit" {
   // Stack v0.5.26 (W4/D1+D4): back closes the long-press sheet / the
   // media lightbox before anything else below them.
   if (groupActionSheet) {
-    closeGroupActionSheet();
-    render();
+    // Stack v0.5.38: back dismisses with the exit animation.
+    dismissGroupActionSheetAnimated();
     return "handled";
   }
   if (mediaLightbox) {
