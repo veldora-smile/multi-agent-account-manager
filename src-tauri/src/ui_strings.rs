@@ -586,4 +586,11 @@ static TABLE: &[(&str, &str, &str)] = &[
     ("CLI 程序可运行：{}", "CLI program runs: {}", "Program CLI bisa jalan: {}"),
     ("导入的 CLI 成员会在桌面端执行任意命令：{}", "Imported CLI members run arbitrary commands on desktop: {}", "Anggota CLI hasil impor menjalankan perintah arbitrer di desktop: {}"),
     ("导入的外部成员配置无效，已跳过：{}", "Invalid imported external member skipped: {}", "Konfigurasi anggota eksternal impor tidak valid, dilewati: {}"),
+    // Stack v0.5.45 (B3/B10): context-length provider error, model-change
+    // re-check notice, preview file errors. Displayed text is id/en;
+    // the zh column is the lookup key (existing table convention).
+    ("上下文超过模型上限 (HTTP {}) — 请在 Configure 中调低该成员的上下文预算后重试", "Context exceeds the model limit (HTTP {}) — lower this member's context budget in Configure, then retry", "Konteks melebihi batas model (HTTP {}) — turunkan anggaran konteks anggota ini di Configure, lalu coba lagi"),
+    ("模型已更换 — 请重新检查该成员的图片开关与上下文预算", "Model changed — re-check this member's image toggle and context budget", "Model diganti — cek ulang toggle gambar dan anggaran konteks anggota ini"),
+    ("媒体文件不存在或已被清除", "Media file not found or already cleared", "File media tidak ditemukan atau sudah dihapus"),
+    ("媒体文件名无效", "Invalid media file name", "Nama file media tidak valid"),
 ];

@@ -582,13 +582,16 @@ pub async fn open_media_file(
   app: &AppHandle,
   file_name: &str,
   mime_type: &str,
+  // Stack v0.5.45 (B10): true wraps the view intent in the
+  // Android app chooser ("Open with...").
+  chooser: bool,
 ) -> Result<MediaActionResult, String> {
   let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
   bridge
     .0
     .run_mobile_plugin_async(
       "openMediaFile",
-      serde_json::json!({ "fileName": file_name, "mimeType": mime_type }),
+      serde_json::json!({ "fileName": file_name, "mimeType": mime_type, "chooser": chooser }),
     )
     .await
     .map_err(|e| e.to_string())

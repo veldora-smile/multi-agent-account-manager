@@ -1917,6 +1917,8 @@ async fn upsert_external_agent(
   workdir: Option<String>,
   supports_images: bool,
   clear_api_key: bool,
+  // Stack v0.5.45 (B3): optional; absent keeps the stored budget.
+  context_budget_chars: Option<usize>,
 ) -> Result<UpsertExternalAgentResult, String> {
   if webview.label() != "manager" {
     return Err("This action is only available from the account manager page".to_string());
@@ -1934,6 +1936,7 @@ async fn upsert_external_agent(
       workdir,
       supports_images,
       clear_api_key,
+      context_budget_chars,
     )
     .await
 }
@@ -2352,10 +2355,15 @@ async fn open_media_file(
   app: AppHandle,
   file_name: String,
   mime_type: String,
+  // Stack v0.5.45 (B10): true = "Open with..." chooser (Android
+  // Intent.createChooser) instead of the default app. Absent or
+  // false keeps the exact old behaviour. Desktop has no chooser:
+  // the file opens with the system default app either way.
+  chooser: Option<bool>,
 ) -> Result<MediaActionResult, String> {
   #[cfg(mobile)]
   {
-    platform::mobile::open_media_file(&app, &file_name, &mime_type)
+    platform::mobile::open_media_file(&app, &file_name, &mime_type, chooser.unwrap_or(false))
       .await
       .map(|r| MediaActionResult {
         ok: r.ok,
@@ -2364,9 +2372,164 @@ async fn open_media_file(
   }
   #[cfg(not(mobile))]
   {
-    let _ = mime_type;
+    let _ = (mime_type, chooser);
     Ok(open_media_file_desktop(&app, &file_name))
   }
+}
+
+/// Stack v0.5.45 (B10): in-app file preview read. Stat plus a
+/// bounded head read plus content sniff for a file already in the
+/// local media dir; text returns the decoded head (256 KB cap),
+/// PDF returns base64 bytes only at or under the 20 MB cap, every
+/// other kind returns info only. The cache write and read paths
+/// that already work are untouched: this only reads.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaPreviewResult {
+  pub ok: bool,
+  #[serde(default)]
+  pub message: String,
+  pub file_name: String,
+  pub size_bytes: u64,
+  /// Sniffed from content, never the extension alone.
+  pub mime_type: String,
+  /// "empty" | "text" | "pdf" | "image" | "binary"
+  pub kind: String,
+  pub is_text: bool,
+  /// "utf-8" | "utf-8-lossy" | "utf-16le" | "utf-16be" | ""
+  pub encoding: String,
+  /// Decoded text head when kind is text, else null.
+  pub text: Option<String>,
+  /// True when the file is longer than the returned head or bytes.
+  pub truncated: bool,
+  /// Base64 file bytes for PDF at or under the cap, else null.
+  pub bytes_base64: Option<String>,
+  /// True when kind is pdf but the file exceeds the byte cap:
+  /// show info plus Open-with, do not try to render.
+  pub too_large_for_bytes: bool,
+}
+
+fn media_preview_error(file_name: &str, message: String) -> MediaPreviewResult {
+  MediaPreviewResult {
+    ok: false,
+    message,
+    file_name: file_name.to_string(),
+    size_bytes: 0,
+    mime_type: "application/octet-stream".to_string(),
+    kind: "binary".to_string(),
+    is_text: false,
+    encoding: String::new(),
+    text: None,
+    truncated: false,
+    bytes_base64: None,
+    too_large_for_bytes: false,
+  }
+}
+
+/// Stack v0.5.45 (B10): resolve a bare cache file name inside the
+/// media dir for preview. Stricter than the desktop open path: any
+/// separator or dot segment is refused outright (the frontend only
+/// ever sends the bare cache_file name), and the canonicalized
+/// file must sit directly inside the canonicalized media dir, so a
+/// symlink cannot escape it.
+fn resolve_media_preview_file(
+  app: &AppHandle,
+  file_name: &str,
+) -> Result<std::path::PathBuf, String> {
+  let name = file_name.trim();
+  if name.is_empty()
+    || name == "."
+    || name == ".."
+    || name.contains('/')
+    || name.contains('\\')
+    || name.contains('\0')
+  {
+    return Err(crate::ui_strings::tr("媒体文件名无效"));
+  }
+  let dir = media_dir(app)?;
+  let path = dir.join(name);
+  let canon_dir = dir
+    .canonicalize()
+    .map_err(|_| crate::ui_strings::tr("媒体文件不存在或已被清除"))?;
+  let canon_path = path
+    .canonicalize()
+    .map_err(|_| crate::ui_strings::tr("媒体文件不存在或已被清除"))?;
+  if canon_path.parent() != Some(canon_dir.as_path()) || !canon_path.is_file() {
+    return Err(crate::ui_strings::tr("媒体文件名无效"));
+  }
+  Ok(canon_path)
+}
+
+#[tauri::command]
+async fn read_media_preview(
+  app: AppHandle,
+  file_name: String,
+  // Optional smaller byte cap from the frontend; clamped to the
+  // hard caps, never above them.
+  max_bytes: Option<usize>,
+) -> Result<MediaPreviewResult, String> {
+  use base64::Engine as _;
+  use std::io::Read as _;
+  let path = match resolve_media_preview_file(&app, &file_name) {
+    Ok(path) => path,
+    Err(message) => return Ok(media_preview_error(&file_name, message)),
+  };
+  let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+  let head_cap = crate::storage::MEDIA_PREVIEW_TEXT_HEAD_BYTES;
+  let mut head: Vec<u8> = Vec::new();
+  match std::fs::File::open(&path) {
+    Ok(file) => {
+      let _ = file.take(head_cap as u64).read_to_end(&mut head);
+    }
+    Err(_) => {
+      return Ok(media_preview_error(
+        &file_name,
+        crate::ui_strings::tr("媒体文件不存在或已被清除"),
+      ));
+    }
+  }
+  let (kind, mime_type, encoding, is_text) =
+    crate::storage::sniff_media_preview(&head, size_bytes);
+  let mut result = MediaPreviewResult {
+    ok: true,
+    message: String::new(),
+    file_name: file_name.clone(),
+    size_bytes,
+    mime_type: mime_type.to_string(),
+    kind: kind.to_string(),
+    is_text,
+    encoding: encoding.to_string(),
+    text: None,
+    truncated: size_bytes > head.len() as u64,
+    bytes_base64: None,
+    too_large_for_bytes: false,
+  };
+  if is_text {
+    result.text = Some(crate::storage::decode_media_preview_text(&head, encoding));
+    return Ok(result);
+  }
+  if kind == "pdf" {
+    let cap = (max_bytes.unwrap_or(usize::MAX) as u64)
+      .min(crate::storage::MEDIA_PREVIEW_PDF_MAX_BYTES);
+    if size_bytes <= cap {
+      // Bounded by the cap check above; read at most cap bytes.
+      let mut bytes: Vec<u8> = Vec::new();
+      if let Ok(file) = std::fs::File::open(&path) {
+        let _ = file.take(cap).read_to_end(&mut bytes);
+      }
+      if bytes.len() as u64 == size_bytes {
+        result.bytes_base64 =
+          Some(base64::engine::general_purpose::STANDARD.encode(&bytes));
+        result.truncated = false;
+      } else {
+        result.too_large_for_bytes = true;
+      }
+    } else {
+      result.too_large_for_bytes = true;
+      result.truncated = true;
+    }
+  }
+  Ok(result)
 }
 
 #[tauri::command]
@@ -2894,6 +3057,7 @@ pub fn run() {
       share_media_file,
       save_media_file,
       open_media_file,
+      read_media_preview,
       share_text_file,
       materialize_media_attachment,
       repair_media_attachment,

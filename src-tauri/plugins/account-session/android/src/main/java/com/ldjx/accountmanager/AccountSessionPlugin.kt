@@ -172,6 +172,9 @@ class MediaFileArgs {
     var fileName: String = ""
     var mimeType: String = ""
     var displayName: String? = null
+    // Stack v0.5.45 (B10): openMediaFile only; true shows the
+    // Android "Open with..." app chooser.
+    var chooser: Boolean = false
 }
 
 @InvokeArg
@@ -1139,7 +1142,22 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                     invoke.resolve(ret)
                     return@runOnUiThread
                 }
-                activity.startActivity(intent)
+                if (args.chooser) {
+                    // Stack v0.5.45 (B10): "Open with..." — the same
+                    // view intent inside createChooser, so the user
+                    // picks the app even when a default exists. The
+                    // grant flag rides the chooser too, and the
+                    // no-app fallback above is unchanged.
+                    val chooser = Intent.createChooser(
+                        intent,
+                        AccountSessionLanguage.text3("打开方式", "Open with", "Buka dengan"),
+                    ).apply {
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    activity.startActivity(chooser)
+                } else {
+                    activity.startActivity(intent)
+                }
                 val ret = JSObject().apply {
                     put("ok", true)
                     put("message", "")

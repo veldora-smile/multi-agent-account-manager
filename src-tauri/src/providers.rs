@@ -354,6 +354,24 @@ pub fn sync_custom_providers(records: &[crate::storage::CustomProviderRecord]) {
   }
 }
 
+/// Stack v0.5.45 (B3): the ONE human provider label for identity
+/// lines, rosters, window titles and notifications. External
+/// members have no ProviderSpec (resolve_provider returns None for
+/// api/cli), so the old scattered fallbacks printed the raw id
+/// ("api" / "cli") or a hardcoded non-localized label. API/CLI are
+/// the same word in id/en, so no locale table entry is needed.
+pub fn provider_label(id: &ProviderId) -> String {
+  if id.is_api() {
+    return "API".to_string();
+  }
+  if id.is_cli() {
+    return "CLI".to_string();
+  }
+  resolve_provider(id)
+    .map(|spec| spec.info.short_name)
+    .unwrap_or_else(|| id.as_str().to_string())
+}
+
 pub fn resolve_provider(id: &ProviderId) -> Option<ProviderSpec> {
   if id.is_builtin() {
     return builtin_provider_specs()

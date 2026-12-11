@@ -24,9 +24,26 @@ static LOG: Mutex<VecDeque<String>> = Mutex::new(VecDeque::new());
 static THROTTLED: std::sync::LazyLock<Mutex<HashMap<String, (String, u64)>>> =
   std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
+/// Stack v0.5.45 (fix NUL): strip NUL and other control characters
+/// (except newline and tab) from a diagnostic line before it is
+/// stored or mirrored. A SELinux context string logged from the
+/// media cache path carried a trailing NUL byte, which made the
+/// exported Diagnosis log itself a binary file: attaching it back
+/// to a member was refused as binary, and text tools choked on it.
+/// Sanitizing here covers every present and future log source in
+/// one place. Pure so the harness can test it.
+pub fn sanitize_diag_line(line: &str) -> String {
+  line
+    .chars()
+    .filter(|c| *c == '\n' || *c == '\t' || !c.is_control())
+    .collect()
+}
+
 /// Append one diagnostic line. The line is stored as
 /// `<unix_ms>|<text>`; the frontend renders the timestamp as a time.
 pub fn diag_log(line: &str) {
+  let clean = sanitize_diag_line(line);
+  let line = clean.as_str();
   eprintln!("{line}");
   let now = std::time::SystemTime::now()
     .duration_since(std::time::UNIX_EPOCH)

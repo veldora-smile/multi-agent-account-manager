@@ -100,6 +100,7 @@ const APP_COMMANDS: &[&str] = &[
   "share_media_file",
   "save_media_file",
   "open_media_file",
+  "read_media_preview",
   "share_text_file",
   "materialize_media_attachment",
   "repair_media_attachment",

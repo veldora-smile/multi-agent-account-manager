@@ -251,6 +251,10 @@ export interface ExternalAgentRecord {
   healthDetail?: string;
   // Stack v0.5.44 (A2/B8): profile photo data URL (<=128KB).
   avatar?: string | null;
+  // Stack v0.5.45 (B3): per-member group context budget in chars;
+  // absent/null = backend default (48000). Upsert accepts
+  // contextBudgetChars (absent keeps stored, 0 clears to default).
+  contextBudgetChars?: number | null;
   // Stack v0.5.44 (A3/B9): snapshot carries key presence + last-4
   // hint only; apiKey itself is always empty in snapshots.
   hasApiKey?: boolean;
@@ -539,4 +543,23 @@ export interface CommunityQrInfo {
   githubUrl: string;
   updatedAt: string | null;
   source: string;
+}
+
+/** Stack v0.5.45 (B10): read_media_preview result. kind/mime are
+ * sniffed from content, not the extension. text is the decoded
+ * head (256 KB cap) for kind "text"; bytesBase64 carries PDF bytes
+ * only at or under the 20 MB cap (tooLargeForBytes above it). */
+export interface MediaPreviewResult {
+  ok: boolean;
+  message: string;
+  fileName: string;
+  sizeBytes: number;
+  mimeType: string;
+  kind: "empty" | "text" | "pdf" | "image" | "binary";
+  isText: boolean;
+  encoding: string;
+  text: string | null;
+  truncated: boolean;
+  bytesBase64: string | null;
+  tooLargeForBytes: boolean;
 }

@@ -6,8 +6,8 @@ use crate::group_transport::ResolvedMemberTransport;
 use base64::Engine as _;
 use crate::platform::{self, current_platform_name, ProxyTestResult};
 use crate::providers::{
-  all_provider_infos, classify_top_level_url, resolve_provider, NavigationDecision, ProviderId,
-  ProviderInfo, ProviderSpec,
+  all_provider_infos, classify_top_level_url, provider_label, resolve_provider,
+  NavigationDecision, ProviderId, ProviderInfo, ProviderSpec,
 };
 #[cfg(desktop)]
 use crate::providers::is_verified_callback_origin;
@@ -5590,6 +5590,115 @@ fn build_external_attachment_section(
   out
 }
 
+/// Stack v0.5.45 (B3): group-turn context budget classes for an
+/// external member, highest priority first. The cut order is the
+/// plan order: user question, stage instruction, core identity and
+/// role, previous work and dependency, inline files, memory,
+/// shared context, skills, history last. Lower number survives
+/// longer when the budget runs out.
+const BUDGET_CLASS_QUESTION: u8 = 0;
+const BUDGET_CLASS_STAGE: u8 = 1;
+const BUDGET_CLASS_CORE: u8 = 2;
+const BUDGET_CLASS_PREV: u8 = 3;
+// File sections are capped at the send point against the same
+// budget (after prev), so the class constant itself is only
+// named in the harness priority tests.
+#[allow(dead_code)]
+const BUDGET_CLASS_FILE: u8 = 4;
+const BUDGET_CLASS_MEMORY: u8 = 5;
+const BUDGET_CLASS_SHARED: u8 = 6;
+const BUDGET_CLASS_SKILLS: u8 = 7;
+const BUDGET_CLASS_HISTORY: u8 = 8;
+
+/// Stack v0.5.45 (B3): per-component caps inside the budget. No
+/// component rides uncapped any more: the roster of a 30-member
+/// group, a long role text, a giant stage instruction and the
+/// first skill (which used to bypass the 4000 skill cap whole)
+/// all stop at their cap with a truncation marker. Memory, shared
+/// context and skills keep their proven caps (2000, 3000, 4000);
+/// the stage cap matches the artifact inline class (12000).
+const BUDGET_CAP_IDENTITY: usize = 300;
+const BUDGET_CAP_ROSTER: usize = 1_500;
+const BUDGET_CAP_ROLE: usize = 1_000;
+const BUDGET_CAP_STAGE: usize = 12_000;
+const BUDGET_CAP_PREV: usize = 12_000;
+const BUDGET_CAP_MEMORY: usize = 2_000;
+const BUDGET_CAP_SHARED: usize = 3_000;
+const BUDGET_CAP_SKILLS: usize = 4_000;
+const BUDGET_CAP_HISTORY: usize = 4_000;
+const BUDGET_CAP_CORE: usize = 2_000;
+
+/// Stack v0.5.45 (B3): cap one text at a char limit, appending the
+/// marker when anything was cut. The result never exceeds the cap
+/// (the marker rides inside it). Pure.
+fn cap_text_chars(text: &str, cap: usize, marker: &str) -> String {
+  if text.chars().count() <= cap {
+    return text.to_string();
+  }
+  let marker_chars = marker.chars().count();
+  if cap <= marker_chars {
+    return marker.chars().take(cap).collect();
+  }
+  let kept: String = text.chars().take(cap - marker_chars).collect();
+  format!("{kept}{marker}")
+}
+
+/// Stack v0.5.45 (B3): the shared context-budget engine, group
+/// side. It is the same idea as the B1 direct-history engine
+/// (normalize_direct_history): one explicit char budget per turn,
+/// components trimmed by priority instead of history pairs.
+/// Input rows are (class, per-component cap, text) in display
+/// order; allocation runs in class order (stable within a class),
+/// each component first stops at its own cap, then at whatever
+/// budget remains. A component that cannot keep a meaningful
+/// slice is dropped whole (empty string) rather than leaving a
+/// marker-only stub, except the question, which always keeps
+/// whatever fits. Separator cost (two chars between sections) is
+/// reserved up front so the joined prompt fits the budget. Pure
+/// so the harness can test priority, caps and the total.
+fn apply_context_budget(
+  components: &[(u8, usize, String)],
+  budget_chars: usize,
+  marker: &str,
+) -> Vec<String> {
+  let separators = components.len().saturating_sub(1) * 2;
+  let mut remaining = budget_chars.saturating_sub(separators);
+  let mut order: Vec<usize> = (0..components.len()).collect();
+  order.sort_by_key(|i| components[*i].0);
+  let mut out: Vec<String> = vec![String::new(); components.len()];
+  for idx in order {
+    let (class, cap, text) = &components[idx];
+    let capped = cap_text_chars(text, *cap, marker);
+    let want = capped.chars().count();
+    if want <= remaining {
+      remaining -= want;
+      out[idx] = capped;
+      continue;
+    }
+    if remaining == 0 {
+      continue;
+    }
+    // Not enough left for the whole component: keep a slice with
+    // the marker when it still carries meaning, else drop it.
+    let marker_chars = marker.chars().count();
+    if *class != BUDGET_CLASS_QUESTION && remaining < marker_chars + 16 {
+      continue;
+    }
+    out[idx] = cap_text_chars(&capped, remaining, marker);
+    remaining = 0;
+  }
+  out
+}
+
+/// Stack v0.5.45 (B3): total chars of budget components joined as
+/// prompt sections (separator included). Pure, for the
+/// prompt-size diag line and the harness total check.
+fn context_budget_total(texts: &[String]) -> usize {
+  let kept: Vec<&String> = texts.iter().filter(|t| !t.is_empty()).collect();
+  let body: usize = kept.iter().map(|t| t.chars().count()).sum();
+  body + kept.len().saturating_sub(1) * 2
+}
+
 /// One direct-history input row (B1). `done` is false for
 /// error/partial/sending rows, which never enter provider history.
 #[derive(Debug, Clone)]
@@ -6611,9 +6720,7 @@ impl SessionManager {
     let Some(acc) = acc_opt else {
       return;
     };
-    let provider_label = resolve_provider(&acc.provider_id)
-      .map(|s| s.info.short_name)
-      .unwrap_or_else(|| acc.provider_id.as_str().to_string());
+    let provider_label = provider_label(&acc.provider_id);
 
     if acc.auth_state == AuthState::LoggedOut {
       self
@@ -12961,9 +13068,9 @@ impl SessionManager {
     crate::diag_log::diag_log(&format!(
       "[direct-history] kept={kept} dropped={dropped}"
     ));
+    // Stack v0.5.45 (B3): id/en only, no hardcoded Mandarin arm.
     let system = match crate::ui_strings::lang() {
       "id" => "Kamu asisten chat langsung di Stack. Jawab langsung dengan bahasa pengguna, struktur jelas bila membantu.",
-      "zh" => "你是 Stack 中的直连单聊助手，请使用清晰结构化的用户语言直接回复。",
       _ => "You are the direct-chat assistant in Stack. Reply directly in the user's language, with clear structure when it helps.",
     };
     let current_full = format!("{current_text}{attachment_section}");
@@ -13495,15 +13602,9 @@ impl SessionManager {
             .map(|e| e.name.clone())
         })
         .unwrap_or_else(|| account_uuid.chars().take(6).collect());
-      let provider_label = resolve_provider(provider_id)
-        .map(|s| s.info.short_name)
-        .unwrap_or_else(|| {
-          if provider_id.is_external() {
-            "外部 Agent".to_string()
-          } else {
-            provider_id.as_str().to_string()
-          }
-        });
+      // Stack v0.5.45 (B3): provider_label replaces the hardcoded
+      // non-localized external label (API / CLI, same in id/en).
+      let provider_label = provider_label(provider_id);
       let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
         c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == provider_id
           && c.account_uuid == account_uuid
@@ -17053,6 +17154,7 @@ impl SessionManager {
           ext.workdir.as_deref(),
           Some(ext.created_at_ms),
           ext.supports_images,
+          ext.context_budget_chars,
         ) {
           Ok(mut record) => {
             // Stack v0.5.44 (A2): imported photo passes the same
@@ -20714,9 +20816,7 @@ impl SessionManager {
           locked
             .last_active_per_provider
             .insert(key.provider_id.clone(), key.clone());
-          let short_name = resolve_provider(&key.provider_id)
-            .map(|s| s.info.short_name)
-            .unwrap_or_else(|| key.provider_id.as_str().to_string());
+          let short_name = provider_label(&key.provider_id);
           let title = format!("{short_name} · {}", acc.alias);
           if let Some(main_win) = app.get_window("main") {
             let _ = main_win.set_title(&title);
@@ -22724,9 +22824,7 @@ impl SessionManager {
           .map(|s| s.committed && &s.account_key == key)
           .unwrap_or(false);
         if is_fg {
-          let short_name = resolve_provider(&key.provider_id)
-            .map(|s| s.info.short_name)
-            .unwrap_or_else(|| key.provider_id.as_str().to_string());
+          let short_name = provider_label(&key.provider_id);
           Some(format!("{short_name} · {new_alias}"))
         } else {
           None
@@ -24244,6 +24342,9 @@ impl SessionManager {
     workdir: Option<String>,
     supports_images: bool,
     clear_api_key: bool,
+    // Stack v0.5.45 (B3): None on edit keeps the stored budget
+    // (older frontends send nothing); Some(0) clears to default.
+    context_budget_chars: Option<usize>,
   ) -> Result<UpsertExternalAgentResult, String> {
     let mut locked = self.inner.lock().await;
     let existing_pos = id
@@ -24277,6 +24378,9 @@ impl SessionManager {
       workdir.as_deref(),
       created_at,
       supports_images,
+      context_budget_chars.or_else(|| {
+        existing_pos.and_then(|pos| locked.store.external_agents[pos].context_budget_chars)
+      }),
     )?;
     let record_id = record.id.clone();
 
@@ -24301,6 +24405,17 @@ impl SessionManager {
       // Stack v0.5.44 (A2): editing (incl. kind change) never
       // wipes the profile photo — it has its own command.
       record.avatar = old.avatar.clone();
+      // Stack v0.5.45 (B3): the right budget and image toggle are
+      // properties of the model; a model change flags both for
+      // re-check instead of silently keeping stale values. Health
+      // invalidation below already covers the endpoint identity.
+      if old.model != record.model
+        && (old.supports_images || old.context_budget_chars.is_some())
+      {
+        notice = Some(crate::ui_strings::tr(
+          "模型已更换 — 请重新检查该成员的图片开关与上下文预算",
+        ));
+      }
       if !external_health_invalidated(&old, &record) {
         record.health_status = old.health_status.clone();
         record.health_checked_at_ms = old.health_checked_at_ms;
@@ -24489,6 +24604,7 @@ impl SessionManager {
       workdir.as_deref(),
       None,
       false,
+      None,
     )?;
     // B5: never probe while that member has a turn in flight
     // (debounce/busy) — one more request is exactly what a
@@ -27678,9 +27794,7 @@ impl SessionManager {
       let prompts = for_language(&locked.store.settings.app_language);
       let member_alias = Self::resolve_member_alias_locked(&locked, member_key)
         .unwrap_or_else(|| member_key.uuid.chars().take(6).collect());
-      let provider_short = resolve_provider(&member_key.provider_id)
-        .map(|p| p.info.short_name.clone())
-        .unwrap_or_else(|| member_key.provider_id.as_str().to_string());
+      let provider_short = provider_label(&member_key.provider_id);
       let original_task = g
         .messages
         .iter()
@@ -29847,9 +29961,7 @@ impl SessionManager {
     let identity_line = {
       let alias = Self::resolve_member_alias_locked(&locked, member_key)
         .unwrap_or_else(|| member_key.uuid.chars().take(6).collect());
-      let provider = resolve_provider(&member_key.provider_id)
-        .map(|p| p.info.short_name.clone())
-        .unwrap_or_else(|| member_key.provider_id.as_str().to_string());
+      let provider = provider_label(&member_key.provider_id);
       GroupPromptStrings::fill2(prompts.identity_fmt, &alias, &provider)
     };
     // Group context section: group name + roster, phrased as an instruction
@@ -29858,9 +29970,7 @@ impl SessionManager {
       let member_list = member_pairs
         .iter()
         .map(|(k, alias)| {
-          let provider = resolve_provider(&k.provider_id)
-            .map(|p| p.info.short_name.clone())
-            .unwrap_or_else(|| k.provider_id.as_str().to_string());
+          let provider = provider_label(&k.provider_id);
           format!("{alias} ({provider})")
         })
         .collect::<Vec<_>>()
@@ -29918,7 +30028,14 @@ impl SessionManager {
           sk.content.trim(),
         );
         let count = line.chars().count();
-        if total_chars + count > max_chars && !skill_lines.is_empty() {
+        if total_chars + count > max_chars {
+          // Stack v0.5.45 (B3): the first skill used to bypass the
+          // cap whole when the list was empty. Every skill stops at
+          // the cap now, with the truncation marker.
+          let remaining = max_chars.saturating_sub(total_chars);
+          if remaining >= 32 {
+            skill_lines.push(cap_text_chars(&line, remaining, prompts.truncated_note));
+          }
           break;
         }
         total_chars += count;
@@ -30065,9 +30182,7 @@ impl SessionManager {
         let member_list = member_pairs
           .iter()
           .map(|(k, alias)| {
-            let provider = resolve_provider(&k.provider_id)
-              .map(|p| p.info.short_name.clone())
-              .unwrap_or_else(|| k.provider_id.as_str().to_string());
+            let provider = provider_label(&k.provider_id);
             format!("{alias} ({provider})")
           })
           .collect::<Vec<_>>()
@@ -30390,7 +30505,22 @@ impl SessionManager {
     let is_a2a_active =
       group.workflow_mode == GroupWorkflowMode::A2aRelay && hop_depth < group.max_relay_hops;
 
-    let mut sys_sections: Vec<String> = Vec::new();
+    // Stack v0.5.45 (B3): sections carry (budget class, component
+    // cap, text). Non-external members join the texts exactly as
+    // before; external members run the budget engine over them.
+    let is_external_member = member_key.provider_id.is_external();
+    let external_budget_chars = if is_external_member {
+      locked
+        .store
+        .external_agents
+        .iter()
+        .find(|e| e.id == member_key.uuid)
+        .map(|e| e.effective_context_budget_chars())
+        .unwrap_or(crate::storage::DEFAULT_CONTEXT_BUDGET_CHARS)
+    } else {
+      0
+    };
+    let mut sys_sections: Vec<(u8, usize, String)> = Vec::new();
     if side_ctx_active {
       // Stack v0.5.12 (P1-5): the context protocol section replaces
       // [Konteks grup] for side-chat turns (full context or refresh +
@@ -30398,37 +30528,49 @@ impl SessionManager {
       // turns (v0.5.11 item 10); the full context section already
       // carries the purpose, role, and skills on the first message.
       if !side_ctx_section.is_empty() {
-        sys_sections.push(side_ctx_section.clone());
+        sys_sections.push((BUDGET_CLASS_CORE, BUDGET_CAP_CORE, side_ctx_section.clone()));
       }
       // Stack v0.5.14 (strict context): the effort note rides on the
       // FIRST side-chat message only — message 2+ carries only the
       // memory refresh + the question (same rule as the parallel
       // branch above).
       if side_ctx_is_first {
-        sys_sections.push(prompts.effort_note.to_string());
+        sys_sections.push((BUDGET_CLASS_CORE, BUDGET_CAP_CORE, prompts.effort_note.to_string()));
       }
       if let Some(reply) = &reply_ctx_section {
-        sys_sections.push(reply.clone());
+        sys_sections.push((BUDGET_CLASS_CORE, BUDGET_CAP_CORE, reply.clone()));
       }
     } else {
       // Group context first: the member must know it is answering in a group.
-      sys_sections.push(group_ctx_section.clone());
+      sys_sections.push((
+        BUDGET_CLASS_CORE,
+        BUDGET_CAP_ROSTER + 300,
+        group_ctx_section.clone(),
+      ));
       // Stack v0.5.6 (item 7): match reply length/depth to the user's
       // message in every mode — trivial messages get brief replies.
-      sys_sections.push(prompts.effort_note.to_string());
+      sys_sections.push((BUDGET_CLASS_CORE, BUDGET_CAP_CORE, prompts.effort_note.to_string()));
       if let Some(reply) = &reply_ctx_section {
-        sys_sections.push(reply.clone());
+        sys_sections.push((BUDGET_CLASS_CORE, BUDGET_CAP_CORE, reply.clone()));
       }
       if needs_full_sync {
         if let Some(role) = my_role {
-          sys_sections.push(format!(
-            "{}\n{}",
-            prompts.role_pref_marker,
-            GroupPromptStrings::fill(prompts.role_focus_fmt, role)
+          sys_sections.push((
+            BUDGET_CLASS_CORE,
+            BUDGET_CAP_ROLE + 100,
+            format!(
+              "{}\n{}",
+              prompts.role_pref_marker,
+              GroupPromptStrings::fill(prompts.role_focus_fmt, role)
+            ),
           ));
         }
         if let Some(ref cue_rp) = cue_agent_role_prompt {
-          sys_sections.push(format!("{}\n{cue_rp}", prompts.role_setting_marker));
+          sys_sections.push((
+            BUDGET_CLASS_CORE,
+            BUDGET_CAP_ROLE + 100,
+            format!("{}\n{cue_rp}", prompts.role_setting_marker),
+          ));
         }
         if has_shared_ctx {
           let ctx_snip = if is_hark {
@@ -30436,46 +30578,71 @@ impl SessionManager {
           } else {
             Self::sanitize_shared_context_for_prompt(&group.shared_context)
           };
-          sys_sections.push(format!("{}\n{ctx_snip}", prompts.background_marker));
+          sys_sections.push((
+            BUDGET_CLASS_SHARED,
+            BUDGET_CAP_SHARED + 100,
+            format!("{}\n{ctx_snip}", prompts.background_marker),
+          ));
         }
         if has_memory && !is_subtask_turn && !side_chat_bound {
-          sys_sections.push(format!("{}\n{}", prompts.memory_marker, memory_snip()));
+          sys_sections.push((
+            BUDGET_CLASS_MEMORY,
+            BUDGET_CAP_MEMORY + 100,
+            format!("{}\n{}", prompts.memory_marker, memory_snip()),
+          ));
         }
         if !enabled_skills.is_empty() {
           let skill_lines = format_skill_lines(4000);
           if !skill_lines.is_empty() {
-            sys_sections.push(format!(
-              "{}\n{}",
-              prompts.output_spec_marker,
-              skill_lines.join("\n")
+            sys_sections.push((
+              BUDGET_CLASS_SKILLS,
+              BUDGET_CAP_SKILLS + 100,
+              format!("{}\n{}", prompts.output_spec_marker, skill_lines.join("\n")),
             ));
           }
         }
       } else if has_shared_ctx || has_memory || !enabled_skills.is_empty() || my_role.is_some() {
-        sys_sections.push(prompts.continue_ctx_note.to_string());
+        sys_sections.push((
+          BUDGET_CLASS_CORE,
+          BUDGET_CAP_CORE,
+          prompts.continue_ctx_note.to_string(),
+        ));
       }
     }
 
     if let Some(stage_inst) = stage_clean {
-      sys_sections.push(format!("{}\n{stage_inst}", prompts.stage_req_marker));
+      sys_sections.push((
+        BUDGET_CLASS_STAGE,
+        BUDGET_CAP_STAGE + 100,
+        format!("{}\n{stage_inst}", prompts.stage_req_marker),
+      ));
     }
     if !sys_sections.is_empty() {
-      sys_sections.insert(0, identity_line.clone());
+      sys_sections.insert(
+        0,
+        (BUDGET_CLASS_CORE, BUDGET_CAP_IDENTITY, identity_line.clone()),
+      );
     }
 
-    let mut user_sections: Vec<String> = Vec::new();
+    let mut user_sections: Vec<(u8, usize, String)> = Vec::new();
     // Stack v0.5.11 (item 10): memory OR recent history, not both — the
     // same conversations were being sent twice. History is skipped when
     // the group memory is included in this turn, for subtask turns
     // (original task + plan is the context), and for side-chat-bound
     // turns (the model keeps its own session history).
-    let include_history =
-      !is_subtask_turn && !side_chat_bound && !(has_memory && needs_full_sync);
+    // Stack v0.5.45 (B3): an external member has no session memory
+    // of its own, so group history is NOT dropped whole just
+    // because group memory exists; both ride inside the budget
+    // (memory outranks history when cuts are needed). Webview
+    // members keep the old memory-or-history rule.
+    let include_history = !is_subtask_turn
+      && !side_chat_bound
+      && !(has_memory && needs_full_sync && !is_external_member);
     if include_history && !history_lines.is_empty() {
-      user_sections.push(format!(
-        "{}\n{}",
-        prompts.history_marker,
-        history_lines.join("\n")
+      user_sections.push((
+        BUDGET_CLASS_HISTORY,
+        BUDGET_CAP_HISTORY + 100,
+        format!("{}\n{}", prompts.history_marker, history_lines.join("\n")),
       ));
     }
 
@@ -30494,10 +30661,14 @@ impl SessionManager {
         })
         .map(|m| Self::truncate_sentence_boundary(&m.content, 1000))
       {
-        user_sections.push(format!(
-          "{}\n{}",
-          prompts.plan_ctx_marker,
-          GroupPromptStrings::fill(prompts.plan_ctx_fmt, &plan_text)
+        user_sections.push((
+          BUDGET_CLASS_PREV,
+          BUDGET_CAP_PREV,
+          format!(
+            "{}\n{}",
+            prompts.plan_ctx_marker,
+            GroupPromptStrings::fill(prompts.plan_ctx_fmt, &plan_text)
+          ),
         ));
       }
     }
@@ -30511,10 +30682,14 @@ impl SessionManager {
         .collect::<Vec<_>>()
         .join(prompts.member_list_sep);
       if !other_names.is_empty() {
-        user_sections.push(format!(
-          "{}\n{}",
-          prompts.relay_marker,
-          GroupPromptStrings::fill(prompts.relay_note_fmt, &other_names)
+        user_sections.push((
+          BUDGET_CLASS_CORE,
+          BUDGET_CAP_ROSTER + 300,
+          format!(
+            "{}\n{}",
+            prompts.relay_marker,
+            GroupPromptStrings::fill(prompts.relay_note_fmt, &other_names)
+          ),
         ));
       }
     }
@@ -30529,15 +30704,75 @@ impl SessionManager {
       ));
     }
 
-    user_sections.push(format!(
-      "{}\n{}\n{}",
-      prompts.current_q_marker,
-      clean_question,
-      prompts.question_directive
+    user_sections.push((
+      BUDGET_CLASS_QUESTION,
+      usize::MAX,
+      format!(
+        "{}\n{}\n{}",
+        prompts.current_q_marker,
+        clean_question,
+        prompts.question_directive
+      ),
     ));
 
-    let system_section = sys_sections.join("\n\n");
-    let user_section = user_sections.join("\n\n");
+    let (system_section, user_section) = if is_external_member {
+      // Stack v0.5.45 (B3): one budget over system + user sections
+      // for the external member; allocation by class priority,
+      // display order preserved per side. File sections appended
+      // later at the send point are capped against what remains
+      // of this same budget there.
+      let mut combined: Vec<(u8, usize, String)> = Vec::new();
+      combined.extend(sys_sections.iter().cloned());
+      combined.extend(user_sections.iter().cloned());
+      let before: Vec<String> = combined.iter().map(|(_, _, t)| t.clone()).collect();
+      let kept = apply_context_budget(
+        &combined,
+        external_budget_chars,
+        prompts.truncated_note,
+      );
+      crate::diag_log::diag_log(&format!(
+        "[prompt-size] group={group_id} member={}:{} budget={} before={} after={} sections={}",
+        member_key.provider_id.as_str(),
+        member_key.uuid.chars().take(6).collect::<String>(),
+        external_budget_chars,
+        context_budget_total(&before),
+        context_budget_total(&kept),
+        combined
+          .iter()
+          .zip(kept.iter())
+          .map(|((class, _, orig), kept_text)| format!(
+            "c{class}:{}->{}",
+            orig.chars().count(),
+            kept_text.chars().count()
+          ))
+          .collect::<Vec<_>>()
+          .join(","),
+      ));
+      let sys_kept: Vec<String> = kept[..sys_sections.len()]
+        .iter()
+        .filter(|t| !t.is_empty())
+        .cloned()
+        .collect();
+      let user_kept: Vec<String> = kept[sys_sections.len()..]
+        .iter()
+        .filter(|t| !t.is_empty())
+        .cloned()
+        .collect();
+      (sys_kept.join("\n\n"), user_kept.join("\n\n"))
+    } else {
+      (
+        sys_sections
+          .iter()
+          .map(|(_, _, t)| t.as_str())
+          .collect::<Vec<_>>()
+          .join("\n\n"),
+        user_sections
+          .iter()
+          .map(|(_, _, t)| t.as_str())
+          .collect::<Vec<_>>()
+          .join("\n\n"),
+      )
+    };
     let full_prompt = if system_section.is_empty() {
       user_section.clone()
     } else {
@@ -35134,6 +35369,28 @@ impl SessionManager {
       (staged, rejected)
     };
 
+    // Stack v0.5.45 (B3): file sections appended here share the
+    // member budget with the context sections built above.
+    // Previous-work and dependency material (the attachment, or
+    // its fallback) outranks staged user files, so its allowance
+    // is reserved before staged files are capped.
+    let budget_chars = agent.effective_context_budget_chars();
+    let budget_marker = if crate::ui_strings::lang() == "id" {
+      "...(konten selanjutnya yang terlalu panjang telah dipotong)"
+    } else {
+      "...(remaining overlong content omitted)"
+    };
+    let prompt_used = |system: &str, user: &str| -> usize {
+      system.chars().count() + user.chars().count() + 2
+    };
+    let prev_reserve = if let Some(att) = attachment {
+      att.content.chars().count().min(EXTERNAL_ATTACHMENT_INLINE_CAP)
+    } else if let Some(fb) = fallback_stage_instruction.filter(|t| !t.trim().is_empty()) {
+      fb.chars().count().min(BUDGET_CAP_PREV)
+    } else {
+      0
+    };
+
     let mut image_urls: Vec<String> = Vec::new();
     if !staged_attachments.is_empty() {
       let text_files = self.read_staged_text_files(&staged_attachments).await;
@@ -35167,7 +35424,12 @@ impl SessionManager {
         }
         files.push((att.name.clone(), None));
       }
-      let section = build_external_attachment_section(&files, GROUP_STAGED_TOTAL_CAP);
+      let staged_allowance = budget_chars
+        .saturating_sub(prompt_used(&system_section, &user_section))
+        .saturating_sub(prev_reserve)
+        .min(GROUP_STAGED_TOTAL_CAP);
+      let section = build_external_attachment_section(&files, staged_allowance);
+      let section = cap_text_chars(&section, staged_allowance, budget_marker);
       if !section.is_empty() {
         user_section.push_str(&section);
         full_prompt.push_str(&section);
@@ -35180,16 +35442,35 @@ impl SessionManager {
     // promised a file. Fallback rides only when there is no
     // attachment body to inline.
     if let Some(att) = attachment {
+      let allowance = budget_chars
+        .saturating_sub(prompt_used(&system_section, &user_section))
+        .min(EXTERNAL_ATTACHMENT_INLINE_CAP);
       let section = build_external_attachment_section(
         &[(att.filename.clone(), Some(att.content.clone()))],
-        EXTERNAL_ATTACHMENT_INLINE_CAP,
+        allowance,
       );
+      let section = cap_text_chars(&section, allowance, budget_marker);
       user_section.push_str(&section);
       full_prompt.push_str(&section);
     } else if let Some(fb) = fallback_stage_instruction.filter(|s| !s.trim().is_empty()) {
-      user_section.push_str(&format!("\n\n{fb}"));
-      full_prompt.push_str(&format!("\n\n{fb}"));
+      let allowance = budget_chars
+        .saturating_sub(prompt_used(&system_section, &user_section))
+        .min(BUDGET_CAP_PREV);
+      let capped = cap_text_chars(fb, allowance, budget_marker);
+      if !capped.is_empty() {
+        user_section.push_str(&format!("\n\n{capped}"));
+        full_prompt.push_str(&format!("\n\n{capped}"));
+      }
     }
+    crate::diag_log::diag_log(&format!(
+      "[prompt-size] send group={group_id} member={}:{} budget={} system={} user={} total={}",
+      member_key.provider_id.as_str(),
+      member_key.uuid.chars().take(6).collect::<String>(),
+      budget_chars,
+      system_section.chars().count(),
+      user_section.chars().count(),
+      prompt_used(&system_section, &user_section),
+    ));
 
     if !self
       .update_group_message_state(
@@ -36608,7 +36889,17 @@ impl SessionManager {
     if plan_mode {
       let body = format!("{}\n\n{}", prompts.review_plan_fmt, full_prev_summary);
       let char_count = body.chars().count();
-      if is_external || char_count <= REVIEW_INLINE_CHAR_LIMIT {
+      if is_external {
+        // Stack v0.5.45 (B3): external prev inline stops at the
+        // same class as the Muse fallback (4500 + marker), never
+        // unbounded; the group budget trims further if needed.
+        return (
+          cap_text_chars(&body, REVIEW_FALLBACK_CHAR_LIMIT, prompts.truncated_note),
+          None,
+          None,
+        );
+      }
+      if char_count <= REVIEW_INLINE_CHAR_LIMIT {
         return (body, None, None);
       }
       let filename = format!("review-stage-{pos}.md");
@@ -36649,7 +36940,15 @@ impl SessionManager {
     };
 
     let char_count = full_prev_summary.chars().count();
-    if is_external || char_count <= REVIEW_INLINE_CHAR_LIMIT {
+    if is_external {
+      // Stack v0.5.45 (B3): same fallback-class cap as plan mode.
+      let capped = cap_text_chars(
+        &full_prev_summary,
+        REVIEW_FALLBACK_CHAR_LIMIT,
+        prompts.truncated_note,
+      );
+      (format_with_body(&capped), None, None)
+    } else if char_count <= REVIEW_INLINE_CHAR_LIMIT {
       (format_with_body(&full_prev_summary), None, None)
     } else {
       let filename = format!("review-stage-{pos}.md");
@@ -38746,9 +39045,7 @@ impl SessionManager {
       // ("Kamu adalah X (provider)") right in the content, so the
       // identity holds even on the bare refresh path where the
       // system-section identity is skipped.
-      let provider_short = resolve_provider(&target_key.provider_id)
-        .map(|p| p.info.short_name.clone())
-        .unwrap_or_else(|| target_key.provider_id.as_str().to_string());
+      let provider_short = provider_label(&target_key.provider_id);
       // Stack v0.5.42 (item 5): the identity line is built by the
       // shared relay_hop_identity_line — the manual-retry hop
       // rebuild uses the same fn, so both build the same prompt
@@ -39540,9 +39837,7 @@ impl SessionManager {
         &history_slot,
       );
       // Stack v0.5.28 (S9): the closer is named in the prompt itself.
-      let leader_provider = resolve_provider(&leader_key.provider_id)
-        .map(|p| p.info.short_name.clone())
-        .unwrap_or_else(|| leader_key.provider_id.as_str().to_string());
+      let leader_provider = provider_label(&leader_key.provider_id);
       let leader_alias = Self::resolve_member_alias_locked(&locked, &leader_key)
         .unwrap_or_else(|| leader_key.uuid.chars().take(6).collect());
       let close_prompt = format!(

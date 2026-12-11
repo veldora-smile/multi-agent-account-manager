@@ -545,6 +545,16 @@ pub struct ExternalAgentRecord {
   /// downgrade to a pre-avatar build drops the field on save.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub avatar: Option<String>,
+  /// Stack v0.5.45 (B3): per-member group-turn context budget in
+  /// chars. Absent = DEFAULT_CONTEXT_BUDGET_CHARS; parser is manual
+  /// (absent/invalid never dirties, no forced migration), value is
+  /// clamped by validate_context_budget_chars at parse, upsert and
+  /// sync merge. Small-context providers can lower it; the
+  /// context-length provider error tells the user to do exactly
+  /// that. Changing the model flags it for re-check (upsert notice)
+  /// because the right budget is a property of the model.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub context_budget_chars: Option<usize>,
   /// Stack v0.5.44 (A3/B9): snapshot-only key presence + last-4
   /// hint. NEVER persisted (skip_serializing) and never parsed
   /// into the store record — snapshot_from_locked fills these on
@@ -577,7 +587,40 @@ pub fn validate_external_avatar(raw: Option<&str>) -> Option<String> {
   Some(value.to_string())
 }
 
+/// Stack v0.5.45 (B3): default group-turn context budget for an
+/// external (API/CLI) member, in chars. 48000 matches the proven
+/// direct-history total cap (DIRECT_HISTORY_TOTAL_CAP, about 12k
+/// tokens): a typical group turn (identity + roster + shared 3000
+/// + memory 2000 + skills 4000 + prev 4500 + question + history)
+/// stays well under it untouched, while the old unbounded sum
+/// (prev without limit + 60k file inline + 24k staged) is now
+/// bounded. Providers with a smaller context window set a lower
+/// per-member value; the floor keeps question + stage instruction
+/// usable, the ceiling stops a typo from re-creating the unbounded
+/// prompt.
+pub const DEFAULT_CONTEXT_BUDGET_CHARS: usize = 48_000;
+pub const MIN_CONTEXT_BUDGET_CHARS: usize = 4_000;
+pub const MAX_CONTEXT_BUDGET_CHARS: usize = 200_000;
+
+/// Stack v0.5.45 (B3): one budget validator for the load parser,
+/// upsert and the sync merge. None / 0 = absent (default applies);
+/// any other value is clamped into the supported range. Pure.
+pub fn validate_context_budget_chars(raw: Option<u64>) -> Option<usize> {
+  match raw {
+    None | Some(0) => None,
+    Some(v) => Some((v as usize).clamp(MIN_CONTEXT_BUDGET_CHARS, MAX_CONTEXT_BUDGET_CHARS)),
+  }
+}
+
 impl ExternalAgentRecord {
+  /// Stack v0.5.45 (B3): the budget that actually applies to this
+  /// member's group turns (stored value re-clamped, absent =
+  /// default). Pure.
+  pub fn effective_context_budget_chars(&self) -> usize {
+    validate_context_budget_chars(self.context_budget_chars.map(|v| v as u64))
+      .unwrap_or(DEFAULT_CONTEXT_BUDGET_CHARS)
+  }
+
   pub fn account_key(&self) -> AccountKey {
     AccountKey {
       provider_id: match self.kind {
@@ -628,6 +671,113 @@ pub struct GroupMediaAttachment {
 /// `<sha256-hex-16>-<sanitized-name>` so the same bytes under any
 /// URL spelling write once and re-downloads reuse the file.
 pub const MEDIA_CACHE_MAX_BYTES: usize = 50 * 1024 * 1024;
+
+/// Stack v0.5.45 (B10): preview head cap for text files. The tap
+/// preview reads at most this many bytes from disk and shows the
+/// decoded head with a truncated flag; the whole file (up to the
+/// 50 MB media cap) never enters memory or the webview for text.
+pub const MEDIA_PREVIEW_TEXT_HEAD_BYTES: usize = 256 * 1024;
+/// Stack v0.5.45 (B10): PDF byte cap for the in-app renderer. A PDF
+/// at or under this size may ride to the webview as base64 (about
+/// 27 MB of text at the cap); above it the preview shows file info
+/// only and Open-with stays available. The frontend may ask for
+/// less, never more.
+pub const MEDIA_PREVIEW_PDF_MAX_BYTES: u64 = 20 * 1024 * 1024;
+
+/// Stack v0.5.45 (B10): sniff a media file head for the tap
+/// preview. The renderer is chosen from the CONTENT, never the
+/// extension alone (a zip renamed .txt must not render as text).
+/// Returns (kind, mime_type, encoding, is_text): kind is one of
+/// empty, text, pdf, image, binary; encoding is utf-8,
+/// utf-8-lossy, utf-16le, utf-16be or empty for non-text. Pure so
+/// the harness can test every shape.
+pub fn sniff_media_preview(head: &[u8], total_size: u64) -> (&'static str, &'static str, &'static str, bool) {
+  if total_size == 0 || head.is_empty() {
+    return ("empty", "application/octet-stream", "", false);
+  }
+  if head.starts_with(b"%PDF-") {
+    return ("pdf", "application/pdf", "", false);
+  }
+  if head.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
+    return ("image", "image/png", "", false);
+  }
+  if head.starts_with(&[0xFF, 0xD8, 0xFF]) {
+    return ("image", "image/jpeg", "", false);
+  }
+  if head.starts_with(b"GIF87a") || head.starts_with(b"GIF89a") {
+    return ("image", "image/gif", "", false);
+  }
+  if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WEBP" {
+    return ("image", "image/webp", "", false);
+  }
+  if head.starts_with(b"PK\x03\x04") || head.starts_with(&[0x1F, 0x8B]) {
+    return ("binary", "application/octet-stream", "", false);
+  }
+  if head.starts_with(&[0xFF, 0xFE]) {
+    return ("text", "text/plain", "utf-16le", true);
+  }
+  if head.starts_with(&[0xFE, 0xFF]) {
+    return ("text", "text/plain", "utf-16be", true);
+  }
+  let body: &[u8] = if head.starts_with(&[0xEF, 0xBB, 0xBF]) {
+    &head[3..]
+  } else {
+    head
+  };
+  // A NUL byte in the head means binary (UTF-16 without a BOM is
+  // treated as binary on purpose: guessing its endianness from a
+  // head sample mis-renders real binaries too often).
+  if body.contains(&0) {
+    return ("binary", "application/octet-stream", "", false);
+  }
+  // Control bytes other than tab/newline/carriage-return/form-feed:
+  // a few can appear in odd text, a stream of them is binary.
+  let controls = body
+    .iter()
+    .filter(|b| **b < 0x09 || (**b > 0x0D && **b < 0x20) || **b == 0x7F)
+    .count();
+  if controls * 20 > body.len() {
+    return ("binary", "application/octet-stream", "", false);
+  }
+  if std::str::from_utf8(body).is_ok() {
+    ("text", "text/plain", "utf-8", true)
+  } else {
+    // Non-UTF8 text (legacy encoding) still previews, lossily,
+    // instead of being refused; the encoding field says so.
+    ("text", "text/plain", "utf-8-lossy", true)
+  }
+}
+
+/// Stack v0.5.45 (B10): decode a preview head with the sniffed
+/// encoding. UTF-16 pairs are decoded unit by unit (a dangling
+/// half unit at the head cut is dropped); everything else is
+/// lossy UTF-8 with the BOM stripped. Pure.
+pub fn decode_media_preview_text(head: &[u8], encoding: &str) -> String {
+  match encoding {
+    "utf-16le" | "utf-16be" => {
+      let body: &[u8] = if head.len() >= 2 { &head[2..] } else { &[] };
+      let units: Vec<u16> = body
+        .chunks_exact(2)
+        .map(|pair| {
+          if encoding == "utf-16le" {
+            u16::from_le_bytes([pair[0], pair[1]])
+          } else {
+            u16::from_be_bytes([pair[0], pair[1]])
+          }
+        })
+        .collect();
+      String::from_utf16_lossy(&units)
+    }
+    _ => {
+      let body: &[u8] = if head.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        &head[3..]
+      } else {
+        head
+      };
+      String::from_utf8_lossy(body).into_owned()
+    }
+  }
+}
 
 /// Stack v0.5.31 (M4): total-size cap for the persistent media dir.
 /// Media no longer lives in the evictable cache dir, so without a cap
@@ -2290,6 +2440,14 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       let avatar = validate_external_avatar(
         ext_obj.get("avatar").and_then(|v| v.as_str()),
       );
+      // Stack v0.5.45 (B3): context budget, absent/invalid = None
+      // (default), never dirty, clamped here too.
+      let context_budget_chars = validate_context_budget_chars(
+        ext_obj
+          .get("contextBudgetChars")
+          .or_else(|| ext_obj.get("context_budget_chars"))
+          .and_then(|v| v.as_u64()),
+      );
       external_agents.push(ExternalAgentRecord {
         id: ext_id,
         kind,
@@ -2306,6 +2464,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         health_checked_at_ms,
         health_detail,
         avatar,
+        context_budget_chars,
         has_api_key: false,
         api_key_hint: String::new(),
       });

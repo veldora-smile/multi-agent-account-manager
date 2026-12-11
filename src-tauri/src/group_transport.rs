@@ -1,4 +1,7 @@
-use crate::storage::{now_ms, normalize_uuid, AccountKey, ExternalAgentKind, ExternalAgentRecord};
+use crate::storage::{
+  now_ms, normalize_uuid, validate_context_budget_chars, AccountKey, ExternalAgentKind,
+  ExternalAgentRecord,
+};
 use url::Url;
 use uuid::Uuid;
 
@@ -30,6 +33,9 @@ pub fn normalize_external_agent_input(
   workdir: Option<&str>,
   created_at_ms: Option<u64>,
   supports_images: bool,
+  // Stack v0.5.45 (B3): per-member context budget; validated and
+  // clamped here so upsert and sync import share one rule.
+  context_budget_chars: Option<usize>,
 ) -> Result<ExternalAgentRecord, String> {
   let clean_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
     Some(raw) => normalize_uuid(raw).ok_or_else(|| "Invalid external member ID format".to_string())?,
@@ -87,6 +93,9 @@ pub fn normalize_external_agent_input(
         health_checked_at_ms: 0,
         health_detail: String::new(),
         avatar: None,
+        context_budget_chars: validate_context_budget_chars(
+          context_budget_chars.map(|v| v as u64),
+        ),
         has_api_key: false,
         api_key_hint: String::new(),
       })
@@ -129,6 +138,9 @@ pub fn normalize_external_agent_input(
         health_checked_at_ms: 0,
         health_detail: String::new(),
         avatar: None,
+        context_budget_chars: validate_context_budget_chars(
+          context_budget_chars.map(|v| v as u64),
+        ),
         has_api_key: false,
         api_key_hint: String::new(),
       })
@@ -191,6 +203,11 @@ pub enum ApiErrorKind {
   Forbidden,
   ModelNotFound,
   BadRequest,
+  // Stack v0.5.45 (B3): provider rejected the prompt as longer
+  // than the model context window (usually HTTP 400 with a
+  // context-length code/detail). Distinct from a generic 400 so
+  // the message can name the fix (lower the member budget).
+  ContextTooLong,
   RateLimited,
   Server,
   OtherHttp,
@@ -318,6 +335,33 @@ pub fn api_error_kind_for_status(status: u16) -> ApiErrorKind {
     500..=599 => ApiErrorKind::Server,
     _ => ApiErrorKind::OtherHttp,
   }
+}
+
+/// Stack v0.5.45 (B3): true when a provider error body says the
+/// prompt exceeded the model context window. The structured
+/// error code/type is checked first (OpenAI shape:
+/// context_length_exceeded); the message text is the fallback for
+/// providers that only phrase it. Deliberately narrow phrases so
+/// an unrelated 400 never relabels. Pure.
+pub fn is_context_length_error(raw: &str) -> bool {
+  let lower = raw.to_ascii_lowercase();
+  lower.contains("context_length_exceeded")
+    || lower.contains("context length exceeded")
+    || lower.contains("maximum context length")
+    || lower.contains("max context length")
+    || lower.contains("context window")
+    || lower.contains("too many tokens")
+    || lower.contains("prompt is too long")
+    || lower.contains("input is too long")
+}
+
+/// Stack v0.5.45 (B3): localized context-length message naming
+/// the fix. Pure over the status.
+pub fn context_length_error_message(status: u16) -> String {
+  crate::ui_strings::tr_fmt(
+    "上下文超过模型上限 (HTTP {}) — 请在 Configure 中调低该成员的上下文预算后重试",
+    &[&status.to_string()],
+  )
 }
 
 /// Stack v0.5.43 (B4): provider raw detail from an error body — the
@@ -484,11 +528,17 @@ pub fn apply_openai_json_body(state: &mut SseReplyState, parsed: &Value) -> bool
 pub fn finish_openai_reply(state: &SseReplyState) -> Result<String, ApiTurnError> {
   let content = state.content.trim().to_string();
   if let Some(detail) = &state.error_detail {
-    let mut err = ApiTurnError::new(
-      ApiErrorKind::ProviderErrorInBody,
-      None,
-      crate::ui_strings::tr("服务商在响应中返回了错误"),
-    );
+    // Stack v0.5.45 (B3): a context-length error inside a 200 body
+    // gets the same clear mapping as the HTTP-error path.
+    let (kind, message) = if is_context_length_error(detail) {
+      (ApiErrorKind::ContextTooLong, context_length_error_message(400))
+    } else {
+      (
+        ApiErrorKind::ProviderErrorInBody,
+        crate::ui_strings::tr("服务商在响应中返回了错误"),
+      )
+    };
+    let mut err = ApiTurnError::new(kind, None, message);
     err.detail = detail.clone();
     err.partial = content;
     return Err(err);
@@ -844,6 +894,22 @@ where
 
     if !(200..300).contains(&status) {
       let raw_err = resp.text().await.unwrap_or_default();
+      // Stack v0.5.45 (B3): context-length rejection maps to its
+      // own kind/message (and never triggers the image-drop resend
+      // below: dropping images does not fix an over-long prompt).
+      if is_context_length_error(&raw_err) {
+        let mut err = ApiTurnError::new(
+          ApiErrorKind::ContextTooLong,
+          Some(status),
+          context_length_error_message(status),
+        );
+        err.detail = provider_error_detail(&raw_err);
+        crate::diag_log::diag_log(&format!(
+          "[api-error] {} status={status} kind=ContextTooLong detail={}",
+          agent.name, err.detail
+        ));
+        return Err(err);
+      }
       // B2: provider rejected the request while images were attached
       // (400) — resend ONCE without images instead of failing every
       // manual Retry the same way. Caller marks the member so later
@@ -1529,6 +1595,7 @@ mod tests {
       None,
       None,
       false,
+      None,
     );
     assert!(bad_url.is_err());
 
@@ -1544,9 +1611,15 @@ mod tests {
       None,
       None,
       true,
+      Some(100),
     )
     .expect("localhost http should succeed");
     assert_eq!(local_ok.base_url, "http://127.0.0.1:11434/v1");
+    // B3: an undersized budget clamps to the floor, never stored raw.
+    assert_eq!(
+      local_ok.context_budget_chars,
+      Some(crate::storage::MIN_CONTEXT_BUDGET_CHARS)
+    );
 
     let cli_ok = normalize_external_agent_input(
       None,
@@ -1560,6 +1633,7 @@ mod tests {
       Some("/tmp"),
       None,
       false,
+      None,
     )
     .expect("cli agent should succeed");
     assert_eq!(cli_ok.command, "claude");
