@@ -724,6 +724,7 @@ export const indonesian: Readonly<Record<string, string>> = {
   "图片": "Gambar",
   "附件": "Lampiran",
   "复制": "Salin",
+  "选择文本": "Pilih teks",
   "思考中…": "Berpikir…",
   "输入中…": "Mengetik…",
   "待授权确认": "Menunggu konfirmasi persetujuan",

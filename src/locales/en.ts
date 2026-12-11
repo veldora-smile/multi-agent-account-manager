@@ -724,6 +724,7 @@ export const english = {
   "图片": "Image",
   "附件": "Attachment",
   "复制": "Copy",
+  "选择文本": "Select text",
   "思考中…": "Thinking…",
   "输入中…": "Typing…",
   "待授权确认": "Waiting for approval",

@@ -772,6 +772,8 @@ const ICON_CHECK_ALL = `<svg width="17" height="17" viewBox="0 0 24 24" fill="no
 const ICON_SYNC = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`;
 const ICON_QR_SCAN = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><line x1="7" x2="17" y1="12" y2="12"/></svg>`;
 const ICON_COPY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`;
+/** Stack v0.5.41 (S1): text-selection icon for the "Select text" sheet action. */
+const ICON_SELECT_TEXT = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2" stroke-dasharray="3 2"/><line x1="12" y1="8" x2="12" y2="16"/><line x1="9" y1="12" x2="15" y2="12"/></svg>`;
 /** Stack v0.5.6 (item 6): swipe-to-reply button on a member's bubble. */
 const ICON_REPLY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>`;
 const ICON_SEARCH = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>`;
@@ -1043,14 +1045,50 @@ let heldSpotlightHtml: string | null = null;
  * openSheet sets this before its rebuild; render() clears it after
  * refreshHeldSpotlight(). */
 let heldMenuAnimateIn = false;
+/** Stack v0.5.41 (L1b): final menu placement computed BEFORE the opening
+ * render (see computeFinalSpotlightLayout) — renderGroupActionSheet
+ * inlines it, so the menu never flashes at the CSS fallback top:8px;
+ * left:8px. Null = no precomputed placement (positionHeldMenu is the
+ * post-render fallback). Cleared whenever the sheet closes. */
+let heldMenuFinalPlacement: HeldMenuPlacement | null = null;
+/** Stack v0.5.41 (L1b): geometry key of the last spotlight/menu style
+ * write — refreshHeldSpotlight is idempotent and writes nothing when
+ * the geometry is unchanged (the 0.5.40 version wrote styles three
+ * times per render, painting three intermediate layouts). */
+let heldSpotlightAppliedGeom: string | null = null;
+
+/** Stack v0.5.41 (S1): text-select mode — the user picked "Select text"
+ * on one bubble and is choosing part of its text to copy. Null when
+ * off. The floating bar (renderTextSelectBar) offers Copy / Done. */
+let textSelectMode: { msgId: string; groupId: string } | null = null;
+/** Stack v0.5.41 (S1): msgId whose bubble text must be selected right
+ * after the next render (the sheet-action dispatch closes the sheet
+ * first, then render() rebuilds the DOM — the selection can only be
+ * applied once the fresh bubble exists). */
+let pendingTextSelectMsgId: string | null = null;
+/** Stack v0.5.41 (S1): the document-level tap-outside / Escape listener
+ * is attached exactly once (bindEvents runs on every render). */
+let textSelectOutsideBound = false;
 
 function closeGroupActionSheet(): void {
+  // Stack v0.5.41 (L1b): un-hide the live row the sheet was holding
+  // (refreshHeldSpotlight hides it with visibility:hidden while the
+  // sheet is open so the clone does not double with the original).
+  // The node is about to be rebuilt by render() anyway; clearing the
+  // inline style covers closes that do not re-render immediately.
+  const heldMsgId = groupActionSheet?.msgId;
+  if (heldMsgId) {
+    const liveRow = liveHeldRow(heldMsgId);
+    if (liveRow) liveRow.style.visibility = "";
+  }
   groupActionSheet = null;
   heldSpotlightRect = null;
   heldSpotlightHtml = null;
   heldMenuAnimateIn = false;
   heldMenuFallbackPoint = null;
   heldSpotlightLoggedGeom = null;
+  heldMenuFinalPlacement = null;
+  heldSpotlightAppliedGeom = null;
 }
 
 /** Stack v0.5.38: dismiss with the exit animation (tap-outside /
@@ -1195,6 +1233,74 @@ function computeHeldMenuPlacement(r: HeldSpotlightRect, mw: number, mh: number, 
     : { top: second, left };
 }
 
+type HeldMenuSize = { width: number; height: number };
+type FinalSpotlightLayout = { spotRect: HeldSpotlightRect; menuTop: number; menuLeft: number };
+
+/** Stack v0.5.41 (L1b): how many items the long-press menu shows for a
+ * sheet — Reply + Copy + Select text + Sync + Pin + image actions +
+ * Cancel, each gated the same way renderGroupActionSheet gates them.
+ * Pure (the menu size estimate below needs it). */
+function heldMenuItemCount(sheet: {
+  canReply: boolean;
+  hasText: boolean;
+  canSync: boolean;
+  imageRef: MediaRef | null;
+}): number {
+  return (
+    (sheet.canReply ? 1 : 0) +
+    (sheet.hasText ? 3 : 0) + // Copy + Select text + Pin
+    (sheet.canSync ? 1 : 0) +
+    (sheet.imageRef ? 2 : 0) +
+    1 // Cancel
+  );
+}
+
+/** Stack v0.5.41 (L1b): pre-render estimate of the floating menu size,
+ * from the item count — title (~30 px) + one 44 px row per item
+ * (min-height in CSS) + the Cancel margin + the menu padding. The
+ * width sits inside the CSS min/max-width (200–260 px). Used only
+ * before the first layout, when the menu cannot be measured yet;
+ * refreshHeldSpotlight measures the real menu afterwards. Pure, so
+ * the Node geometry test reads it verbatim from this file. */
+function estimateHeldMenuSize(itemCount: number): HeldMenuSize {
+  const n = Math.max(1, itemCount);
+  return { width: 220, height: 12 + 30 + n * 44 + 6 };
+}
+
+/** Stack v0.5.41 (L1b): the FINAL long-press layout in ONE call — grow
+ * the clone to its full content height (capped to the viewport), center
+ * a clipped row, then place the menu from the FINAL rect (B3 guard
+ * included via computeHeldMenuPlacement). The 0.5.40 code did these
+ * three steps as three sequential style writes (position -> grow ->
+ * center -> menu), so the opening render painted three intermediate
+ * layouts: the clone at the raw rect, then grown, then centered, and
+ * the menu at the CSS 8,8 fallback until positionHeldMenu ran — the
+ * double row + misplaced menu + flicker in the 05:53 video. Callers
+ * compute this BEFORE the first render and inline the result, so the
+ * opening HTML is already final. Pure, so the Node geometry test
+ * reads it verbatim from this file. */
+function computeFinalSpotlightLayout(rowRect: HeldSpotlightRect, contentHeight: number, menuSize: HeldMenuSize, vw: number, vh: number): FinalSpotlightLayout | null {
+  if (
+    !Number.isFinite(rowRect.left) ||
+    !Number.isFinite(rowRect.top) ||
+    !Number.isFinite(rowRect.width) ||
+    !Number.isFinite(rowRect.height) ||
+    !Number.isFinite(contentHeight) ||
+    !Number.isFinite(menuSize.width) ||
+    !Number.isFinite(menuSize.height) ||
+    !Number.isFinite(vw) ||
+    !Number.isFinite(vh)
+  )
+    return null;
+  const maxHeight = Math.max(20, vh - 16);
+  const finalHeight = Math.max(rowRect.height, Math.min(contentHeight, maxHeight));
+  const grown: HeldSpotlightRect = { left: rowRect.left, top: rowRect.top, width: rowRect.width, height: finalHeight };
+  const centered = computeCenteredSpotlightRect(grown, vw, vh);
+  if (!centered) return null;
+  const placed = computeHeldMenuPlacement(centered, menuSize.width, menuSize.height, vw, vh);
+  return { spotRect: centered, menuTop: placed.top, menuLeft: placed.left };
+}
+
 /** Stack v0.5.39 (B2): menu placement when there is NO row rect at
  * all — centered on the long-press point, or centered in the viewport
  * when there is no point. Clamped inside the viewport, never the CSS
@@ -1302,7 +1408,15 @@ function positionHeldMenu(): void {
  * the content is taller than the box (SS3: file card clipped by
  * overflow:hidden), the box GROWS to fit (capped to the viewport)
  * before the menu is placed from it. Geometry changes are logged
- * once via logHeldSpotlightGeom (see there). */
+ * once via logHeldSpotlightGeom (see there).
+ * Stack v0.5.41 (L1b): the grow + center + menu placement now happen
+ * in ONE pure call (computeFinalSpotlightLayout) and the write is
+ * IDEMPOTENT — no style write at all when the geometry is unchanged
+ * (the 0.5.40 version wrote styles three times per render, painting
+ * three intermediate layouts). The live row is hidden with
+ * visibility:hidden while the sheet is open so the clone does not
+ * double with the original (video 05:53 frame 0.00s); the layout is
+ * kept so scroll never jumps. */
 function refreshHeldSpotlight(): void {
   const spotEl = document.querySelector<HTMLElement>(".group-action-sheet-spotlight");
   const menuEl = document.querySelector<HTMLElement>(".group-action-menu");
@@ -1319,6 +1433,13 @@ function refreshHeldSpotlight(): void {
     render();
     return;
   }
+  // Stack v0.5.41 (L1b): hide the ORIGINAL row while the sheet is open
+  // — the clone sits above the dimmed backdrop, so a visible original
+  // doubles the row (video 05:53: frame 0.00s showed the row twice).
+  // visibility:hidden keeps the layout (no scroll jump), unlike
+  // display:none. The clone is pointer-events:none, so taps still pass
+  // through to the overlay. Restored by closeGroupActionSheet.
+  if (row.style.visibility !== "hidden") row.style.visibility = "hidden";
   const r = row.getBoundingClientRect();
   const candidate: HeldSpotlightRect = {
     left: r.left,
@@ -1338,52 +1459,46 @@ function refreshHeldSpotlight(): void {
     logHeldSpotlightGeom("refresh-no-rect");
     return;
   }
-  heldSpotlightRect = clamped;
+  // Stack v0.5.41 (L1b): ONE layout computation (grow + center + menu
+  // placement, see computeFinalSpotlightLayout) instead of the 0.5.40
+  // sequence of three style writes (position -> grow -> center ->
+  // menu), each of which could paint. The menu size is measured live
+  // when possible; before its first layout the pre-open estimate is
+  // used (positionHeldMenu stays the post-render fallback).
+  const menuSize: HeldMenuSize =
+    menuEl && menuEl.offsetWidth > 0 && menuEl.offsetHeight > 0
+      ? { width: menuEl.offsetWidth, height: menuEl.offsetHeight }
+      : estimateHeldMenuSize(heldMenuItemCount(groupActionSheet));
+  const contentHeight = spotEl ? spotEl.scrollHeight : clamped.height;
+  const layout = computeFinalSpotlightLayout(clamped, contentHeight, menuSize, window.innerWidth, window.innerHeight);
+  if (!layout) {
+    positionHeldMenu();
+    logHeldSpotlightGeom("refresh-no-layout");
+    return;
+  }
+  heldSpotlightRect = layout.spotRect;
+  heldMenuFinalPlacement = { top: layout.menuTop, left: layout.menuLeft };
+  // Idempotent: write styles only when the geometry actually changed —
+  // render() rebuilds #app wholesale ~every 450 ms while streaming, and
+  // rewriting identical styles each time repaints the overlay (the
+  // 0.5s total-flicker frame in the video).
+  const geomKey = `${Math.round(layout.spotRect.left)},${Math.round(layout.spotRect.top)},${Math.round(layout.spotRect.width)}x${Math.round(layout.spotRect.height)}|menu ${Math.round(layout.menuTop)},${Math.round(layout.menuLeft)}`;
+  // (A hidden clone must still be un-hidden even when the geometry is
+  // unchanged — e.g. the row scrolled back after a no-rect pass.)
+  if (geomKey === heldSpotlightAppliedGeom && spotEl?.style.display !== "none") return;
+  heldSpotlightAppliedGeom = geomKey;
   if (spotEl) {
-    spotEl.style.display = "";
-    spotEl.style.left = `${clamped.left}px`;
-    spotEl.style.top = `${clamped.top}px`;
-    spotEl.style.width = `${clamped.width}px`;
-    spotEl.style.height = `${clamped.height}px`;
-    const contentHeight = spotEl.scrollHeight;
-    // Stack v0.5.40 (L1, follow-up): the final box height comes from
-    // the CONTENT capped to the viewport — NOT from the 0.5.39 grow
-    // cap (vh - clamped.top - 8). The old cap kept a bottom-clipped
-    // row short even after centering, so its lower rows stayed hidden
-    // behind overflow:hidden (proven 15:38 WIB: row 296 px at top
-    // 751, vh ~900 — clamp left ~149 px, grow cap ~141 px, so the
-    // centered box still showed only the top 149 px). Final height =
-    // full content, capped to vh - 16; the helper below centers the
-    // rect (and returns it unchanged when it already fits, so 0.5.39
-    // positions are identical in that case).
-    const maxHeight = Math.max(20, window.innerHeight - 16);
-    const finalHeight = Math.max(clamped.height, Math.min(contentHeight, maxHeight));
-    if (finalHeight > clamped.height) {
-      logDiag(`[muse-longpress] spotlight grew height ${Math.round(clamped.height)} -> ${Math.round(finalHeight)} (content ${contentHeight})`);
-    }
-    heldSpotlightRect = { left: clamped.left, top: clamped.top, width: clamped.width, height: finalHeight };
+    if (spotEl.style.display === "none") spotEl.style.display = "";
+    spotEl.style.left = `${layout.spotRect.left}px`;
+    spotEl.style.top = `${layout.spotRect.top}px`;
+    spotEl.style.width = `${layout.spotRect.width}px`;
+    spotEl.style.height = `${layout.spotRect.height}px`;
   }
-  // Stack v0.5.40 (L1): a row clipped top/bottom is CENTERED in the
-  // viewport so the whole clone is on screen (phone test 2026-12-10
-  // 15:38 WIB: the "5 files" card's bottom rows were cut off). The
-  // menu is placed from the centered rect by positionHeldMenu below,
-  // with the B3 intersection guard unchanged. A rect that already
-  // fits is returned unchanged by the helper, so 0.5.39 positions
-  // are identical in that case.
-  const finalRect = heldSpotlightRect;
-  const centered = computeCenteredSpotlightRect(finalRect, window.innerWidth, window.innerHeight);
-  const centeredMoved = centered !== null && (centered.top !== finalRect.top || centered.left !== finalRect.left);
-  if (centered) {
-    heldSpotlightRect = centered;
-    if (spotEl) {
-      spotEl.style.left = `${centered.left}px`;
-      spotEl.style.top = `${centered.top}px`;
-      spotEl.style.width = `${centered.width}px`;
-      spotEl.style.height = `${centered.height}px`;
-    }
+  if (menuEl) {
+    menuEl.style.top = `${layout.menuTop}px`;
+    menuEl.style.left = `${layout.menuLeft}px`;
   }
-  positionHeldMenu();
-  logHeldSpotlightGeom(centeredMoved ? "refresh-centered" : "refresh");
+  logHeldSpotlightGeom("refresh");
 }
 
 /** Stack v0.5.27 (V1/V4): a media attachment as the frontend needs it
@@ -6954,9 +7069,11 @@ function renderSharePickModal(state: ManagerSnapshot): string {
  * the held row instead (positionHeldMenu: above it when the row sits
  * low, below it when it sits high; never covering it). Same actions
  * as before, reusing the existing data-attribute handlers via the
- * sheet-action binding in bindEvents. The menu has no inline top/left:
- * positionHeldMenu sets them synchronously at the end of render(),
- * before paint. */
+ * sheet-action binding in bindEvents. Stack v0.5.41 (L1b): the menu
+ * carries the precomputed final inline top/left (heldMenuFinalPlacement,
+ * set by openSheet before the opening render) — positionHeldMenu is
+ * only the post-render fallback now, so the menu never flashes at the
+ * CSS default top:8px; left:8px. */
 function renderGroupActionSheet(): string {
   const sheet = groupActionSheet;
   if (!sheet) return "";
@@ -6981,16 +7098,119 @@ function renderGroupActionSheet(): string {
   return `
     <div class="group-action-sheet-overlay${animateClass}" id="group-action-sheet-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("消息操作")}">
       ${spotlight}
-      <div class="group-action-menu${animateClass}" role="menu">
+      <div class="group-action-menu${animateClass}" role="menu"${heldMenuFinalPlacement ? ` style="top:${heldMenuFinalPlacement.top}px;left:${heldMenuFinalPlacement.left}px;"` : ""}>
         <div class="group-action-sheet-title">${escapeHtml(sheet.senderName)}</div>
         ${sheet.canReply ? item("reply", ICON_REPLY, t("回复")) : ""}
         ${sheet.hasText ? item("copy", ICON_COPY, t("复制")) : ""}
+        ${sheet.hasText ? item("select-text", ICON_SELECT_TEXT, t("选择文本")) : ""}
         ${sheet.canSync ? item("sync", ICON_REFRESH, t("同步回复")) : ""}
         ${sheet.hasText ? item("pin", ICON_PIN, t("沉淀到共享上下文")) : ""}
         ${sheet.imageRef ? item("download-image", ICON_UPDATE, t("下载图片")) : ""}
         ${sheet.imageRef ? item("share-image", ICON_EXPORT, t("分享图片")) : ""}
         <button class="group-action-sheet-btn cancel" id="group-action-sheet-cancel-btn" type="button">${tHtml("取消")}</button>
       </div>
+    </div>`;
+}
+
+/** Stack v0.5.41 (S1): the selectable text element of one message — the
+ * same .group-msg-text node the streaming fast path updates. Null when
+ * the bubble has no text or is gone from the DOM. */
+function textSelectTargetEl(msgId: string): HTMLElement | null {
+  return document.querySelector<HTMLElement>(
+    `.group-msg[data-msg-id="${CSS.escape(msgId)}"] .group-msg-text`
+  );
+}
+
+/** Stack v0.5.41 (S1): leave text-select mode and drop any selection. */
+function exitTextSelectMode(): void {
+  const sel = window.getSelection();
+  if (sel) sel.removeAllRanges();
+  textSelectMode = null;
+  pendingTextSelectMsgId = null;
+}
+
+/** Stack v0.5.41 (S1): activate / maintain text-select mode after a
+ * render. Pending activation (the sheet closed first, so the fresh
+ * bubble only exists now) selects the WHOLE bubble text via the
+ * Selection API — the native handles appear and the user drags to
+ * narrow. An active mode is kept across re-renders: a wholesale
+ * rebuild drops the native selection, so it is restored to the full
+ * bubble text ONLY when the user has no live selection inside the
+ * bubble (never fight a drag-narrow). The mode ends when the group
+ * changes or the bubble leaves the DOM. Returns true when it just
+ * exited an active mode (caller re-renders to drop the bar). */
+function syncTextSelectMode(state: ManagerSnapshot): boolean {
+  if (pendingTextSelectMsgId) {
+    const msgId = pendingTextSelectMsgId;
+    pendingTextSelectMsgId = null;
+    const el = textSelectTargetEl(msgId);
+    if (el && state.activeGroupId) {
+      textSelectMode = { msgId, groupId: state.activeGroupId };
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        sel.addRange(range);
+      }
+    }
+  }
+  if (!textSelectMode) return false;
+  if (textSelectMode.groupId !== state.activeGroupId) {
+    exitTextSelectMode();
+    return true;
+  }
+  const el = textSelectTargetEl(textSelectMode.msgId);
+  if (!el) {
+    exitTextSelectMode();
+    return true;
+  }
+  const sel = window.getSelection();
+  const inside = Boolean(sel && sel.rangeCount > 0 && el.contains(sel.anchorNode));
+  if (!inside && sel) {
+    sel.removeAllRanges();
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    sel.addRange(range);
+  }
+  return false;
+}
+
+/** Stack v0.5.41 (S1): tap-outside / Escape exits text-select mode.
+ * Attached exactly once — bindEvents runs on every render. A tap
+ * inside the bar or inside the selected bubble is not "outside".
+ * (Android hardware Back leaves the group chat — see session_manager —
+ * which ends the mode via the group check in syncTextSelectMode.) */
+function bindTextSelectOutsideOnce(): void {
+  if (textSelectOutsideBound) return;
+  textSelectOutsideBound = true;
+  document.addEventListener("click", (e) => {
+    if (!textSelectMode) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest?.("#text-select-bar")) return;
+    if (target?.closest?.(`.group-msg[data-msg-id="${CSS.escape(textSelectMode.msgId)}"]`)) return;
+    exitTextSelectMode();
+    render();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && textSelectMode) {
+      exitTextSelectMode();
+      render();
+    }
+  });
+}
+
+/** Stack v0.5.41 (S1): small floating bar while text-select mode is
+ * active (reuses .mini-btn) — Copy copies the current selection (the
+ * whole bubble when nothing was narrowed), Done exits. Hidden when
+ * the mode belongs to another group (group switches re-render). */
+function renderTextSelectBar(): string {
+  if (!textSelectMode) return "";
+  if (snapshot && textSelectMode.groupId !== snapshot.activeGroupId) return "";
+  return `
+    <div id="text-select-bar" class="text-select-bar" role="toolbar" aria-label="${tHtml("选择文本")}">
+      <button class="mini-btn primary-text" id="text-select-copy-btn" type="button">${tHtml("复制")}</button>
+      <button class="mini-btn" id="text-select-done-btn" type="button">${tHtml("完成")}</button>
     </div>`;
 }
 
@@ -13273,6 +13493,7 @@ function render(): void {
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
           ${renderGroupActionSheet()}
+          ${renderTextSelectBar()}
           ${renderMediaLightbox()}
           ${renderVideoFullscreenOverlay()}
         </div>
@@ -13305,6 +13526,7 @@ function render(): void {
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
           ${renderGroupActionSheet()}
+          ${renderTextSelectBar()}
           ${renderMediaLightbox()}
           ${renderVideoFullscreenOverlay()}
         </div>
@@ -13321,6 +13543,7 @@ function render(): void {
         ${renderDownloadToast()}
         ${renderModal(snapshot, provider)}
         ${renderGroupActionSheet()}
+        ${renderTextSelectBar()}
         ${renderMediaLightbox()}
         ${renderVideoFullscreenOverlay()}
       </div>
@@ -13403,6 +13626,16 @@ function render(): void {
 }
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
+  // Stack v0.5.41 (S1): tap-outside / Escape listener (once) + activate
+  // or maintain text-select mode for this render.
+  bindTextSelectOutsideOnce();
+  if (syncTextSelectMode(state)) {
+    // The mode just ended (group changed / bubble gone) — drop the bar
+    // on the next tick instead of re-entering render() mid-render.
+    window.setTimeout(() => {
+      if (!textSelectMode) render();
+    }, 0);
+  }
   // Stack v0.5.27 (V1): the video retry budget resets when the open
   // group changes (one "view session" per group).
   if (state.activeGroupId !== lastVideoGroupId) {
@@ -14827,10 +15060,48 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         logDiag(
           `[muse-longpress] open capture rect=${Math.round(candidate.left)},${Math.round(candidate.top)},${Math.round(candidate.width)}x${Math.round(candidate.height)} outcome=${valid ? "valid" : heldSpotlightRect ? "clamped" : "null"}`
         );
+        // Stack v0.5.41 (L1b): compute the FINAL layout BEFORE the first
+        // render — grow + center + menu placement in one call — so the
+        // opening HTML already carries the final inline styles for the
+        // clone AND the menu. The 0.5.40 opening painted three
+        // intermediate layouts (clone at the raw rect, then grown, then
+        // centered; menu at the CSS 8,8 fallback until positionHeldMenu
+        // ran) — the double row + misplaced menu + flicker in the
+        // video. The live row's full height is its content height (the
+        // clone's scrollHeight measures the same value after mount);
+        // the menu size is estimated pre-render and corrected
+        // post-render by refreshHeldSpotlight / positionHeldMenu when
+        // it can be measured.
+        if (heldSpotlightRect && groupActionSheet) {
+          const openLayout = computeFinalSpotlightLayout(
+            heldSpotlightRect,
+            candidate.height,
+            estimateHeldMenuSize(heldMenuItemCount(groupActionSheet)),
+            window.innerWidth,
+            window.innerHeight
+          );
+          if (openLayout) {
+            heldSpotlightRect = openLayout.spotRect;
+            heldMenuFinalPlacement = { top: openLayout.menuTop, left: openLayout.menuLeft };
+          }
+        }
       } else {
         heldSpotlightRect = null;
         heldSpotlightHtml = null;
         logDiag("[muse-longpress] open capture: no live row");
+        // Stack v0.5.41 (L1b): no row rect — the menu still gets a
+        // precomputed placement near the press point (never the 8,8
+        // CSS fallback), with the estimated menu size.
+        if (groupActionSheet) {
+          const estMenu = estimateHeldMenuSize(heldMenuItemCount(groupActionSheet));
+          heldMenuFinalPlacement = computeHeldMenuFallbackPlacement(
+            estMenu.width,
+            estMenu.height,
+            window.innerWidth,
+            window.innerHeight,
+            heldMenuFallbackPoint
+          );
+        }
       }
       // Stack v0.5.38: this rebuild is the opening render — the menu
       // + spotlight animate in here, and render() clears the flag so
@@ -14851,6 +15122,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const touch = e.touches[0];
         if (touch) heldMenuFallbackPoint = { x: touch.clientX, y: touch.clientY };
         lpFired = false;
+        // Stack v0.5.41 (S1): no long-press sheet on the bubble being
+        // text-selected — the user is dragging the native handles.
+        if (textSelectMode?.msgId === msgId) return;
         if (lpTimer !== null) window.clearTimeout(lpTimer);
         lpTimer = window.setTimeout(() => {
           lpFired = true;
@@ -14876,6 +15150,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
     bubble.addEventListener("contextmenu", (e) => {
       e.preventDefault();
+      // Stack v0.5.41 (S1): no sheet on the bubble being text-selected.
+      if (textSelectMode?.msgId === msgId) return;
       // Stack v0.5.39 (B2): press point for the menu fallback (desktop).
       heldMenuFallbackPoint = { x: e.clientX, y: e.clientY };
       openSheet();
@@ -14912,6 +15188,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         await saveOrShareImage(sheetImageRef, "share");
         return;
       }
+      if (action === "select-text" && sheetMsgId && state.activeGroupId) {
+        // Stack v0.5.41 (S1): enter select mode on the LIVE bubble
+        // after the sheet closes — the clone is pointer-events:none
+        // and dies with the sheet, so selection targets the real row.
+        // syncTextSelectMode (bindEvents) applies the selection once
+        // the rebuild has recreated the bubble.
+        textSelectMode = { msgId: sheetMsgId, groupId: state.activeGroupId };
+        pendingTextSelectMsgId = sheetMsgId;
+        render();
+        return;
+      }
       if (!sheetMsgId || !state.activeGroupId) {
         render();
         return;
@@ -14942,6 +15229,27 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       render();
     });
+  });
+
+  // Stack v0.5.41 (S1): floating bar actions. Copy copies the current
+  // selection (or the whole bubble when the user did not narrow it),
+  // then exits; Done just exits. Both clear the native selection.
+  document.querySelector("#text-select-copy-btn")?.addEventListener("click", async () => {
+    const mode = textSelectMode;
+    if (!mode) return;
+    const selected = window.getSelection()?.toString() ?? "";
+    let text = selected;
+    if (!text.trim()) {
+      const g = state.groupChats.find((gg) => gg.id === mode.groupId);
+      text = g?.messages.find((m) => m.id === mode.msgId)?.content ?? "";
+    }
+    exitTextSelectMode();
+    if (text) await copyTextWithFlash(text, null);
+    render();
+  });
+  document.querySelector("#text-select-done-btn")?.addEventListener("click", () => {
+    exitTextSelectMode();
+    render();
   });
 
   // Stack v0.5.30 (D4): video fullscreen is a frontend overlay (same

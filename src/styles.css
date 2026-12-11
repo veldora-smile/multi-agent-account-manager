@@ -5191,6 +5191,18 @@ body,
   border-color: rgba(94, 122, 99, 0.32);
 }
 
+/* Stack v0.5.41 (U1): the OpenAI API / Local CLI kind toggle reads as
+   active like .workflow-mode-btn.active / .wizard-choice.selected —
+   sage background + sage border + primary text (was text/border color
+   only via .mini-btn.primary-text). Scoped to the switch so other
+   primary-text mini buttons (Chat, save) are untouched. */
+.ext-kind-switch .mini-btn.primary-text {
+  background: var(--primary-soft);
+  border-color: rgba(94, 122, 99, 0.35);
+  color: var(--primary);
+  font-weight: 650;
+}
+
 .mini-btn.danger-text {
   color: #dc2626;
 }
@@ -5475,19 +5487,28 @@ body,
   font-weight: 600;
 }
 
+/* Stack v0.5.41 (U1): card geometry matches .wizard-choice (radius
+   12 px, padding 10x12) — was 9 px / 7x9. */
 .ext-agent-card {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  padding: 7px 9px;
+  padding: 10px 12px;
   border: 1px solid var(--border);
-  border-radius: 9px;
+  border-radius: 12px;
   background: var(--stage-bg);
 }
 
-.ext-agent-main {
+/* Stack v0.5.41 (U1): scoped to the card — the bare .ext-agent-main
+   column rule above serves the custom-site .ext-agent-item (its title
+   sits ABOVE its sub), so the row direction must NOT be set on the
+   shared class. This rule wins for the card by specificity (the
+   column rule's flex-direction is the bug: avatar stacked above the
+   name instead of a [avatar][name+sub][actions] row). */
+.ext-agent-card .ext-agent-main {
   display: flex;
+  flex-direction: row;
   align-items: center;
   gap: 8px;
   min-width: 0;
@@ -5547,6 +5568,14 @@ body,
   background: rgba(143, 179, 152, 0.2);
   /* Stack v0.5.7: was a blue border — now sage so the selected mode reads
      clearly in dark theme. */
+  border-color: rgba(143, 179, 152, 0.55);
+  color: #a9c6ae;
+}
+
+/* Stack v0.5.41 (U1): dark-theme twin of the kind-switch active
+   treatment above (same sage values as the workflow-mode dark rule). */
+:root[data-theme="dark"] .ext-kind-switch .mini-btn.primary-text {
+  background: rgba(143, 179, 152, 0.2);
   border-color: rgba(143, 179, 152, 0.55);
   color: #a9c6ae;
 }
@@ -13310,10 +13339,10 @@ body.wx-col-resizing * {
 }
 /* Stack v0.5.38: WA-iPhone floating menu — replaces the bottom sheet
    (.group-action-sheet, deleted: it covered the bottom-most message).
-   A compact menu floating next to the held row, positioned by
-   positionHeldMenu (inline top/left, set synchronously at the end of
-   render()). The 8 px top/left is only the fallback when no valid row
-   rect exists yet. */
+   A compact menu floating next to the held row, positioned from the
+   precomputed final layout (inline top/left from openSheet, 0.5.41
+   L1b; positionHeldMenu is only the post-render fallback). The 8 px
+   top/left is only the fallback when no valid row rect exists yet. */
 .group-action-menu {
   position: absolute;
   z-index: 2;
@@ -13328,6 +13357,22 @@ body.wx-col-resizing * {
 }
 .group-action-menu.animate-in {
   animation: held-menu-in 0.15s ease-out;
+}
+/* Stack v0.5.41 (S1): floating Copy / Done bar while text-select mode
+   is active. Fixed above the mobile bottom nav; reuses .mini-btn. */
+.text-select-bar {
+  position: fixed;
+  left: 50%;
+  bottom: 84px;
+  transform: translateX(-50%);
+  z-index: 90;
+  display: flex;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--list-bg, #ffffff);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  box-shadow: 0 8px 32px rgba(15, 23, 42, 0.25);
 }
 @keyframes held-spotlight-in {
   from {
