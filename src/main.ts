@@ -837,6 +837,7 @@ const ICON_SELECT_TEXT = `<svg width="13" height="13" viewBox="0 0 24 24" fill="
 const ICON_REPLY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>`;
 const ICON_SEARCH = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>`;
 /** Stack v0.5.5: icon-only send button for the group composer. */
+const ICON_STOP = `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>`;
 const ICON_SEND = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>`;
 const ICON_EXPORT = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg>`;
 const ICON_CONTACTS = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>`;
@@ -2559,7 +2560,6 @@ let lastGroupListScroll = 0;
  * from snapping back to the top when render() rebuilds #app. Reset to
  * 0 while the drawer is closed so a fresh open starts at the top. */
 let mobileGroupDrawerScrollTop = 0;
-let shouldAnimateModal = false;
 /** Stack v0.5.25 (F10): ids of group messages already painted, so only
  * newly arrived bubbles play the entrance animation — render() rebuilds
  * #app wholesale, so an animation on every bubble would replay on each
@@ -2605,7 +2605,6 @@ const surfaceClosingKeys = new Set<string>();
 const surfaceClosingIdentity = new Map<string, string | null>();
 const surfaceCloseTimers = new Map<string, number>();
 const surfaceCloseApply = new Map<string, () => void>();
-let pendingScreenMotion: "forward" | "back" | null = null;
 
 /** Stack v0.5.47 (pure): how long a wholesale snapshot render must
  * wait while the chat list is actively scrolling. Rebuilding #app
@@ -2623,6 +2622,33 @@ function snapshotScrollRenderDelayMs(
   const quietMs = scrollActiveUntilMs - nowMs + 16;
   const capMs = deferStartedAtMs ? deferStartedAtMs + 900 - nowMs : 900;
   return Math.max(0, Math.min(quietMs, capMs));
+}
+
+/** Stack v0.5.48 (A): snapshot renders also wait out an active
+ * gesture (swipe-reply, long-press, pull-to-refresh, second
+ * long-press) — rebuilding #app mid-gesture replaced the row under
+ * the finger and snapped transform/hint/indicator. Same 900 ms
+ * starvation cap as scroll-quiet. Pure, Node-tested verbatim. */
+function snapshotRenderDelayMs(
+  nowMs: number,
+  scrollActiveUntilMs: number,
+  gestureActiveUntilMs: number,
+  deferStartedAtMs: number
+): number {
+  const scrollDelay = snapshotScrollRenderDelayMs(
+    nowMs,
+    scrollActiveUntilMs,
+    deferStartedAtMs
+  );
+  if (nowMs >= gestureActiveUntilMs) return scrollDelay;
+  const capMs = deferStartedAtMs ? deferStartedAtMs + 900 - nowMs : 900;
+  const gestureDelay = Math.max(0, Math.min(gestureActiveUntilMs - nowMs + 16, capMs));
+  return Math.max(scrollDelay, gestureDelay);
+}
+
+let gestureRenderHoldUntilMs = 0;
+function holdSnapshotRenders(ms: number): void {
+  gestureRenderHoldUntilMs = Math.max(gestureRenderHoldUntilMs, Date.now() + ms);
 }
 
 /** Pure: which surfaces newly opened (or changed identity) between two
@@ -2687,6 +2713,23 @@ function surfaceMotionClass(key: SurfaceMotionKey): string {
   return surfaceAnimateInKeys.has(key) ? " animate-in" : "";
 }
 
+/** Stack v0.5.48 (A): mention/slash menu open-state lives OUTSIDE
+ * bindEvents so a snapshot render (wholesale rebuild, menu node
+ * recreated hidden) restores the open menu with same query/caret/
+ * active item instead of dropping it mid-typing. `restore` marks
+ * the re-show after a rebuild: no pop-in replay for it. */
+const composerMenuOpenState = new Map<
+  string,
+  { caret: number; idx: number; restore: boolean }
+>();
+function showComposerMenu(el: HTMLElement): void {
+  const wasHidden = el.hidden;
+  el.hidden = false;
+  const st = composerMenuOpenState.get(el.id);
+  el.classList.toggle("animate-in", wasHidden && !st?.restore);
+  if (st) st.restore = false;
+}
+
 function surfaceClosingClass(key: SurfaceMotionKey): string {
   return surfaceClosingKeys.has(key) ? " is-closing" : "";
 }
@@ -2714,12 +2757,11 @@ function syncSurfaceMotion(next: Record<string, string | null>): void {
   }
 }
 
-/** Screen transition (tab switch / open chat / back): armed only by a
- * user navigation action, consumed by the next render — snapshot
- * renders never arm it, so it cannot replay on incoming messages. */
-function armScreenMotion(dir: "forward" | "back"): void {
-  pendingScreenMotion = dir;
-}
+/** Stack v0.5.48 (A): screen transitions REMOVED — two attempts
+ * (0.5.46 fade, 0.5.47 opaque slide) both glitched on the phone
+ * WebView (double-exposure / ghost rows). Navigation is instant
+ * again, like before 0.5.46. The 0.5.47 scroll-quiet snapshot
+ * deferral below is kept exactly. */
 
 function closeLightboxAnimated(): void {
   if (mediaLightbox) {
@@ -2764,17 +2806,29 @@ function closeTopicsSheetAnimated(): void {
   }
 }
 
+/** Stack v0.5.48 (A): stable identity — animate only the first
+ * appearance; switching reply target updates in place. */
 function replyPreviewIdentity(): string | null {
-  const ids = [
-    ...Object.values(groupReplyTo).map((r) => r.msgId),
-    ...Object.values(directReplyTo).map((r) => r.msgId),
-  ];
-  return ids.length ? ids.join(",") : null;
+  const any =
+    Object.keys(groupReplyTo).length > 0 || Object.keys(directReplyTo).length > 0;
+  return any ? "open" : null;
+}
+
+/** Stack v0.5.48 (A): pure — negative animation delay keeping the
+ * Thinking dot phase continuous across wholesale renders (a fresh
+ * node otherwise restarts the pulse every snapshot). Cycle 1200 ms,
+ * dots offset 150 ms. Node-tested verbatim. */
+function thinkingDotDelayMs(nowMs: number, idx: number): number {
+  const cycle = 1200;
+  return -(((nowMs + idx * 150) % cycle) + cycle) % cycle;
 }
 
 /** Stack v0.5.46 (motion): animated Thinking dots (opacity only). */
 function thinkingDotsHtml(): string {
-  return `<span class="thinking-dots" aria-hidden="true"><i></i><i></i><i></i></span>`;
+  const now = Date.now();
+  const dot = (idx: number) =>
+    `<i style="animation-delay:${thinkingDotDelayMs(now, idx)}ms"></i>`;
+  return `<span class="thinking-dots" aria-hidden="true">${dot(0)}${dot(1)}${dot(2)}</span>`;
 }
 
 const pendingBubbleMsgIds = new Set<string>();
@@ -2816,6 +2870,12 @@ function animateExpandHeight(el: HTMLElement | null, fromPx: number): void {
   if (Math.abs(toPx - fromPx) < 2) return;
   const scroller = el.closest<HTMLElement>(".group-messages");
   const topBefore = el.getBoundingClientRect().top;
+  // Stack v0.5.48 (A): interruption lands final — a snapshot render
+  // mid-expand rebuilds the node at its final height (state already
+  // toggled); the token + connected guard stop this timer writing
+  // stale inline height/transition onto a detached or newer node.
+  const token = String(Number(el.dataset.expandToken ?? "0") + 1);
+  el.dataset.expandToken = token;
   el.style.overflow = "hidden";
   el.style.height = `${fromPx}px`;
   if (scroller) {
@@ -2825,6 +2885,7 @@ function animateExpandHeight(el: HTMLElement | null, fromPx: number): void {
   el.style.transition = "height 180ms cubic-bezier(0.2, 0, 0, 1)";
   el.style.height = `${toPx}px`;
   window.setTimeout(() => {
+    if (!el.isConnected || el.dataset.expandToken !== token) return;
     el.style.transition = "";
     el.style.height = "";
     el.style.overflow = "";
@@ -2868,26 +2929,26 @@ function playReorderFlip(attr: string, before: Map<string, number>): void {
       row.style.transition = "none";
       row.style.transform = `translateY(${dy}px)`;
       requestAnimationFrame(() => {
+        // Stack v0.5.48 (A): render mid-FLIP lands final — never
+        // write transform/transition onto a detached row.
+        if (!row.isConnected) return;
         row.style.transition =
           "transform 180ms cubic-bezier(0.2, 0, 0, 1)";
         row.style.transform = "";
         window.setTimeout(() => {
-          row.style.transition = "";
+          if (row.isConnected) row.style.transition = "";
         }, 210);
       });
     });
 }
 
+/** Stack v0.5.48 (A): stable identity — adding/removing chips
+ * updates in place, no whole-row pop replay. */
 function attachRowIdentity(): string | null {
-  const names = [
-    ...Object.values(groupStagedFiles).flatMap((files) =>
-      files.map((f) => f.name)
-    ),
-    ...Object.values(directAttachedFiles).flatMap((files) =>
-      files.map((f) => f.name)
-    ),
-  ];
-  return names.length ? names.join(",") : null;
+  const any =
+    Object.values(groupStagedFiles).some((files) => files.length > 0) ||
+    Object.values(directAttachedFiles).some((files) => files.length > 0);
+  return any ? "open" : null;
 }
 
 let modalOverlayScrollTop = 0;
@@ -2901,9 +2962,18 @@ let dashTableScrollTop = 0;
  * modal opened — focus returns to it when the modal closes. */
 let chatInputFocusedBeforeModal = false;
 
+/** Stack v0.5.48 (A): modal gating unified into syncSurfaceMotion
+ * (identity = modal kind): the CARD settles once on open / kind
+ * change, snapshot renders while open never replay, same-kind
+ * updates never replay. The overlay itself never fades (that was
+ * the double-exposure: page showing through the translucent blur
+ * layer); the blur backdrop stays, appearing instantly and stable.
+ * Mobile direct fullscreen is a screen, not a modal — no motion. */
 function modalOverlayClass(): string {
-  if (surfaceClosingKeys.has("modal")) return "inline-modal is-closing";
-  return shouldAnimateModal ? "inline-modal animate-in" : "inline-modal";
+  if (modal.kind === "cue-auth" && snapshot && isMobilePlatform(snapshot.platform)) {
+    return "inline-modal";
+  }
+  return `inline-modal${surfaceMotionClass("modal")}`;
 }
 const groupDrafts: Record<string, string> = {};
 const groupTargets: Record<string, AccountKey[]> = {};
@@ -8073,19 +8143,11 @@ async function setModal(next: ModalMode): Promise<void> {
   const prevKind = modal.kind;
   const wasActive = prevKind !== "none";
   const isActive = next.kind !== "none";
-  // Stack v0.5.46 (motion): modal exit — keep the modal mounted with
-  // .is-closing for the fade/scale-out, then run the real close
-  // (set_modal_active, focus restore) in the recursive call. A second
-  // close request finishes immediately; opening another modal cancels
-  // the exit. Callers awaiting setModal(none) see the modal gone
-  // ~120 ms later; sequencing into another modal is unaffected.
-  if (wasActive && !isActive) {
-    beginSurfaceClose("modal", () => {
-      void setModal(next);
-    });
-    return;
-  }
-  if (isActive) cancelSurfaceClose("modal");
+  // Stack v0.5.48 (A): modal close is INSTANT again (pre-0.5.46
+  // behaviour). The 0.5.46 .is-closing fade replayed on every
+  // snapshot render inside the exit window (new node, animation
+  // restarts) — the flickering semi-transparent modal on the phone.
+  // Direct fullscreen likewise closes with no exit delay.
   // Stack v0.5.37 (X5): remember whether the group composer had
   // focus when a modal opened, so focus can return to it when the
   // modal closes. The U5 visualViewport keyboard logic is untouched.
@@ -8106,7 +8168,6 @@ async function setModal(next: ModalMode): Promise<void> {
         void applyFrontendUiZoom(savedZoom, false);
       }
     }
-    shouldAnimateModal = isActive;
     modalOverlayScrollTop = 0;
     groupMemberPickerScrollTop = 0;
     modalCardScrollTop = 0;
@@ -8191,7 +8252,6 @@ async function callCommand(
         optimisticSwitching = null;
         // Stack v0.5.46 (motion): opening a group/direct chat slides
         // in — armed here so only the settling render animates.
-        armScreenMotion("forward");
         render();
         restoreScrollPosition();
       }
@@ -9082,6 +9142,7 @@ function bindSecondPressOnce(): void {
       }
       const touch = e.touches[0];
       if (!touch) return;
+      holdSnapshotRenders(650); // 0.5.48 (A): clone not rebuilt mid-press
       if (secondPress?.timer) window.clearTimeout(secondPress.timer);
       const press = {
         kind,
@@ -13454,7 +13515,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
             // stays 20000 (group: 4000) because the direct composer
             // carries inline text attachments (B2) — deliberate.
             hasBusyMsg
-              ? `<button id="cue-direct-stop-btn" class="btn danger-outline group-send-btn" type="button" data-stop-msg-id="${escapeHtml(allMessages.slice().reverse().find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued" || m.status === "conn_down")?.id ?? "")}">${tHtml("停止")}</button>`
+              ? `<button id="cue-direct-stop-btn" class="btn danger-outline group-send-btn ${isMobile ? "icon-only" : ""}" type="button" title="${tHtml("停止")}" aria-label="${tHtml("停止")}" data-stop-msg-id="${escapeHtml(allMessages.slice().reverse().find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued" || m.status === "conn_down")?.id ?? "")}">${isMobile ? ICON_STOP : tHtml("停止")}</button>`
               : `<button id="cue-direct-send-btn" class="btn primary group-send-btn ${isMobile ? "icon-only" : ""}" type="button" title="${tHtml("发送")}" aria-label="${tHtml("发送")}" ${cueDirectSending ? "disabled" : ""}>${isMobile ? ICON_SEND : cueDirectSending ? t("发送中…") : t("发送")}</button>`
           }
         </div>
@@ -16769,9 +16830,9 @@ function render(): void {
     "topics-sheet": directTopicsSheetOpen ? "open" : null,
     "quick-menu": mobileQuickMenuOpen ? "open" : null,
     "notice-toast": snapshot.notice?.trim() || null,
-    "download-toast": downloadToast
-      ? `${downloadToast.id}:${downloadToast.status}`
-      : null,
+    // Stack v0.5.48 (A): identity = download id only — a status
+    // change updates the toast in place, no entrance replay.
+    "download-toast": downloadToast ? String(downloadToast.id) : null,
     modal: modal.kind !== "none" ? modal.kind : null,
     drawer: desktopDrawerOpen ? "open" : null,
     "group-sheet": groupActionSheet ? "open" : null,
@@ -16932,34 +16993,6 @@ function render(): void {
   if (detailDrawerEl && !detailDrawerWasOpen) detailDrawerEl.classList.add("animate-in");
   const cueDrawerEl = document.querySelector(".cue-direct-drawer");
   if (cueDrawerEl && !cueDrawerWasOpen) cueDrawerEl.classList.add("animate-in");
-  // Stack v0.5.46 (motion): screen transition armed only by a user
-  // navigation action (tab/open/back), consumed by this render.
-  if (pendingScreenMotion) {
-    // Stack v0.5.47: when the mobile direct chat overlay is up it owns
-    // the transition (opaque slide in CSS) — never animate the list
-    // underneath it as well, that stacked two moving screens.
-    const screenEl = document.querySelector(".direct-fullscreen-overlay")
-      ? null
-      : (document.querySelector<HTMLElement>(".mobile-im-body") ??
-        document.querySelector<HTMLElement>(
-          ".group-chat-stage:not(.cue-direct-stage)"
-        ) ??
-        document.querySelector<HTMLElement>(".wx-stage"));
-    if (screenEl) {
-      const motionClass =
-        pendingScreenMotion === "forward"
-          ? "screen-motion-forward"
-          : "screen-motion-back";
-      screenEl.classList.add(motionClass);
-      // Remove the class once the slide ends so no transform/layer
-      // lingers over the scroll container while the user scrolls.
-      window.setTimeout(() => {
-        screenEl.classList.remove("screen-motion-forward", "screen-motion-back");
-      }, 220);
-    }
-    pendingScreenMotion = null;
-  }
-
   bindEvents(snapshot, provider);
   if (accountInputSelection) {
     // Stack v0.5.35 (R12): on mobile, do NOT re-focus the group
@@ -17002,7 +17035,6 @@ function render(): void {
   // re-renders do not replay the animation.
   heldMenuAnimateIn = false;
   directMenuAnimateIn = false;
-  shouldAnimateModal = false;
   // Stack v0.5.46 (motion): entrance flags consumed by this render.
   surfaceAnimateInKeys.clear();
   if (
@@ -17173,12 +17205,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", () => {
       const next = btn.dataset.mobileTab as MobileTab | undefined;
       if (!next || mobileTab === next) return;
-      const tabOrder: MobileTab[] = ["messages", "contacts", "me"];
-      armScreenMotion(
-        tabOrder.indexOf(next) > tabOrder.indexOf(mobileTab)
-          ? "forward"
-          : "back"
-      );
       mobileTab = next;
       mobileQuickMenuOpen = false;
       mobileGroupToolsOpen = false;
@@ -17308,6 +17334,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (ptrScrollEl.scrollTop <= 0 && !ptrRefreshing) {
           ptrStartY = e.changedTouches[0].clientY;
           ptrPulling = true;
+          holdSnapshotRenders(400); // 0.5.48 (A): indicator sticks to finger
           ptrDist = 0;
           ptrIndicatorEl.classList.remove("ptr-snap");
         }
@@ -17321,6 +17348,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const dy = e.changedTouches[0].clientY - ptrStartY;
         if (dy > 0 && ptrScrollEl.scrollTop <= 0) {
           e.preventDefault();
+          holdSnapshotRenders(400); // 0.5.48 (A)
           ptrPendingDy = dy;
           if (!ptrRafId) ptrRafId = requestAnimationFrame(ptrApplyFrame);
         } else {
@@ -17921,7 +17949,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     mobileGroupHeaderMenuOpen = false;
     mobileMembersExpanded = false;
     mobileGroupListOpen = true;
-    armScreenMotion("back");
     render();
   });
 
@@ -17986,7 +18013,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
    * scrim edge tap in the document click handler) is how it closes. */
   document.querySelector("#wx-mob-group-tools-close-btn")?.addEventListener("click", () => {
     mobileGroupToolsOpen = false;
-    armScreenMotion("back");
     rerenderPreservingScroll();
   });
 
@@ -18028,7 +18054,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     mobileGroupHeaderMenuOpen = false;
     mobileMembersExpanded = false;
     mobileGroupToolsOpen = true;
-    armScreenMotion("forward");
     rerenderPreservingScroll();
   });
 
@@ -18294,6 +18319,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           if (dx > 10 && Math.abs(dx) > Math.abs(dy)) {
             swiping = true;
             col.classList.add("swiping");
+            holdSnapshotRenders(300); // 0.5.48 (A)
           } else {
             return;
           }
@@ -18304,6 +18330,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           return;
         }
         e.preventDefault();
+        holdSnapshotRenders(300); // 0.5.48 (A): bubble stays with finger
         lastDx = dx;
         setSlide(Math.min(dx * 0.45, 80));
       },
@@ -18593,6 +18620,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         // text-selected — the user is dragging the native handles.
         if (textSelectMode?.msgId === msgId) return;
         row.classList.add("lp-pressing");
+        holdSnapshotRenders(650); // 0.5.48 (A): no rebuild mid-press
         if (lpTimer !== null) window.clearTimeout(lpTimer);
         lpTimer = window.setTimeout(() => {
           lpFired = true;
@@ -18769,6 +18797,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         ensureHint();
         if (directTextSelectMode?.msgId === msgId) return;
         row.classList.add("lp-pressing");
+        holdSnapshotRenders(650); // 0.5.48 (A): no rebuild mid-press
         if (lpTimer !== null) window.clearTimeout(lpTimer);
         lpTimer = window.setTimeout(() => {
           lpFired = true;
@@ -18798,6 +18827,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             if (scroller && scroller.scrollWidth > scroller.clientWidth + 4) return;
             swiping = true;
             col?.classList.add("direct-swiping");
+            holdSnapshotRenders(300); // 0.5.48 (A)
           } else {
             return;
           }
@@ -18808,6 +18838,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           return;
         }
         e.preventDefault();
+        holdSnapshotRenders(300); // 0.5.48 (A)
         lastDx = dx;
         setSlide(directSwipeSlidePx(dx));
       },
@@ -20138,7 +20169,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     inputEl: HTMLTextAreaElement | null,
     menuEl: HTMLElement | null,
     onDraftChange: (nextVal: string) => void
-  ): { isOpen: () => boolean; flush: () => void; handleKeyDown: (ev: KeyboardEvent) => boolean } => {
+  ): {
+    isOpen: () => boolean;
+    flush: () => void;
+    handleKeyDown: (ev: KeyboardEvent) => boolean;
+    restore: () => void;
+  } => {
     const templates = state.promptTemplates ?? [];
     let activeStart = -1;
     let activeIdx = 0;
@@ -20160,8 +20196,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         slashRenderTimer = null;
       }
       if (menuEl) {
+        // Stack v0.5.48 (A): a hide from a detached pre-render node
+        // (blur timer) must not kill the restored menu's state.
+        if (menuEl.isConnected) composerMenuOpenState.delete(menuEl.id);
         menuEl.hidden = true;
         menuEl.innerHTML = "";
+        menuEl.classList.remove("animate-in");
       }
     };
 
@@ -20183,6 +20223,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         hide();
         return;
       }
+      const slashState = composerMenuOpenState.get(menuEl.id);
+      if (slashState) slashState.idx = activeIdx;
       if (activeIdx >= filtered.length) activeIdx = 0;
       if (activeIdx < 0) activeIdx = filtered.length - 1;
       const menuKey = filtered.map((t) => t.shortcut).join("\n");
@@ -20191,6 +20233,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         menuEl.querySelectorAll("[data-slash-idx]").length === filtered.length
       ) {
         // Same list — just move the active class, no innerHTML rebuild.
+        showComposerMenu(menuEl);
         menuEl.querySelectorAll(".group-mention-item").forEach((btn, i) => {
           btn.classList.toggle("active", i === activeIdx);
         });
@@ -20214,7 +20257,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         `
           )
           .join("");
-      menuEl.hidden = false;
+      showComposerMenu(menuEl);
       menuEl.querySelectorAll<HTMLButtonElement>("[data-slash-idx]").forEach((btn) => {
         btn.addEventListener("mousedown", (ev) => {
           ev.preventDefault();
@@ -20272,7 +20315,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       activeStart = slashStart;
       filtered = matched.slice(0, 12);
-      activeIdx = 0;
+      const prevSlash = menuEl ? composerMenuOpenState.get(menuEl.id) : undefined;
+      activeIdx = prevSlash?.restore ? Math.min(prevSlash.idx, filtered.length - 1) : 0;
+      if (menuEl) {
+        composerMenuOpenState.set(menuEl.id, {
+          caret: cursor,
+          idx: activeIdx,
+          restore: prevSlash?.restore ?? false,
+        });
+      }
       scheduleSlashRender();
     };
 
@@ -20288,6 +20339,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       // (keyboard navigation in the composer keydown handler calls this
       // before reading menu state).
       flush: flushSlashRender,
+      // Stack v0.5.48 (A): re-open after a wholesale render with
+      // the saved caret/query/active item, without pop-in replay.
+      restore: () => {
+        if (!inputEl || !menuEl) return;
+        const st = composerMenuOpenState.get(menuEl.id);
+        if (!st) return;
+        st.restore = true;
+        try {
+          inputEl.setSelectionRange(st.caret, st.caret);
+        } catch {
+          // caret restore is best-effort; sync re-derives the query
+        }
+        sync();
+        flushSlashRender();
+      },
       handleKeyDown: (ev: KeyboardEvent) => {
         if (!menuEl || menuEl.hidden || filtered.length === 0) return false;
         if (ev.key === "ArrowDown") {
@@ -20532,8 +20598,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         mentionMenuRenderTimer = null;
       }
       if (mentionMenuEl) {
+        if (mentionMenuEl.isConnected) {
+          composerMenuOpenState.delete(mentionMenuEl.id);
+        }
         mentionMenuEl.hidden = true;
         mentionMenuEl.innerHTML = "";
+        mentionMenuEl.classList.remove("animate-in");
       }
     };
 
@@ -20559,6 +20629,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         hideMentionMenu();
         return;
       }
+      const mentionState = composerMenuOpenState.get(mentionMenuEl.id);
+      if (mentionState) mentionState.idx = activeMentionIdx;
       if (activeMentionIdx >= filteredMentions.length) activeMentionIdx = 0;
       if (activeMentionIdx < 0) activeMentionIdx = filteredMentions.length - 1;
       const menuKey = filteredMentions.map((c) => c.label).join("\n");
@@ -20567,6 +20639,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         mentionMenuEl.querySelectorAll("[data-mention-idx]").length === filteredMentions.length
       ) {
         // Same list — just move the active class, no innerHTML rebuild.
+        showComposerMenu(mentionMenuEl);
         mentionMenuEl.querySelectorAll(".group-mention-item").forEach((btn, i) => {
           btn.classList.toggle("active", i === activeMentionIdx);
         });
@@ -20599,7 +20672,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           `;
         })
         .join("");
-      mentionMenuEl.hidden = false;
+      showComposerMenu(mentionMenuEl);
       mentionMenuEl.querySelectorAll<HTMLButtonElement>("[data-mention-idx]").forEach((btn) => {
         btn.addEventListener("mousedown", (ev) => {
           ev.preventDefault();
@@ -20654,7 +20727,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       activeMentionStart = activeAt.start;
       filteredMentions = matched;
-      activeMentionIdx = 0;
+      const prevMention = mentionMenuEl
+        ? composerMenuOpenState.get(mentionMenuEl.id)
+        : undefined;
+      activeMentionIdx = prevMention?.restore
+        ? Math.min(prevMention.idx, filteredMentions.length - 1)
+        : 0;
+      if (mentionMenuEl) {
+        composerMenuOpenState.set(mentionMenuEl.id, {
+          caret: cursor,
+          idx: activeMentionIdx,
+          restore: prevMention?.restore ?? false,
+        });
+      }
       scheduleMentionMenuRender();
     };
 
@@ -20757,6 +20842,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     // Stack v0.5.10 (R-1): initial state of the Review short-circuit hint
     // for a prefilled draft.
     updateReviewShortHint();
+    // Stack v0.5.48 (A): restore mention/slash menus that were open
+    // before this wholesale render (same query/caret/item, no replay).
+    const savedMention = composerMenuOpenState.get("group-mention-menu");
+    if (savedMention && mentionMenuEl) {
+      savedMention.restore = true;
+      try {
+        groupInputEl.setSelectionRange(savedMention.caret, savedMention.caret);
+      } catch {
+        // best-effort, sync re-derives from the draft
+      }
+      syncMentionMenu();
+      flushMentionMenuRender();
+    }
+    groupSlashMenuCtrl.restore();
   }
 
   document.querySelector("#group-send-btn")?.addEventListener("click", () => {
@@ -22869,6 +22968,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         cueDirectDrafts[activeDraftKey] = nextVal;
       }
     );
+    // Stack v0.5.48 (A): restore direct slash menu across renders.
+    cueSlashCtrl.restore();
     cueDirectInput?.addEventListener("keydown", (e) => {
       if (cueSlashCtrl.handleKeyDown(e)) {
         return;
@@ -25731,7 +25832,6 @@ function handleAndroidBackPress(): "handled" | "exit" {
   }
   if (mobileGroupToolsOpen) {
     mobileGroupToolsOpen = false;
-    armScreenMotion("back");
     render();
     return "handled";
   }
@@ -25758,7 +25858,6 @@ function handleAndroidBackPress(): "handled" | "exit" {
     mobileGroupHeaderMenuOpen = false;
     mobileMembersExpanded = false;
     mobileGroupListOpen = true;
-    armScreenMotion("back");
     void callCommand("exit_group_chat").catch(() => {});
     render();
     return "handled";
@@ -25767,7 +25866,6 @@ function handleAndroidBackPress(): "handled" | "exit" {
     mobileTab = "messages";
     mobileGroupListOpen = true;
     viewMode = "groups";
-    armScreenMotion("back");
     render();
     return "handled";
   }
@@ -25810,18 +25908,16 @@ async function bootstrap(): Promise<void> {
     if (pendingFullRenderTimer !== null) return;
     const now = Date.now();
     if (!chatScrollDeferStartedAt) chatScrollDeferStartedAt = now;
-    const delay = snapshotScrollRenderDelayMs(
-      now,
+    const delay = snapshotRenderDelayMs(now,
       chatScrollActiveUntil,
-      chatScrollDeferStartedAt
+      gestureRenderHoldUntilMs, chatScrollDeferStartedAt
     );
     pendingFullRenderTimer = window.setTimeout(() => {
       pendingFullRenderTimer = null;
       if (
-        snapshotScrollRenderDelayMs(
-          Date.now(),
+        snapshotRenderDelayMs(Date.now(),
           chatScrollActiveUntil,
-          chatScrollDeferStartedAt
+          gestureRenderHoldUntilMs, chatScrollDeferStartedAt
         ) > 0
       ) {
         scheduleDeferredSnapshotRender();
@@ -25891,10 +25987,9 @@ async function bootstrap(): Promise<void> {
       optimisticSwitching = null;
     }
     if (
-      snapshotScrollRenderDelayMs(
-        Date.now(),
+      snapshotRenderDelayMs(Date.now(),
         chatScrollActiveUntil,
-        chatScrollDeferStartedAt
+        gestureRenderHoldUntilMs, chatScrollDeferStartedAt
       ) > 0
     ) {
       scheduleDeferredSnapshotRender();
@@ -25905,10 +26000,9 @@ async function bootstrap(): Promise<void> {
       streamingRenderTimer = window.setTimeout(() => {
         streamingRenderTimer = null;
         if (
-          snapshotScrollRenderDelayMs(
-            Date.now(),
+          snapshotRenderDelayMs(Date.now(),
             chatScrollActiveUntil,
-            chatScrollDeferStartedAt
+            gestureRenderHoldUntilMs, chatScrollDeferStartedAt
           ) > 0
         ) {
           scheduleDeferredSnapshotRender();
@@ -25944,10 +26038,9 @@ async function bootstrap(): Promise<void> {
       pendingFullRenderTimer = window.setTimeout(() => {
         pendingFullRenderTimer = null;
         if (
-          snapshotScrollRenderDelayMs(
-            Date.now(),
+          snapshotRenderDelayMs(Date.now(),
             chatScrollActiveUntil,
-            chatScrollDeferStartedAt
+            gestureRenderHoldUntilMs, chatScrollDeferStartedAt
           ) > 0
         ) {
           scheduleDeferredSnapshotRender();

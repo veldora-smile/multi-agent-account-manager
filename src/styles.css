@@ -180,41 +180,8 @@ body,
   }
 }
 
-/* Stack v0.5.47: screen motion is transform-only and fully opaque.
-   The 0.5.46 opacity fade made the incoming screen translucent over
-   the list/shell (double-exposure on the phone video). */
-@keyframes maam-screen-forward {
-  from {
-    opacity: 1;
-    transform: translate3d(10px, 0, 0);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
-  }
-}
-
-@keyframes maam-screen-back {
-  from {
-    opacity: 1;
-    transform: translate3d(-10px, 0, 0);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
-  }
-}
-
-@keyframes maam-direct-screen-out {
-  from {
-    opacity: 1;
-    transform: translate3d(0, 0, 0);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(18px, 0, 0);
-  }
-}
+/* Stack v0.5.48 (A): screen-transition keyframes removed —
+   navigation is instant (see main.ts). */
 
 @keyframes maam-thinking-dot {
   0%,
@@ -1793,13 +1760,11 @@ body,
   z-index: 30;
 }
 
-.inline-modal.animate-in {
-  animation: maam-fade-in var(--motion-base) var(--ease-out);
-}
-
-/* Stack v0.5.25 (F10): the card itself settles from a slight scale while
-   the overlay fades (opacity is left to the overlay, so it does not
-   double-fade). */
+/* Stack v0.5.48 (A): the overlay NEVER fades — fading the
+   translucent blur layer showed the page through it
+   (double-exposure) and replayed on snapshot renders. The blur
+   backdrop appears instantly and stays stable; only the card
+   settles (transform-only, gated once per open in main.ts). */
 .inline-modal.animate-in .modal-card {
   animation: maam-modal-card-in var(--motion-base) var(--ease-out);
 }
@@ -13473,9 +13438,8 @@ body.wx-col-resizing * {
   overflow: hidden;
   max-width: 100vw;
 }
-.group-action-sheet-spotlight.animate-in {
-  animation: held-spotlight-in var(--motion-base) var(--ease-out);
-}
+/* Stack v0.5.48 (A): clone appears sharp at its final geometry —
+   no scale/fade (scale shifted the text from its real position). */
 .group-action-sheet-spotlight .group-msg {
   animation: none;
   max-width: 100%;
@@ -13680,9 +13644,7 @@ body.wx-col-resizing * {
   overflow: hidden;
   max-width: 100vw;
 }
-.direct-action-sheet-spotlight.animate-in {
-  animation: held-spotlight-in var(--motion-base) var(--ease-out);
-}
+/* Stack v0.5.48 (A): direct clone, same no-scale rule. */
 .direct-action-sheet-spotlight .group-msg {
   animation: none;
   max-width: 100%;
@@ -14697,49 +14659,10 @@ button.direct-msg-quote {
   animation: maam-sheet-out var(--motion-fast) var(--ease-in) forwards;
 }
 
-/* Modal + drawer exits. */
-.inline-modal.is-closing {
-  animation: maam-fade-out var(--motion-fast) var(--ease-in) forwards;
-}
-.inline-modal.is-closing .modal-card {
-  animation: maam-modal-card-out var(--motion-fast) var(--ease-in) forwards;
-}
+/* Drawer exit. (Modal exit removed in 0.5.48: instant close,
+   pre-0.5.46 behaviour — the fade replayed per snapshot render.) */
 .wx-detail-drawer.is-closing {
   animation: maam-drawer-out var(--motion-fast) var(--ease-in) forwards;
-}
-
-/* Screen transitions: armed only by user navigation in main.ts.
-   Opaque slide only (no fade) + own stacking context, and main.ts
-   removes the class when the animation ends so no layer lingers
-   over the scroll container. */
-.screen-motion-forward,
-.screen-motion-back {
-  position: relative;
-  z-index: 1;
-  isolation: isolate;
-  background: var(--wx-mob-bg, var(--stage-bg));
-  backface-visibility: hidden;
-}
-.screen-motion-forward {
-  animation: maam-screen-forward var(--motion-base) var(--ease-out);
-}
-.screen-motion-back {
-  animation: maam-screen-back var(--motion-base) var(--ease-out);
-}
-
-/* Stack v0.5.47: the mobile direct chat is a fullscreen overlay above
-   the Messages list. Fading it in/out (generic modal motion) showed
-   the list through the chat — slide it opaque instead, card included
-   (no scale/fade on the card). */
-.inline-modal.direct-fullscreen-overlay.animate-in {
-  animation: maam-screen-forward var(--motion-base) var(--ease-out);
-}
-.inline-modal.direct-fullscreen-overlay.is-closing {
-  animation: maam-direct-screen-out var(--motion-fast) var(--ease-in) forwards;
-}
-.inline-modal.direct-fullscreen-overlay.animate-in .modal-card,
-.inline-modal.direct-fullscreen-overlay.is-closing .modal-card {
-  animation: none;
 }
 
 /* Composer surfaces. */
@@ -14747,7 +14670,10 @@ button.direct-msg-quote {
 .direct-attach-row.animate-in {
   animation: maam-pop-in var(--motion-base) var(--ease-out);
 }
-.group-mention-menu:not([hidden]) {
+/* Stack v0.5.48 (A): pop-in only on the closed -> open transition
+   (JS adds .animate-in then); filter changes and render-restore
+   do not replay it. */
+.group-mention-menu.animate-in {
   animation: maam-pop-in var(--motion-base) var(--ease-out);
 }
 
