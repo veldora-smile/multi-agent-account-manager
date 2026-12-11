@@ -239,6 +239,30 @@ export interface ExternalAgentRecord {
   args: string[];
   workdir: string | null;
   createdAtMs: number;
+  // Stack v0.5.43 (B2/B5): per-member image capability toggle (default
+  // off — models differ, never guessed) + last known health from a test
+  // connection or a real turn. healthStatus: "ok" | "auth_failed" |
+  // "failed" (absent/null = never checked).
+  supportsImages: boolean;
+  healthStatus?: string | null;
+  healthCheckedAtMs?: number;
+  healthDetail?: string;
+}
+
+/** Stack v0.5.43 (B7): upsert_external_agent returns the saved id so
+ * callers (wizard "Open chat") never guess by diffing snapshots. */
+export interface UpsertExternalAgentResult {
+  snapshot: ManagerSnapshot;
+  id: string;
+}
+
+/** Stack v0.5.43 (B5): test_external_agent result. status mirrors the
+ * healthStatus vocabulary ("ok" | "auth_failed" | "failed"). */
+export interface TestExternalAgentResult {
+  ok: boolean;
+  status: string;
+  detail: string;
+  checkedAtMs: number;
 }
 
 export interface SiteAdapterConfig {

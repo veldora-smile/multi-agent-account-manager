@@ -36,9 +36,11 @@ import type {
   SiteAdaptersSnapshot,
   SubscriptionNode,
   SyncImportSummary,
+  TestExternalAgentResult,
   ThemeMode,
   UpdateCheckResult,
   UpdateProgressEvent,
+  UpsertExternalAgentResult,
   WebDavPushResult,
   WebDavTestResult,
 } from "./types";
@@ -184,6 +186,33 @@ interface MediaClearResult {
   freedBytes: number;
 }
 
+/** Stack v0.5.43 (B7): ONE external-agent form state shared by the
+ * Configure modal and wizard step 2 — a second form would drift.
+ * "Dirty" is explicit: the editable fields differ from `baseline`
+ * (the JSON snapshot taken when the form was loaded / last saved). */
+type ExtAgentFormState = {
+  editingId: string | null;
+  formKind: ExternalAgentKind;
+  nameDraft: string;
+  baseUrlDraft: string;
+  apiKeyDraft: string;
+  modelDraft: string;
+  commandDraft: string;
+  argsDraft: string;
+  workdirDraft: string;
+  supportsImagesDraft: boolean;
+  baseline: string;
+  fieldErrors?: Record<string, string>;
+  error?: string;
+  saving?: boolean;
+  testBusy?: boolean;
+  testResult?: TestExternalAgentResult | null;
+  notice?: string;
+  savedId?: string | null;
+  confirmDeleteId?: string | null;
+  confirmDiscard?: boolean;
+};
+
 type ModalMode =
   | { kind: "none" }
   | { kind: "group-mode"; groupId: string }
@@ -253,20 +282,7 @@ type ModalMode =
       error?: string;
       saving?: boolean;
     }
-  | {
-      kind: "external-agents";
-      editingId: string | null;
-      formKind: ExternalAgentKind;
-      nameDraft: string;
-      baseUrlDraft: string;
-      apiKeyDraft: string;
-      modelDraft: string;
-      commandDraft: string;
-      argsDraft: string;
-      workdirDraft: string;
-      error?: string;
-      saving?: boolean;
-    }
+  | ({ kind: "external-agents" } & ExtAgentFormState)
   | { kind: "delete-group"; group: GroupChatRecord }
   | {
       kind: "settings";
@@ -343,6 +359,12 @@ type ModalMode =
       error?: string;
       addedProviderId: string | null;
       addedUuid: string | null;
+      // Stack v0.5.43 (B7): wizard step 2 for API/CLI IS the shared
+      // external-agent form; after save, step 3 offers "Open chat"
+      // with the id returned by upsert (never a snapshot diff guess).
+      extForm?: ExtAgentFormState | null;
+      addedExtId?: string | null;
+      addedExtName?: string;
     }
   | {
       kind: "share-pick";
@@ -377,7 +399,16 @@ type ModalMode =
       refreshingAll?: boolean;
     };
 
-let directTopicsOpen = false;
+// Stack v0.5.43 (B1): session list is a bottom sheet (the old popover
+// was clipped by the mobile header scroll row). Rename/delete confirm
+// are inline in the sheet; errors from the backend race guard surface
+// inside the sheet, not behind it.
+let directTopicsSheetOpen = false;
+let directHeaderMenuOpen = false;
+let directTopicRenameId: string | null = null;
+let directTopicRenameDraft = "";
+let directTopicDeleteConfirmId: string | null = null;
+let directTopicsError = "";
 let pendingScrollMessageId: string | null = null;
 let dashboardProviderFilter = "all";
 let dashboardStatusFilter: "all" | "alerts" | "available" = "all";
@@ -663,7 +694,22 @@ type DirectDraftAttachment = {
   textContent?: string;
   dataBase64?: string;
   previewDataUrl?: string;
+  // Stack v0.5.43 (B2): set when the inline text was cut to fit the
+  // backend cap — the chip warns before sending and the sent text
+  // carries an explicit truncation marker.
+  truncated?: boolean;
 };
+
+/** Stack v0.5.43 (B2): backend cap for inline text attachments in a
+ * 1-on-1 message, in characters (total across attached text files).
+ * The picker aligns to this single constant — coordinator: if the
+ * Rust cap lands different, change it here only. */
+const DIRECT_TEXT_ATTACHMENT_CHAR_CAP = 60000;
+/** Largest text file the picker will read before truncating to the
+ * cap above (reading a multi-MB file just to cut it is wasteful). */
+const DIRECT_TEXT_ATTACHMENT_READ_MAX_BYTES = 1024 * 1024;
+/** Binary (image) attachment ceiling for the direct picker. */
+const DIRECT_BINARY_ATTACHMENT_MAX_BYTES = 8 * 1024 * 1024;
 const cueDirectDrafts: Record<string, string> = {};
 const directAttachedFiles: Record<string, DirectDraftAttachment[]> = {};
 
@@ -714,7 +760,7 @@ const EXTERNAL_AGENT_PRESETS: Array<{
     args: "",
   },
   {
-    label: "DeepSeek",
+    label: "DeepSeek (official API)",
     kind: "openai_api",
     name: "DeepSeek",
     baseUrl: "https://api.deepseek.com/v1",
@@ -3911,7 +3957,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           <div class="wx-chat-body">
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
-              <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
+              ${extBadgeHtml(ext)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
             <div class="wx-chat-sub">
@@ -4136,7 +4182,7 @@ function renderDesktopContactsTab(
                             <div class="wx-contact-meta">
                               <div class="wx-contact-name-row">
                                 <span class="wx-contact-name">${escapeHtml(e.name)}</span>
-                                <span class="wx-brand-tag ext">${e.kind === "openai_api" ? "API" : "CLI"}</span>
+                                ${extBadgeHtml(e)}
                               </div>
                               <div class="wx-contact-sub">${escapeHtml(e.kind === "openai_api" ? e.model || e.baseUrl : [e.command, ...e.args].join(" "))}</div>
                             </div>
@@ -4499,7 +4545,7 @@ function renderDesktopDetailDrawer(
           <div class="wx-drawer-card">
             <div class="wx-drawer-title-row">
               <span class="wx-drawer-name">${escapeHtml(ext.name)}</span>
-              <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "OpenAI API" : t("本地 CLI")}</span>
+              ${extBadgeHtml(ext)}
             </div>
             ${
               ext.kind === "openai_api"
@@ -5740,9 +5786,9 @@ function renderMemberAvatarNode(
   externalKind?: ExternalAgentKind
 ): string {
   if (externalKind) {
-    const extCls = externalKind === "openai_api" ? "ext-api" : "ext-cli";
-    const badge = externalKind === "openai_api" ? "API" : "CLI";
-    return `<div class="avatar ${extCls} ${escapeHtml(extraClass)}">${badge}</div>`;
+    // Stack v0.5.43 (B6-kosmetik): initial via the single ext identity
+    // path (was "API"/"CLI" text in two colors).
+    return renderExtAvatarHtml(fallbackName, extraClass);
   }
   const avUrl = resolveAccountAvatarUrl(acc);
   if (avUrl) {
@@ -6706,6 +6752,24 @@ async function callCommand(
   // never wedge `busy` forever. The underlying invoke keeps running and
   // its late result still lands via the continuation below — the timeout
   // only releases the UI lock and lets the user retry.
+  // Stack v0.5.43 (B7): upsert_external_agent returns {snapshot, id};
+  // unwrap here so every caller keeps receiving a snapshot, and stash
+  // the id for the form save path (wizard "Open chat").
+  const applyCommandResult = (raw: unknown): void => {
+    if (
+      cmd === "upsert_external_agent" &&
+      raw &&
+      typeof raw === "object" &&
+      "snapshot" in raw
+    ) {
+      const res = raw as UpsertExternalAgentResult;
+      lastUpsertedExternalAgentId = res.id;
+      snapshot = res.snapshot;
+    } else {
+      snapshot = raw as ManagerSnapshot;
+    }
+    syncViewModeFromSnapshot(snapshot);
+  };
   const invokeP = invoke<ManagerSnapshot>(cmd, args);
   try {
     const timeoutP = new Promise<null>((resolve) => {
@@ -6716,8 +6780,7 @@ async function callCommand(
       console.warn("[stack] callCommand timed out (busy released):", cmd);
       invokeP
         .then((nextSnap) => {
-          snapshot = nextSnap;
-          syncViewModeFromSnapshot(snapshot);
+          applyCommandResult(nextSnap);
           render();
           restoreScrollPosition();
         })
@@ -6733,8 +6796,7 @@ async function callCommand(
       }
       return false;
     }
-    snapshot = raced;
-    syncViewModeFromSnapshot(snapshot);
+    applyCommandResult(raced);
     return true;
   } catch (err) {
     if (
@@ -6746,10 +6808,17 @@ async function callCommand(
       ((cmd === "update_group_knowledge" || cmd === "reset_group_thread_binding") &&
         modal.kind === "group-knowledge") ||
       ((cmd === "upsert_external_agent" || cmd === "delete_external_agent") &&
-        modal.kind === "external-agents") ||
+        (modal.kind === "external-agents" ||
+          (modal.kind === "wizard" && modal.extForm))) ||
       (cmd === "update_app_settings" && modal.kind === "settings")
     ) {
       modal.error = String(err);
+      // Stack v0.5.43: backend error (already localized id/en) also
+      // lands on the shared ext form so wizard step 2 shows it inline.
+      const extForm = currentExtForm();
+      if (extForm && (cmd === "upsert_external_agent" || cmd === "delete_external_agent")) {
+        extForm.error = String(err);
+      }
     } else if (snapshot) {
       snapshot = { ...snapshot, notice: String(err) };
     }
@@ -6998,21 +7067,48 @@ function renderWizardModal(state: ManagerSnapshot): string {
       choice.kind === "web"
         ? t("创建账号并继续")
           : choice.kind === "api"
-            ? t("打开 API / CLI 表单")
+            ? t("Save member")
             : t("打开网站表单");
+    // Stack v0.5.43 (B7): API/CLI step 2 IS the shared form (with
+    // presets), not a button that forwards to another modal.
+    const extFormHtml =
+      choice.kind === "api"
+        ? `
+      <div class="ext-presets-row">
+        <span class="ext-presets-label">${tHtml("快速填充：")}</span>
+        ${EXTERNAL_AGENT_PRESETS.map(
+          (preset, idx) =>
+            `<button class="ext-preset-chip" data-ext-preset-idx="${idx}" type="button" ${wiz.busy ? "disabled" : ""}>+ ${escapeHtml(t(preset.label))}</button>`
+        ).join("")}
+      </div>
+      ${wiz.extForm ? renderExtAgentForm(state, wiz.extForm) : ""}`
+        : "";
     bodyHtml = `
       <div class="modal-desc">${escapeHtml(step2Intro)}</div>
       ${choice.kind === "web" ? `
         <label class="field-label" for="wizard-alias">${tHtml("别名（可选）")}</label>
         <input id="wizard-alias" class="text-input" type="text" value="${escapeHtml(wiz.aliasDraft)}" placeholder="${escapeHtml(t("例如：工作用 Muse"))}" />
       ` : ""}
-      ${wiz.error ? `<div class="field-error">${escapeHtml(wiz.error)}</div>` : ""}
+      ${extFormHtml}
+      ${wiz.error && choice.kind !== "api" ? `<div class="field-error">${escapeHtml(wiz.error)}</div>` : ""}
       <div class="modal-actions">
         <button id="wizard-back-btn" class="btn" type="button">${tHtml("返回")}</button>
         <button id="wizard-next-btn" class="btn primary" type="button" ${wiz.busy ? "disabled" : ""}>${escapeHtml(wiz.busy ? t("处理中…") : actionLabel)}</button>
       </div>`;
   } else if (wiz.step === 3) {
-    bodyHtml = `
+    // Stack v0.5.43 (B7): API/CLI finish offers "Open chat" for the
+    // member id returned by upsert.
+    bodyHtml = wiz.addedExtId
+      ? `
+      <div class="wizard-done">
+        <div class="wizard-done-icon">✓</div>
+        <div class="modal-desc">${escapeHtml(t("Member added"))} — ${escapeHtml(t("{0} is ready. Open the chat to start.", wiz.addedExtName ?? ""))}</div>
+      </div>
+      <div class="modal-actions">
+        <button id="wizard-open-ext-chat-btn" class="btn primary" type="button">${escapeHtml(t("Open chat"))}</button>
+        <button id="wizard-done-btn" class="btn" type="button">${tHtml("完成")}</button>
+      </div>`
+      : `
       <div class="wizard-done">
         <div class="wizard-done-icon">✓</div>
         <div class="modal-desc">${escapeHtml(t("账号已创建。现在请在服务官网页面登录。"))}</div>
@@ -8485,82 +8581,64 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     `;
   }
   if (modal.kind === "external-agents") {
+    // Stack v0.5.43 (B7): full member rows (tap = edit, no 168px cap),
+    // the shared labeled form, Save/Update primary in a sticky footer,
+    // Done secondary. Delete asks inline first (B5).
     const eModal = modal;
     const saving = Boolean(eModal.saving);
     const agents = state.externalAgents ?? [];
     const presetsHtml = EXTERNAL_AGENT_PRESETS.map(
       (p, idx) =>
-        `<button class="skill-preset-chip" data-ext-preset-idx="${idx}" type="button" ${saving ? "disabled" : ""}>+ ${escapeHtml(t(p.label))}</button>`
+        `<button class="ext-preset-chip" data-ext-preset-idx="${idx}" type="button" ${saving ? "disabled" : ""}>+ ${escapeHtml(t(p.label))}</button>`
     ).join("");
     const listHtml =
       agents.length === 0
         ? `<div class="group-picker-empty">${tHtml("暂未配置 API 或本地 CLI 成员，可点击下方预设或手动添加。")}</div>`
         : agents
             .map((ext) => {
-              const desc =
-                ext.kind === "openai_api"
-                  ? `${ext.model} · ${ext.baseUrl}`
-                  : `${ext.command} ${ext.args.join(" ")}`.trim();
+              const confirmingDelete = eModal.confirmDeleteId === ext.id;
               return `
-                <div class="ext-agent-card">
-                  <div class="ext-agent-main">
-                    ${renderMemberAvatarNode(state, undefined, ext.name, "mini", ext.kind)}
-                    <div class="ext-agent-meta">
-                      <div class="ext-agent-name">${escapeHtml(ext.name)}</div>
-                      <div class="ext-agent-sub">${escapeHtml(desc)}</div>
-                    </div>
+                <div class="ext-member-row ${eModal.editingId === ext.id ? "editing" : ""} ${eModal.savedId === ext.id ? "saved" : ""}">
+                  <button class="ext-member-main" data-edit-ext-id="${escapeHtml(ext.id)}" type="button" ${saving ? "disabled" : ""}>
+                    ${renderExtAvatarHtml(ext.name)}
+                    <span class="ext-agent-meta">
+                      <span class="ext-agent-name">${escapeHtml(ext.name)} ${extBadgeHtml(ext)}</span>
+                      <span class="ext-agent-sub">${escapeHtml(extSubLabel(ext))} · ${escapeHtml(extHealthLabel(ext))}</span>
+                    </span>
+                    <span class="me-cell-arrow">›</span>
+                  </button>
+                  <div class="ext-member-ops">
+                    <button class="btn ext-member-op" data-ext-direct-id="${escapeHtml(ext.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("单聊")}</button>
+                    <button class="btn ext-member-op danger-text" data-delete-ext-id="${escapeHtml(ext.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("删除")}</button>
                   </div>
-                  <div class="skill-card-ops">
-                    <button class="mini-btn primary-text" data-ext-direct-id="${escapeHtml(ext.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("单聊")}</button>
-                    <button class="mini-btn" data-edit-ext-id="${escapeHtml(ext.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("编辑")}</button>
-                    <button class="mini-btn danger-text" data-delete-ext-id="${escapeHtml(ext.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("删除")}</button>
-                  </div>
+                  ${
+                    confirmingDelete
+                      ? `<div class="ext-confirm-bar" role="alertdialog">
+                           <span>${escapeHtml(t("Delete member {0}?", ext.name))} ${escapeHtml(t("This cannot be undone."))}</span>
+                           <button class="btn" data-delete-ext-cancel="1" type="button">${tHtml("取消")}</button>
+                           <button class="btn danger" data-delete-ext-confirm-id="${escapeHtml(ext.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("删除")}</button>
+                         </div>`
+                      : ""
+                  }
                 </div>
               `;
             })
             .join("");
 
-    const fieldsHtml =
-      eModal.formKind === "openai_api"
-        ? `
-          <input id="ext-agent-url-input" class="modal-input" maxlength="260" placeholder="${tHtml("Base URL（例如 https://api.deepseek.com/v1 或 http://127.0.0.1:11434/v1）")}" value="${escapeHtml(eModal.baseUrlDraft)}" ${saving ? "disabled" : ""} />
-          <input id="ext-agent-key-input" class="modal-input" maxlength="512" type="password" placeholder="${tHtml("API Key（本机 Ollama 可留空）")}" value="${escapeHtml(eModal.apiKeyDraft)}" ${saving ? "disabled" : ""} />
-          <input id="ext-agent-model-input" class="modal-input" maxlength="120" placeholder="${tHtml("模型名称（例如 gpt-4o / deepseek-chat / qwen2.5:14b）")}" value="${escapeHtml(eModal.modelDraft)}" ${saving ? "disabled" : ""} />
-        `
-        : `
-          <input id="ext-agent-cmd-input" class="modal-input" maxlength="260" placeholder="${tHtml("CLI 命令（例如 claude / codex / gemini）")}" value="${escapeHtml(eModal.commandDraft)}" ${saving ? "disabled" : ""} />
-          <input id="ext-agent-args-input" class="modal-input" maxlength="400" placeholder="${tHtml("命令参数，空格分隔（例如 -p 或 exec {prompt}；无 {prompt} 时走 stdin）")}" value="${escapeHtml(eModal.argsDraft)}" ${saving ? "disabled" : ""} />
-          <input id="ext-agent-workdir-input" class="modal-input" maxlength="260" placeholder="${tHtml("工作目录（选填，例如 /Users/name/project）")}" value="${escapeHtml(eModal.workdirDraft)}" ${saving ? "disabled" : ""} />
-        `;
-
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
-        <div class="modal-card group-knowledge-modal-card">
+        <div class="modal-card group-knowledge-modal-card ext-agents-modal-card">
           <div class="modal-title">${tHtml("API / 本地 CLI 混合成员")}</div>
           <div class="modal-desc">${tHtml("配置直连 OpenAI 兼容接口或本地 CLI（如 Claude Code / Codex），与网页端账号混编入同一个群聊。")}</div>
-          <div class="ext-agent-list">${listHtml}</div>
-          <div class="skill-presets-row">
-            <span class="skill-presets-label">${tHtml("快速填充：")}</span>
+          <div class="ext-member-list">${listHtml}</div>
+          <div class="ext-presets-row">
+            <span class="ext-presets-label">${tHtml("快速填充：")}</span>
             ${presetsHtml}
           </div>
-          <div class="skill-editor-box">
-            <div class="ext-form-head">
-              <span class="skill-editor-title">${eModal.editingId ? t("编辑成员") : t("新增直连成员")}</span>
-              <div class="ext-kind-switch">
-                <button class="mini-btn ${eModal.formKind === "openai_api" ? "primary-text" : ""}" data-ext-kind="openai_api" type="button" ${saving ? "disabled" : ""}>OpenAI API</button>
-                <button class="mini-btn ${eModal.formKind === "local_cli" ? "primary-text" : ""}" data-ext-kind="local_cli" type="button" ${saving ? "disabled" : ""}>${tHtml("本地 CLI")}</button>
-              </div>
-            </div>
-            <input id="ext-agent-name-input" class="modal-input" maxlength="40" placeholder="${tHtml("群聊显示名称（如：Claude-Code / DeepSeek）")}" value="${escapeHtml(eModal.nameDraft)}" ${saving ? "disabled" : ""} />
-            ${fieldsHtml}
-            <div class="skill-editor-actions">
-              ${eModal.editingId ? `<button id="ext-agent-cancel-edit-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消编辑")}</button>` : ""}
-              <button id="ext-agent-save-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>${saving ? t("保存中...") : eModal.editingId ? t("更新成员") : t("+ 保存成员")}</button>
-            </div>
-          </div>
-          ${eModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(eModal.error)}</div>` : ""}
-          <div class="modal-footer">
-            <button id="modal-cancel-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${tHtml("完成")}</button>
+          ${renderExtAgentForm(state, eModal)}
+          <div class="modal-footer ext-modal-footer">
+            <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("完成")}</button>
+            <button id="ext-agent-save-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? tHtml("保存中...") : eModal.editingId ? tHtml("更新成员") : escapeHtml(t("Save member"))}</button>
           </div>
         </div>
       </div>
@@ -9822,7 +9900,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           <div class="wx-chat-body">
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
-              <span class="wx-brand-tag ext">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
+              ${extBadgeHtml(ext)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
               <button class="wx-mob-pin-btn ${extPinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(extPinId)}" title="${extPinned ? t("取消置顶") : t("置顶会话")}" type="button" aria-label="${extPinned ? t("取消置顶") : t("置顶会话")}">${ICON_PIN}</button>
             </div>
@@ -10096,9 +10174,9 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                               <div class="im-chat-main">
                                 <div class="im-chat-top">
                                   <span class="im-chat-name">${escapeHtml(ext.name)}</span>
-                                  <span class="group-count-pill">${ext.kind === "openai_api" ? "API" : "CLI"}</span>
+                                  ${extBadgeHtml(ext)}
                                 </div>
-                                <div class="im-chat-preview">${escapeHtml(ext.kind === "openai_api" ? `${ext.model} · ${ext.baseUrl}` : `${ext.command} ${ext.args.join(" ")}`.trim())}</div>
+                                <div class="im-chat-preview">${escapeHtml(extSubLabel(ext))}</div>
                               </div>
                             </div>
                           `
@@ -10365,6 +10443,11 @@ type DirectShellConfig = {
   isModal: boolean;
   canSwitchWebView: boolean;
   logoutBtnHtml?: string;
+  // Stack v0.5.43 (B2/B6): external member behind this shell, when any
+  // (drives the image picker gate + Configure menu entry), and the
+  // header identity slot (initial now, B8 photo later — same path).
+  externalAgent?: ExternalAgentRecord;
+  headerAvatarHtml?: string;
 };
 
 async function copyTextWithFlash(text: string, btn: HTMLElement | null, doneLabel = t("已复制")): Promise<void> {
@@ -10652,26 +10735,41 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
             })
             .join("");
 
-  const canNewTopic = allMessages.length > 0 || Boolean(directChat?.threadUrl);
   const wrapTag = cfg.isModal ? "div" : "main";
   const wrapClass = cfg.isModal
     ? "modal-card cue-stage-modal cue-direct-modal"
     : "group-chat-stage cue-direct-stage";
+  // Stack v0.5.43 (B6-kosmetik): attachment chip structure mirrors the
+  // group chip (name + size + remove), plus a visible truncation badge
+  // when the text was cut to the backend cap (B2).
   const attachRowHtml =
     attached.length > 0
       ? `<div class="direct-attach-row">${attached
           .map(
             (f, idx) =>
-              `<span class="direct-attach-chip">${f.previewDataUrl ? `<img class="direct-attach-thumb" src="${escapeHtml(f.previewDataUrl)}" alt="" />` : ""}<span>${escapeHtml(f.name)}</span><button class="direct-attach-remove" data-remove-attach-idx="${idx}" type="button" aria-label="${tHtml("移除附件")}">×</button></span>`
+              `<span class="direct-attach-chip">${f.previewDataUrl ? `<img class="direct-attach-thumb" src="${escapeHtml(f.previewDataUrl)}" alt="" />` : ""}<span class="direct-attach-name">${escapeHtml(f.name)}</span><span class="direct-attach-size">${escapeHtml(formatBytes(f.size))}</span>${f.truncated ? `<span class="direct-attach-truncated">${escapeHtml(t("Truncated to fit {0} characters", DIRECT_TEXT_ATTACHMENT_CHAR_CAP.toLocaleString(getLanguage())))}</span>` : ""}<button class="direct-attach-remove" data-remove-attach-idx="${idx}" type="button" aria-label="${tHtml("移除附件")}">×</button></span>`
           )
           .join("")}</div>`
       : "";
+  const extAgent = cfg.externalAgent;
+  const textAccept =
+    ".txt,.md,.markdown,.json,.yaml,.yml,.toml,.xml,.csv,.log,.ts,.tsx,.js,.jsx,.rs,.py,.go,.java,.kt,.swift,.c,.cpp,.h,.css,.scss,.html,.sql,.sh,.zsh,.env,.conf,.ini";
+  // Stack v0.5.43 (B2): images stay pickable for external members so a
+  // member without the image toggle gets a clear refusal message
+  // instead of a silently filtered picker.
   const fileAcceptAttr = supportsBinaryUpload
     ? ""
-    : ' accept=".txt,.md,.markdown,.json,.yaml,.yml,.toml,.xml,.csv,.log,.ts,.tsx,.js,.jsx,.rs,.py,.go,.java,.kt,.swift,.c,.cpp,.h,.css,.scss,.html,.sql,.sh,.zsh,.env,.conf,.ini"';
+    : extAgent
+      ? ` accept="${textAccept},image/*"`
+      : ` accept="${textAccept}"`;
   const attachTitle = supportsBinaryUpload
     ? t("附加图片、文件或文本代码（最多 3 个，单文件 ≤ 8MB）")
-    : t("附加文本或代码文件（最多 3 个，单文件 ≤ 60KB）");
+    : extAgent?.supportsImages
+      ? t("Attach files or images (up to 3)")
+      : t(
+          "Attach a text/code file (up to 3, {0} characters in total)",
+          DIRECT_TEXT_ATTACHMENT_CHAR_CAP.toLocaleString(getLanguage())
+        );
   const inputPlaceholder = isMobile
     ? t("给 {0} 发消息…", cfg.displayName)
     : supportsBinaryUpload
@@ -10679,39 +10777,120 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       : t("给 {0} 发消息（支持拖入代码/文本文件，Enter 发送，Shift+Enter 换行）", cfg.displayName);
 
   const archivedTopics: DirectChatTopic[] = directChat?.archivedTopics ?? [];
-  const hasTopics = archivedTopics.length > 0;
   const activeTopicTitle = directChat?.activeTopicTitle?.trim() || t("当前对话");
-  const topicsPopoverHtml =
-    directTopicsOpen && (hasTopics || allMessages.length > 0)
-      ? `
-        <div class="direct-topics-popover" role="menu">
-          <div class="direct-topics-head">
-            <span>${tHtml("历史话题 ({0})", archivedTopics.length)}</span>
-            <button id="direct-topics-close-btn" class="mini-link-btn" type="button">${tHtml("关闭")}</button>
+  const topicPreview = (msgs: GroupChatMessage[]): string => {
+    const last = [...msgs].reverse().find((m) => m.content.trim());
+    return last ? last.content.replace(/\s+/g, " ").trim().slice(0, 90) : "";
+  };
+  const topicRowActions = (topicId: string, title: string): string => {
+    if (directTopicRenameId === topicId) {
+      return `
+        <div class="direct-topic-rename">
+          <input id="direct-topic-rename-input" class="modal-input" maxlength="80" placeholder="${escapeHtml(t("Session title"))}" value="${escapeHtml(directTopicRenameDraft)}" autocomplete="off" />
+          <button class="btn primary" data-rename-topic-save="${escapeHtml(topicId)}" type="button">${tHtml("保存")}</button>
+          <button class="btn" data-rename-topic-cancel="1" type="button">${tHtml("取消")}</button>
+        </div>`;
+    }
+    if (directTopicDeleteConfirmId === topicId) {
+      return `
+        <div class="ext-confirm-bar" role="alertdialog">
+          <span>${escapeHtml(topicId === "__current__" ? t("Clear this session?") : t("Delete this session?"))} ${escapeHtml(t("This cannot be undone."))}</span>
+          <button class="btn" data-delete-topic-cancel="1" type="button">${tHtml("取消")}</button>
+          <button class="btn danger" data-delete-topic-confirm-id="${escapeHtml(topicId)}" type="button">${topicId === "__current__" ? tHtml("清空") : tHtml("删除")}</button>
+        </div>`;
+    }
+    return `
+      <div class="direct-topic-ops">
+        <button class="btn direct-topic-op" data-rename-topic-id="${escapeHtml(topicId)}" data-rename-topic-title="${escapeHtml(title)}" type="button" title="${escapeHtml(t("Rename session"))}" aria-label="${escapeHtml(t("Rename session"))}">${ICON_EDIT}</button>
+        ${
+          topicId !== "__current__" || allMessages.length > 0
+            ? `<button class="btn direct-topic-op danger-text" data-delete-topic-id="${escapeHtml(topicId)}" type="button" title="${topicId === "__current__" ? tHtml("清空当前对话记录") : tHtml("删除话题")}" aria-label="${topicId === "__current__" ? tHtml("清空当前对话记录") : tHtml("删除话题")}">${ICON_TRASH}</button>`
+            : ""
+        }
+      </div>`;
+  };
+  // Stack v0.5.43 (B1): bottom-sheet session list — rendered at stage
+  // level (fixed overlay), never inside the header scroll row that
+  // clipped the old popover. Always openable, empty state included.
+  const topicsSheetHtml = directTopicsSheetOpen
+    ? `
+      <div class="direct-topics-sheet-overlay" id="direct-topics-sheet-overlay">
+        <div class="direct-topics-sheet" role="dialog" aria-modal="true" aria-label="${escapeHtml(t("Chat sessions"))}">
+          <div class="group-mode-sheet-grabber" aria-hidden="true"></div>
+          <div class="direct-topics-sheet-head">
+            <span class="direct-topics-sheet-title">${escapeHtml(t("Chat sessions"))}</span>
+            <button id="direct-topics-new-btn" class="btn primary" type="button">${tHtml("新对话")}</button>
+            <button id="direct-topics-close-btn" class="btn" type="button">${tHtml("关闭")}</button>
           </div>
-          <div class="direct-topic-item active">
-            <div class="direct-topic-main">
-              <div class="direct-topic-title">${escapeHtml(activeTopicTitle)}</div>
-              <div class="direct-topic-meta">${tHtml("进行中 · {0} 条消息", allMessages.length)}</div>
-            </div>
-            ${allMessages.length > 0 ? `<button class="mini-link-btn danger" data-delete-topic-id="__current__" type="button" title="${tHtml("清空当前对话记录")}">${tHtml("清空")}</button>` : ""}
-          </div>
-          ${archivedTopics
-            .map(
-              (t) => `
-              <div class="direct-topic-item">
-                <button class="direct-topic-pick" data-switch-topic-id="${escapeHtml(t.id)}" type="button">
-                  <div class="direct-topic-title">${escapeHtml(t.title)}</div>
-                  <div class="direct-topic-meta">${tHtml("{0} · {1} 条消息", formatShortTime(t.updatedAtMs), t.messages.length)}</div>
-                </button>
-                <button class="mini-link-btn danger" data-delete-topic-id="${escapeHtml(t.id)}" type="button" title="${tHtml("删除话题")}">×</button>
+          ${directTopicsError ? `<div class="update-error-box" role="alert">${escapeHtml(directTopicsError)}</div>` : ""}
+          <div class="direct-topics-sheet-list">
+            <div class="direct-topic-row active">
+              <div class="direct-topic-main">
+                <div class="direct-topic-title">${escapeHtml(activeTopicTitle)} <span class="direct-topic-active-badge">${escapeHtml(t("Active"))}</span></div>
+                <div class="direct-topic-meta">${escapeHtml(t("{0} messages", allMessages.length))}</div>
+                ${topicPreview(allMessages) ? `<div class="direct-topic-preview">${escapeHtml(topicPreview(allMessages))}</div>` : ""}
               </div>
-            `
-            )
-            .join("")}
+              ${topicRowActions("__current__", activeTopicTitle)}
+            </div>
+            ${
+              archivedTopics.length === 0
+                ? `<div class="direct-topics-empty">${escapeHtml(t("No previous sessions yet. When you start a new chat, this session is kept here so you can reopen it."))}</div>`
+                : archivedTopics
+                    .map(
+                      (topic) => `
+              <div class="direct-topic-row">
+                <button class="direct-topic-pick" data-switch-topic-id="${escapeHtml(topic.id)}" type="button">
+                  <span class="direct-topic-title">${escapeHtml(topic.title)}</span>
+                  <span class="direct-topic-meta">${escapeHtml(formatRelativeTime(topic.updatedAtMs))} · ${escapeHtml(t("{0} messages", topic.messages.length))}</span>
+                  ${topicPreview(topic.messages) ? `<span class="direct-topic-preview">${escapeHtml(topicPreview(topic.messages))}</span>` : ""}
+                </button>
+                ${topicRowActions(topic.id, topic.title)}
+              </div>`
+                    )
+                    .join("")
+            }
+          </div>
         </div>
-      `
-      : "";
+      </div>`
+    : "";
+
+  // Stack v0.5.43 (B6-kosmetik): one header pattern like the mobile
+  // group header — back + avatar + name/subtitle + search + "..."
+  // menu. Sessions / New chat / Configure live in the menu (WA-style,
+  // same decision as the group header); desktop keeps export inline.
+  const headerMenuHtml = directHeaderMenuOpen
+    ? `
+      <div class="direct-header-menu" role="menu">
+        <button id="direct-topics-toggle-btn" class="direct-header-menu-item" type="button">
+          <span class="direct-header-menu-label">${ICON_HISTORY} ${escapeHtml(t("Chat sessions"))}</span>
+          <span class="direct-header-menu-value">${archivedTopics.length}</span>
+          <span class="direct-header-menu-chev">›</span>
+        </button>
+        <button id="cue-direct-new-topic-btn" class="direct-header-menu-item" type="button">
+          <span class="direct-header-menu-label">${tHtml("新对话")}</span>
+          <span class="direct-header-menu-chev">›</span>
+        </button>
+        ${
+          extAgent
+            ? `<button id="ext-direct-edit-btn" class="direct-header-menu-item" type="button">
+          <span class="direct-header-menu-label">${tHtml("配置")}</span>
+          <span class="direct-header-menu-chev">›</span>
+        </button>`
+            : ""
+        }
+        ${cfg.logoutBtnHtml ?? ""}
+        ${
+          isMobile
+            ? `<button class="direct-header-menu-item" data-direct-export="1" type="button" ${allMessages.length === 0 ? "disabled" : ""}>
+          <span class="direct-header-menu-label">${tHtml("导出为 Markdown")}</span>
+          <span class="direct-header-menu-chev">›</span>
+        </button>`
+            : ""
+        }
+      </div>`
+    : "";
+  const menuToggleBtn = (cls: string): string =>
+    `<button id="direct-header-menu-btn" class="${cls} ${directHeaderMenuOpen ? "active" : ""}" type="button" title="${escapeHtml(t("More actions"))}" aria-label="${escapeHtml(t("More actions"))}">${ICON_MORE_DOTS}</button>`;
 
   const headerHtml =
     !isMobile && !cfg.isModal
@@ -10719,19 +10898,23 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       <div class="group-chat-header cue-direct-header wx-direct-header" data-wx-drag="1">
         <div class="cue-direct-identity wx-direct-ident" data-wx-drag="1">
           ${renderDesktopPaneToggleGroup()}
-          ${cfg.presenceDotHtml ?? ""}
-          <span class="cue-direct-name">${escapeHtml(cfg.displayName)}</span>
-          ${cfg.modeSegHtml ?? cfg.badgeHtml}
-          ${cfg.quotaPillHtml ?? ""}
+          ${cfg.headerAvatarHtml ?? cfg.presenceDotHtml ?? ""}
+          <div class="cue-direct-title-col">
+            <div class="cue-direct-title-row">
+              <span class="cue-direct-name">${escapeHtml(cfg.displayName)}</span>
+              ${cfg.modeSegHtml ?? cfg.badgeHtml}
+              ${cfg.quotaPillHtml ?? ""}
+            </div>
+            ${cfg.externalAgent && cfg.subHtml ? `<div class="cue-direct-sub">${cfg.subHtml}</div>` : ""}
+          </div>
         </div>
         <div class="group-header-actions cue-direct-actions">
           <button id="direct-search-toggle-btn" class="btn ${directSearchOpen ? "primary" : ""}" type="button" title="${tHtml("搜索当前对话")}">${ICON_SEARCH}</button>
           <button id="direct-export-md-btn" class="btn" type="button" title="${tHtml("导出为 Markdown")}" ${allMessages.length === 0 ? "disabled" : ""}>${ICON_EXPORT}</button>
-          ${hasTopics ? `<div class="direct-topics-wrap"><button id="direct-topics-toggle-btn" class="btn ${directTopicsOpen ? "primary" : ""}" type="button" title="${tHtml("切换历史话题")}">${ICON_HISTORY}<span>${tHtml("话题({0})", archivedTopics.length)}</span></button>${topicsPopoverHtml}</div>` : ""}
-          <button id="cue-direct-new-topic-btn" class="btn" type="button" ${!canNewTopic || cueStageBusy ? "disabled" : ""}>${tHtml("新对话")}</button>
           ${cfg.extraHeaderActionsHtml}
-          ${cfg.logoutBtnHtml ?? ""}
+          ${menuToggleBtn("btn icon-only")}
         </div>
+        ${headerMenuHtml}
       </div>
       ${cfg.limitBannerHtml ?? ""}
       `
@@ -10739,7 +10922,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       <div class="group-chat-header cue-direct-header wx-mob-chat-header">
         <div class="cue-direct-identity wx-mob-direct-ident">
           ${isMobile && cfg.isModal ? `<button id="modal-cancel-btn" class="ghost-icon-btn mobile-chat-back-btn" type="button" aria-label="${tHtml("返回")}">←</button>` : ""}
-          ${cfg.presenceDotHtml ?? ""}
+          ${cfg.headerAvatarHtml ?? cfg.presenceDotHtml ?? ""}
           <div class="cue-direct-title-col">
             <div class="cue-direct-title-row">
               <span class="cue-direct-name">${escapeHtml(cfg.displayName)}</span>
@@ -10750,12 +10933,11 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
         </div>
         <div class="group-header-actions cue-direct-actions wx-mob-hdr-ops">
           <button id="direct-search-toggle-btn" class="wx-hdr-btn icon-only ${directSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索当前对话")}">${ICON_SEARCH}</button>
-          ${hasTopics ? `<div class="direct-topics-wrap"><button id="direct-topics-toggle-btn" class="wx-hdr-btn ${directTopicsOpen ? "active" : ""}" type="button" title="${tHtml("历史话题")}">${tHtml("话题({0})", archivedTopics.length)}</button>${topicsPopoverHtml}</div>` : ""}
-          <button id="cue-direct-new-topic-btn" class="wx-hdr-btn" type="button" ${!canNewTopic || cueStageBusy ? "disabled" : ""}>${tHtml("新对话")}</button>
           ${cfg.extraHeaderActionsHtml}
-          ${cfg.logoutBtnHtml ?? ""}
+          ${menuToggleBtn("wx-hdr-btn icon-only")}
           ${cfg.isModal && !isMobile ? `<button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button>` : ""}
         </div>
+        ${headerMenuHtml}
       </div>
       ${cfg.limitBannerHtml ?? ""}
       `;
@@ -10791,12 +10973,18 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
             placeholder="${escapeHtml(inputPlaceholder)}"
           >${escapeHtml(draftVal)}</textarea>
           ${
+            // Stack v0.5.43 (B6-kosmetik): Send is the arrow icon-only
+            // button like the group composer (mobile); desktop keeps
+            // the text label, also like the group composer. maxlength
+            // stays 20000 (group: 4000) because the direct composer
+            // carries inline text attachments (B2) — deliberate.
             hasBusyMsg
               ? `<button id="cue-direct-stop-btn" class="btn danger-outline group-send-btn" type="button" data-stop-msg-id="${escapeHtml(allMessages.slice().reverse().find((m) => m.status === "sending" || m.status === "streaming" || m.status === "queued" || m.status === "conn_down")?.id ?? "")}">${tHtml("停止")}</button>`
-              : `<button id="cue-direct-send-btn" class="btn primary group-send-btn" type="button" ${cueDirectSending ? "disabled" : ""}>${cueDirectSending ? t("发送中…") : t("发送")}</button>`
+              : `<button id="cue-direct-send-btn" class="btn primary group-send-btn ${isMobile ? "icon-only" : ""}" type="button" title="${tHtml("发送")}" aria-label="${tHtml("发送")}" ${cueDirectSending ? "disabled" : ""}>${isMobile ? ICON_SEND : cueDirectSending ? t("发送中…") : t("发送")}</button>`
           }
         </div>
       </div>
+      ${topicsSheetHtml}
     </${wrapTag}>
   `;
 }
@@ -10807,25 +10995,27 @@ function renderExternalDirectStageCard(
   isModal: boolean
 ): string {
   const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
-  const badgeHtml = `<span class="cue-proto-pill ok">${ext.kind === "openai_api" ? t("OpenAI API 直连") : t("本地 CLI 直连")}</span>`;
-  const subLabel =
-    ext.kind === "openai_api"
-      ? `${ext.model} · ${ext.baseUrl}`
-      : `${ext.command} ${ext.args.join(" ")}`.trim();
-  const avatarHtml = renderMemberAvatarNode(state, undefined, ext.name, "mini", ext.kind);
+  // Stack v0.5.43 (B5/B6): neutral health-aware badge (was a permanent
+  // green pill), subtitle is model · host (never the full URL).
+  const badgeHtml = extBadgeHtml(ext);
+  const avatarHtml = renderExtAvatarHtml(ext.name, "mini");
   return renderDirectChatShell(state, {
     providerId: pid,
     uuid: ext.id,
     displayName: ext.name,
     avatarHtml,
     badgeHtml,
-    subHtml: `<span>${escapeHtml(subLabel)}</span>`,
-    extraHeaderActionsHtml: `<button id="ext-direct-edit-btn" class="btn" type="button" ${cueStageBusy ? "disabled" : ""}>${tHtml("配置")}</button>`,
+    subHtml: `<span>${escapeHtml(extSubLabel(ext))}</span>`,
+    extraHeaderActionsHtml: "",
+    headerAvatarHtml: renderExtAvatarHtml(ext.name),
+    externalAgent: ext,
     emptyTitle: t("{0} 单聊已就绪", ext.name),
+    // Stack v0.5.43 (B2): empty state matches real capability — no
+    // blanket "file attachments" promise.
     emptyDesc:
-      ext.kind === "openai_api"
-        ? t("直接与该 OpenAI 兼容接口流式对话，支持多轮上下文、Markdown 渲染与文件附件。")
-        : t("直接调用本地 CLI 成员对话（桌面端支持实时输出与停止中断）。"),
+      ext.kind === "openai_api" || ext.supportsImages
+        ? t("Chat with this API member. Text/code files can be attached. Images work only when the model supports them and the image toggle is on in Configure.")
+        : t("Chat with this local CLI member. Text/code files can be attached."),
     isModal,
     canSwitchWebView: false,
   });
@@ -11047,6 +11237,7 @@ function renderNativeDirectStageCard(
       uuid: acc.uuid,
       displayName: displayAccountAlias(acc.alias),
       avatarHtml: headerAvatar,
+      headerAvatarHtml: headerAvatar,
       badgeHtml: authBadge,
       subHtml,
       presenceDotHtml,
@@ -11745,9 +11936,113 @@ async function openGroupKnowledgeModal(
   });
 }
 
-async function openExternalAgentsModal(editAgent?: ExternalAgentRecord): Promise<void> {
-  await setModal({
-    kind: "external-agents",
+/** Stack v0.5.43 (B5): health is only "fresh" for display for 24 h —
+ * an old ok must not stay green forever; auth failure stays red until
+ * a retest/turn overwrites it (backend owns expiry/invalidation). */
+const EXT_HEALTH_FRESH_MS = 24 * 60 * 60 * 1000;
+
+type ExtHealthState = "ok" | "auth" | "failed" | "unknown";
+
+function extHealthState(ext: ExternalAgentRecord): ExtHealthState {
+  const status = (ext.healthStatus ?? "").trim();
+  if (status === "auth_failed") return "auth";
+  if (status === "failed") return "failed";
+  if (status === "ok") {
+    const at = ext.healthCheckedAtMs ?? 0;
+    return at > 0 && Date.now() - at <= EXT_HEALTH_FRESH_MS ? "ok" : "unknown";
+  }
+  return "unknown";
+}
+
+function extHealthLabel(ext: ExternalAgentRecord): string {
+  const state = extHealthState(ext);
+  const at = ext.healthCheckedAtMs ?? 0;
+  const when = at > 0 ? ` · ${t("Checked {0}", formatRelativeTime(at))}` : "";
+  if (state === "ok") return `${t("Connection OK")}${when}`;
+  if (state === "auth") return `${t("Auth failed — check the API key in Configure")}${when}`;
+  if (state === "failed") return `${t("Last check failed")}${when}`;
+  return t("Not checked yet");
+}
+
+/** Stack v0.5.43 (B6-kosmetik): host only, never the full URL. */
+function extHostLabel(ext: ExternalAgentRecord): string {
+  if (ext.kind !== "openai_api") return ext.command.trim();
+  try {
+    return new URL(ext.baseUrl).host;
+  } catch {
+    return ext.baseUrl.trim();
+  }
+}
+
+function extSubLabel(ext: ExternalAgentRecord): string {
+  if (ext.kind === "openai_api") {
+    return [ext.model.trim(), extHostLabel(ext)].filter(Boolean).join(" · ");
+  }
+  return ext.command.trim();
+}
+
+/** Stack v0.5.43 (B6-kosmetik): ONE neutral ext badge token for the
+ * header, member list, contacts and category surfaces. Neutral
+ * "API · model" by default; green only for a fresh ok, red/amber for
+ * auth/other failure. Replaces the three old badge colors. */
+function extBadgeHtml(ext: ExternalAgentRecord): string {
+  const state = extHealthState(ext);
+  const label =
+    ext.kind === "openai_api"
+      ? `API${ext.model.trim() ? ` · ${ext.model.trim()}` : ""}`
+      : `CLI${ext.command.trim() ? ` · ${ext.command.trim()}` : ""}`;
+  const title = [extHealthLabel(ext), (ext.healthDetail ?? "").trim()]
+    .filter(Boolean)
+    .join(" — ");
+  return `<span class="ext-badge ${state}" title="${escapeHtml(title)}">${escapeHtml(label)}</span>`;
+}
+
+function formatRelativeTime(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  const diff = Date.now() - ms;
+  if (diff < 60_000) return t("just now");
+  if (diff < 3_600_000) return t("{0} min ago", Math.floor(diff / 60_000));
+  if (diff < 86_400_000) return t("{0} hr ago", Math.floor(diff / 3_600_000));
+  if (diff < 7 * 86_400_000) return t("{0} d ago", Math.floor(diff / 86_400_000));
+  return formatChatDividerTime(ms);
+}
+
+/** Stack v0.5.43 (B6-kosmetik): the single identity render path for an
+ * external member — initial now; the B8 profile photo plugs into this
+ * same slot (avatarUrl) without a second path. */
+function renderExtAvatarHtml(
+  name: string,
+  extraClass = "",
+  avatarUrl?: string | null
+): string {
+  if (avatarUrl) {
+    return `<div class="avatar ext-member has-photo ${escapeHtml(extraClass)}"><img src="${escapeHtml(avatarUrl)}" class="avatar-photo" alt="" draggable="false" /></div>`;
+  }
+  const initial = Array.from(name.trim())[0]?.toUpperCase() || "A";
+  return `<div class="avatar ext-member ${escapeHtml(extraClass)}">${escapeHtml(initial)}</div>`;
+}
+
+function extFormSnapshotOf(form: ExtAgentFormState): string {
+  return JSON.stringify([
+    form.editingId,
+    form.formKind,
+    form.nameDraft,
+    form.baseUrlDraft,
+    form.apiKeyDraft,
+    form.modelDraft,
+    form.commandDraft,
+    form.argsDraft,
+    form.workdirDraft,
+    form.supportsImagesDraft,
+  ]);
+}
+
+function extFormIsDirty(form: ExtAgentFormState): boolean {
+  return extFormSnapshotOf(form) !== form.baseline;
+}
+
+function newExtAgentForm(editAgent?: ExternalAgentRecord): ExtAgentFormState {
+  const form: ExtAgentFormState = {
     editingId: editAgent?.id ?? null,
     formKind: editAgent?.kind ?? "openai_api",
     nameDraft: editAgent?.name ?? "",
@@ -11757,7 +12052,235 @@ async function openExternalAgentsModal(editAgent?: ExternalAgentRecord): Promise
     commandDraft: editAgent?.command ?? "",
     argsDraft: editAgent ? editAgent.args.join(" ") : "",
     workdirDraft: editAgent?.workdir ?? "",
-  });
+    supportsImagesDraft: editAgent?.supportsImages ?? false,
+    baseline: "",
+    testResult: null,
+    savedId: null,
+    confirmDeleteId: null,
+    confirmDiscard: false,
+  };
+  form.baseline = extFormSnapshotOf(form);
+  return form;
+}
+
+/** Load a member (or a blank form) into an existing form object,
+ * resetting dirty/test/notice state. */
+function loadExtAgentIntoForm(
+  form: ExtAgentFormState,
+  editAgent?: ExternalAgentRecord
+): void {
+  const fresh = newExtAgentForm(editAgent);
+  Object.assign(form, fresh);
+}
+
+/** The form currently on screen, whichever modal hosts it. */
+function currentExtForm(): ExtAgentFormState | null {
+  if (modal.kind === "external-agents") return modal;
+  if (modal.kind === "wizard") return modal.extForm ?? null;
+  return null;
+}
+
+// Stack v0.5.43 (B7): pending action behind the discard-confirm bar.
+let extDiscardPending: (() => void | Promise<void>) | null = null;
+
+/** Run `action` now when the form is clean; when dirty, show the
+ * in-form discard confirmation first. Covers every close path:
+ * Done/Cancel, backdrop, Escape, preset chip, edit another member,
+ * kind switch, cancel-edit, wizard back/cancel. */
+function requestExtDiscard(
+  form: ExtAgentFormState,
+  action: () => void | Promise<void>
+): void {
+  if (!extFormIsDirty(form)) {
+    void action();
+    return;
+  }
+  form.confirmDiscard = true;
+  extDiscardPending = action;
+  render();
+  document
+    .querySelector("#ext-discard-confirm")
+    ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+}
+
+/** Close the hosting modal, asking first when the ext form is dirty.
+ * Returns true when the close was handled (done or confirm shown). */
+function closeModalWithExtGuard(): boolean {
+  const form = currentExtForm();
+  if (!form) return false;
+  if (form.saving) return true;
+  requestExtDiscard(form, () => setModal({ kind: "none" }));
+  return true;
+}
+
+/** Light frontend validation (inline); the backend stays the source
+ * of truth and its localized error is shown as-is. */
+function validateExtForm(form: ExtAgentFormState): Record<string, string> {
+  const errors: Record<string, string> = {};
+  const name = form.nameDraft.trim();
+  if (!name) errors.name = t("Name is required");
+  else if (name.includes("@") || /[\r\n]/.test(name)) {
+    errors.name = t("Name cannot contain @ or line breaks");
+  }
+  if (form.formKind === "openai_api") {
+    const url = form.baseUrlDraft.trim();
+    if (!url) errors.baseUrl = t("Base URL is required");
+    else {
+      let ok = false;
+      try {
+        const parsed = new URL(url);
+        ok = parsed.protocol === "https:" || parsed.protocol === "http:";
+      } catch {
+        ok = false;
+      }
+      if (!ok) errors.baseUrl = t("Enter a valid URL, e.g. https://api.example.com/v1");
+    }
+    if (!form.modelDraft.trim()) errors.model = t("Model is required");
+  } else if (!form.commandDraft.trim()) {
+    errors.command = t("Command is required");
+  }
+  return errors;
+}
+
+function extFormInvokeArgs(form: ExtAgentFormState): Record<string, unknown> {
+  return {
+    id: form.editingId,
+    kind: form.formKind,
+    name: form.nameDraft.trim(),
+    baseUrl: form.baseUrlDraft.trim(),
+    apiKey: form.apiKeyDraft,
+    model: form.modelDraft.trim(),
+    command: form.commandDraft.trim(),
+    args: form.argsDraft.trim() ? form.argsDraft.trim().split(/\s+/) : [],
+    workdir: form.workdirDraft.trim() || null,
+    supportsImages: form.supportsImagesDraft,
+  };
+}
+
+// Set by callCommand when upsert_external_agent returns {snapshot, id}.
+let lastUpsertedExternalAgentId: string | null = null;
+
+/** Validate + save the shared form. Returns the saved member id (from
+ * the backend return value) or null when validation/save failed. */
+async function saveExtAgentForm(form: ExtAgentFormState): Promise<string | null> {
+  if (form.saving) return null;
+  const errors = validateExtForm(form);
+  form.fieldErrors = errors;
+  if (Object.keys(errors).length > 0) {
+    render();
+    return null;
+  }
+  form.saving = true;
+  form.error = undefined;
+  form.notice = undefined;
+  render();
+  lastUpsertedExternalAgentId = null;
+  try {
+    const saved = await callCommand("upsert_external_agent", extFormInvokeArgs(form));
+    if (!saved) return null;
+    return lastUpsertedExternalAgentId;
+  } finally {
+    form.saving = false;
+    render();
+  }
+}
+
+/** Stack v0.5.43 (B5/B7): the ONE labeled external-agent form, used by
+ * the Configure modal and wizard step 2. Settings-form language
+ * (field-label + modal-input), placeholders are examples only. The
+ * avatar slot beside the name is where the B8 photo block lands in
+ * stage 2 — reserved, not implemented. */
+function renderExtAgentForm(state: ManagerSnapshot, form: ExtAgentFormState): string {
+  const saving = Boolean(form.saving);
+  const errors = form.fieldErrors ?? {};
+  const field = (
+    label: string,
+    inputHtml: string,
+    errorKey?: string
+  ): string => `
+    <div class="ext-field">
+      <label class="field-label">${escapeHtml(label)}</label>
+      ${inputHtml}
+      ${errorKey && errors[errorKey] ? `<div class="field-error">${escapeHtml(errors[errorKey])}</div>` : ""}
+    </div>`;
+  const dupName = (state.externalAgents ?? []).some(
+    (e) =>
+      e.id !== form.editingId &&
+      e.name.trim().toLowerCase() === form.nameDraft.trim().toLowerCase() &&
+      form.nameDraft.trim() !== ""
+  );
+  const kindFields =
+    form.formKind === "openai_api"
+      ? `
+        ${field(t("Base URL"), `<input id="ext-agent-url-input" class="modal-input" maxlength="260" placeholder="${escapeHtml(t("e.g. https://api.deepseek.com/v1"))}" value="${escapeHtml(form.baseUrlDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />`, "baseUrl")}
+        ${field(t("API key"), `<input id="ext-agent-key-input" class="modal-input" maxlength="512" type="password" placeholder="${escapeHtml(t("Leave empty for local Ollama"))}" value="${escapeHtml(form.apiKeyDraft)}" autocomplete="off" ${saving ? "disabled" : ""} />`)}
+        ${field(t("Model"), `<input id="ext-agent-model-input" class="modal-input" maxlength="120" placeholder="${escapeHtml(t("e.g. gpt-4o / deepseek-chat"))}" value="${escapeHtml(form.modelDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />`, "model")}
+      `
+      : `
+        ${field(t("Command"), `<input id="ext-agent-cmd-input" class="modal-input" maxlength="260" placeholder="${escapeHtml(t("e.g. claude / codex / gemini"))}" value="${escapeHtml(form.commandDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />`, "command")}
+        ${field(t("Arguments"), `<input id="ext-agent-args-input" class="modal-input" maxlength="400" placeholder="${escapeHtml(t("Space-separated, e.g. -p or exec {prompt}"))}" value="${escapeHtml(form.argsDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />`)}
+        ${field(t("Working directory (optional)"), `<input id="ext-agent-workdir-input" class="modal-input" maxlength="260" placeholder="${escapeHtml(t("e.g. /Users/name/project"))}" value="${escapeHtml(form.workdirDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />`)}
+      `;
+  const test = form.testResult;
+  const testHtml = form.testBusy
+    ? `<div class="ext-test-result pending">${escapeHtml(t("Testing…"))}</div>`
+    : test
+      ? `<div class="ext-test-result ${test.ok ? "ok" : test.status === "auth_failed" ? "auth" : "failed"}">
+           <span>${escapeHtml(test.ok ? t("Connection OK") : test.status === "auth_failed" ? t("Auth failed — check the API key in Configure") : t("Connection failed"))}</span>
+           ${test.detail?.trim() ? `<span class="ext-test-detail">${escapeHtml(test.detail.trim())}</span>` : ""}
+         </div>`
+      : "";
+  const editingExt = form.editingId
+    ? (state.externalAgents ?? []).find((e) => e.id === form.editingId)
+    : undefined;
+  return `
+    <div class="ext-form-box">
+      <div class="ext-form-head">
+        <span class="ext-form-title">${form.editingId ? tHtml("编辑成员") : tHtml("新增直连成员")}</span>
+        ${extFormIsDirty(form) ? `<span class="ext-dirty-dot" title="${escapeHtml(t("Unsaved changes"))}">●</span>` : ""}
+        <div class="ext-kind-switch" role="tablist">
+          <button class="mini-btn ${form.formKind === "openai_api" ? "primary-text" : ""}" data-ext-kind="openai_api" type="button" ${saving ? "disabled" : ""}>OpenAI API</button>
+          <button class="mini-btn ${form.formKind === "local_cli" ? "primary-text" : ""}" data-ext-kind="local_cli" type="button" ${saving ? "disabled" : ""}>${tHtml("本地 CLI")}</button>
+        </div>
+      </div>
+      <div class="ext-form-identity">
+        ${renderExtAvatarHtml(form.nameDraft || "A", "ext-form-avatar")}
+        <div class="ext-form-identity-fields">
+          ${field(t("Member name"), `<input id="ext-agent-name-input" class="modal-input" maxlength="40" placeholder="${escapeHtml(t("e.g. noii"))}" value="${escapeHtml(form.nameDraft)}" autocomplete="off" ${saving ? "disabled" : ""} />`, "name")}
+        </div>
+      </div>
+      ${dupName ? `<div class="ext-form-warning" role="alert">${escapeHtml(t("A member with this name already exists. Mentions use the name, so a duplicate can route to the wrong member."))}</div>` : ""}
+      ${kindFields}
+      <label class="ext-toggle-row">
+        <input id="ext-agent-images-toggle" type="checkbox" ${form.supportsImagesDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
+        <span class="ext-toggle-text">
+          <span class="ext-toggle-label">${escapeHtml(t("Model can read images"))}</span>
+          <span class="ext-toggle-hint">${escapeHtml(t("Turn this on only if the model supports image input. Attached images are then sent with your message."))}</span>
+        </span>
+      </label>
+      <div class="ext-form-actions">
+        <button id="ext-agent-test-btn" class="btn" type="button" ${saving || form.testBusy ? "disabled" : ""}>${form.testBusy ? escapeHtml(t("Testing…")) : escapeHtml(t("Test connection"))}</button>
+        ${form.editingId ? `<button id="ext-agent-cancel-edit-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${escapeHtml(t("Cancel editing"))}</button>` : ""}
+      </div>
+      <div class="modal-hint">${escapeHtml(t("Testing uses one request. A failed test does not block saving."))}</div>
+      ${editingExt && !test && !form.testBusy ? `<div class="ext-health-line">${extBadgeHtml(editingExt)}<span>${escapeHtml(extHealthLabel(editingExt))}</span>${(editingExt.healthDetail ?? "").trim() ? `<span class="ext-test-detail">${escapeHtml((editingExt.healthDetail ?? "").trim())}</span>` : ""}</div>` : ""}
+      ${testHtml}
+      ${form.notice ? `<div class="ext-form-notice" role="status">${escapeHtml(form.notice)}</div>` : ""}
+      ${form.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(form.error)}</div>` : ""}
+      ${
+        form.confirmDiscard
+          ? `<div id="ext-discard-confirm" class="ext-confirm-bar" role="alertdialog">
+               <span>${escapeHtml(t("Discard unsaved changes?"))}</span>
+               <button id="ext-discard-keep-btn" class="btn" type="button">${escapeHtml(t("Keep editing"))}</button>
+               <button id="ext-discard-yes-btn" class="btn danger" type="button">${escapeHtml(t("Discard"))}</button>
+             </div>`
+          : ""
+      }
+    </div>`;
+}
+
+async function openExternalAgentsModal(editAgent?: ExternalAgentRecord): Promise<void> {
+  await setModal({ kind: "external-agents", ...newExtAgentForm(editAgent) });
 }
 
 function isAsciiWordChar(ch: string | undefined): boolean {
@@ -13498,7 +14021,7 @@ function streamingOnlyChanges(
   if (prev.notice !== next.notice) return null;
   if (prev.modalActive !== next.modalActive) return null;
   if (prev.providers.length !== next.providers.length) return null;
-  if ((prev.externalAgents?.length ?? 0) !== (next.externalAgents?.length ?? 0)) return null;
+  if (JSON.stringify(prev.externalAgents ?? []) !== JSON.stringify(next.externalAgents ?? [])) return null;
   const changes: StreamingContentChange[] = [];
   for (let gi = 0; gi < next.groupChats.length; gi += 1) {
     const pg = prev.groupChats[gi];
@@ -13608,6 +14131,7 @@ function render(): void {
     "group-search-input",
     "cue-direct-input",
     "direct-search-input",
+    "direct-topic-rename-input",
     "cue-token-input",
     "mobile-messages-search",
     "mobile-contact-search",
@@ -13866,7 +14390,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const openAccountSession = async (targetPid: ProviderId, uuid: string) => {
     if (modal.kind !== "none" || state.conflicts.length > 0) return;
     clearUnreadForTarget(unreadKeyForAccount(targetPid, uuid));
-    directTopicsOpen = false;
+    directTopicsSheetOpen = false; directHeaderMenuOpen = false;
     if (
       viewMode === "provider" &&
       !state.activeGroupId &&
@@ -13906,7 +14430,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   const openExternalDirectSession = async (ext: ExternalAgentRecord) => {
     const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
     clearUnreadForTarget(unreadKeyForAccount(pid, ext.id));
-    directTopicsOpen = false;
+    directTopicsSheetOpen = false; directHeaderMenuOpen = false;
     cueStageError = "";
     viewMode = "provider";
     const ok = await callCommand("switch_account", { providerId: pid, uuid: ext.id }, null);
@@ -14306,7 +14830,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!ext) return;
       const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
       clearUnreadForTarget(unreadKeyForAccount(pid, ext.id));
-      directTopicsOpen = false;
+      directTopicsSheetOpen = false; directHeaderMenuOpen = false;
       cueStageError = "";
       viewMode = "provider";
       await callCommand("switch_account", { providerId: pid, uuid: ext.id }, null);
@@ -18497,7 +19021,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       directSearchQuery = "";
       rerenderPreservingScroll();
     });
-    document.querySelector("#direct-export-md-btn")?.addEventListener("click", () => {
+    document
+      .querySelectorAll<HTMLElement>("#direct-export-md-btn, [data-direct-export]")
+      .forEach((btn) =>
+        btn.addEventListener("click", () => {
+          directHeaderMenuOpen = false;
       const chat = (state.cueDirectChats ?? []).find(
         (c) => (c.providerId ?? "cue") === activeDirectPid && c.accountUuid === activeCueUuid
       );
@@ -18511,7 +19039,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           rerenderPreservingScroll();
         }
       );
-    });
+        })
+      );
     document.querySelectorAll<HTMLButtonElement>("[data-copy-direct-msg-id]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const mid = btn.dataset.copyDirectMsgId;
@@ -18525,6 +19054,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
     document.querySelector("#ext-direct-edit-btn")?.addEventListener("click", async () => {
+      directHeaderMenuOpen = false;
       if (activeDirectTarget.externalAgent) {
         await openExternalAgentsModal(activeDirectTarget.externalAgent);
       }
@@ -18548,21 +19078,35 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const appendDirectFiles = async (files: FileList | File[] | null) => {
       if (!files || files.length === 0) return;
       const canBinary = activeDirectPid === "hark" || activeDirectPid === "muse";
-      const maxSize = canBinary ? 8 * 1024 * 1024 : 60 * 1024;
+      // Stack v0.5.43 (B2): external members accept images only when
+      // the per-member toggle is on; text files inline up to the
+      // backend character cap (total), truncated visibly.
+      const extAgent = activeDirectTarget.externalAgent;
+      const canImage = canBinary || Boolean(extAgent?.supportsImages);
       const current = directAttachedFiles[activeDraftKey] ?? [];
+      const usedTextChars = (): number =>
+        current.reduce((sum, f) => sum + (f.textContent?.length ?? 0), 0);
       for (const file of Array.from(files)) {
         if (current.length >= 3) {
           cueStageError = t("单次最多附加 3 个文件");
           break;
         }
-        if (file.size > maxSize) {
-          cueStageError = t("文件「{0}」超过 {1} 限制", file.name, canBinary ? "8MB" : "60KB");
-          continue;
-        }
         const mime = (file.type || "application/octet-stream").trim();
         const isImg = mime.startsWith("image/");
         try {
-          if (isImg && canBinary) {
+          if (isImg) {
+            if (!canImage) {
+              cueStageError = extAgent
+                ? t(
+                    "This member cannot receive images yet. If the model supports images, turn on Model can read images in Configure."
+                  )
+                : t("「{0}」为二进制文件，当前仅支持代码/文本附件", file.name);
+              continue;
+            }
+            if (file.size > DIRECT_BINARY_ATTACHMENT_MAX_BYTES) {
+              cueStageError = t("文件「{0}」超过 {1} 限制", file.name, "8MB");
+              continue;
+            }
             const { dataUrl, base64 } = await readFileBase64(file);
             current.push({
               name: file.name || `image-${Date.now()}.png`,
@@ -18574,21 +19118,42 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             });
             continue;
           }
-          if (file.size <= 60 * 1024 && !isImg) {
+          if (file.size <= DIRECT_TEXT_ATTACHMENT_READ_MAX_BYTES) {
             const text = await file.text();
             if (!text.includes("\u0000")) {
-              current.push({
-                name: file.name,
-                mimeType: mime,
-                size: file.size,
-                isBinary: false,
-                textContent: text,
-              });
-              continue;
+              if (canBinary && file.size > 60 * 1024) {
+                // Hark/Muse keep the binary upload path for big files.
+              } else {
+                const remaining = DIRECT_TEXT_ATTACHMENT_CHAR_CAP - usedTextChars();
+                if (remaining <= 0) {
+                  cueStageError = t(
+                    "Text attachment limit reached ({0} characters). Remove a file first.",
+                    DIRECT_TEXT_ATTACHMENT_CHAR_CAP.toLocaleString(getLanguage())
+                  );
+                  continue;
+                }
+                const truncated = text.length > remaining;
+                current.push({
+                  name: file.name,
+                  mimeType: mime,
+                  size: file.size,
+                  isBinary: false,
+                  textContent: truncated ? text.slice(0, remaining) : text,
+                  truncated,
+                });
+                continue;
+              }
             }
           }
           if (!canBinary) {
-            cueStageError = t("「{0}」为二进制文件，当前仅支持代码/文本附件", file.name);
+            cueStageError =
+              file.size > DIRECT_TEXT_ATTACHMENT_READ_MAX_BYTES
+                ? t("文件「{0}」超过 {1} 限制", file.name, "1MB")
+                : t("「{0}」为二进制文件，当前仅支持代码/文本附件", file.name);
+            continue;
+          }
+          if (file.size > DIRECT_BINARY_ATTACHMENT_MAX_BYTES) {
+            cueStageError = t("文件「{0}」超过 {1} 限制", file.name, "8MB");
             continue;
           }
           const { base64 } = await readFileBase64(file);
@@ -19024,7 +19589,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const attachBlock = textFiles
         .map((f) => {
           const ext = f.name.includes(".") ? f.name.split(".").pop()?.toLowerCase() ?? "text" : "text";
-          return `${t("[附件: {0}]", f.name)}\n\`\`\`${ext}\n${(f.textContent ?? "").trimEnd()}\n\`\`\``;
+          const marker = f.truncated
+            ? `\n${t("[Attachment truncated: only the first part was sent.]")}`
+            : "";
+          return `${t("[附件: {0}]", f.name)}\n\`\`\`${ext}\n${(f.textContent ?? "").trimEnd()}\n\`\`\`${marker}`;
         })
         .join("\n\n");
       const text = [baseText, attachBlock].filter(Boolean).join("\n\n");
@@ -19083,7 +19651,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           }
         }
       }
-      if (pasted.length > 0 && (activeDirectPid === "hark" || activeDirectPid === "muse")) {
+      if (
+        pasted.length > 0 &&
+        (activeDirectPid === "hark" ||
+          activeDirectPid === "muse" ||
+          activeDirectTarget.externalAgent)
+      ) {
         e.preventDefault();
         void appendDirectFiles(pasted);
       }
@@ -19109,55 +19682,186 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector("#cue-direct-send-btn")?.addEventListener("click", () => {
       void submitCueDirect();
     });
+    // Stack v0.5.43 (B1/B6): header "..." menu + session bottom sheet.
+    // Buttons are never disabled just because a turn is busy — the
+    // backend race guard rejects switch/clear/delete/rename with a
+    // clear localized error, shown inside the sheet.
+    const runTopicAction = async (
+      fn: () => Promise<void>,
+      closeSheetOnSuccess: boolean
+    ): Promise<void> => {
+      directTopicsError = "";
+      try {
+        await fn();
+        if (closeSheetOnSuccess) {
+          directTopicsSheetOpen = false;
+          directTopicRenameId = null;
+          directTopicDeleteConfirmId = null;
+        }
+      } catch (err) {
+        directTopicsError = String(err);
+        cueStageError = String(err);
+        logDiag(
+          `[direct-topics] action failed provider=${activeDirectPid} err=${String(err).slice(0, 160)}`
+        );
+      } finally {
+        rerenderPreservingScroll();
+      }
+    };
+    const startNewDirectTopic = (): void => {
+      const chat = (state.cueDirectChats ?? []).find(
+        (c) => (c.providerId ?? "cue") === activeDirectPid && c.accountUuid === activeCueUuid
+      );
+      if (!chat || (chat.messages.length === 0 && !chat.threadUrl)) {
+        directTopicsError = t("You are already in a new session.");
+        if (!directTopicsSheetOpen) cueStageError = directTopicsError;
+        rerenderPreservingScroll();
+        return;
+      }
+      void runTopicAction(async () => {
+        snapshot = await invoke<ManagerSnapshot>("clear_direct_chat", {
+          providerId: activeDirectPid,
+          uuid: activeCueUuid,
+        });
+      }, true);
+    };
+    document.querySelector("#direct-header-menu-btn")?.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      directHeaderMenuOpen = !directHeaderMenuOpen;
+      rerenderPreservingScroll();
+    });
     document.querySelector("#direct-topics-toggle-btn")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      directTopicsOpen = !directTopicsOpen;
+      const chat = (state.cueDirectChats ?? []).find(
+        (c) => (c.providerId ?? "cue") === activeDirectPid && c.accountUuid === activeCueUuid
+      );
+      logDiag(
+        `[direct-topics] open provider=${activeDirectPid} archived=${chat?.archivedTopics?.length ?? 0} activeMsgs=${chat?.messages.length ?? 0}`
+      );
+      directHeaderMenuOpen = false;
+      directTopicsSheetOpen = true;
+      directTopicsError = "";
+      directTopicRenameId = null;
+      directTopicDeleteConfirmId = null;
       rerenderPreservingScroll();
+      logDiag(
+        `[direct-topics] sheet rendered=${Boolean(document.querySelector(".direct-topics-sheet"))}`
+      );
     });
     document.querySelector("#direct-topics-close-btn")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      directTopicsOpen = false;
+      directTopicsSheetOpen = false;
+      directTopicRenameId = null;
+      directTopicDeleteConfirmId = null;
+      directTopicsError = "";
       rerenderPreservingScroll();
+    });
+    document.querySelector("#direct-topics-new-btn")?.addEventListener("click", () => {
+      startNewDirectTopic();
     });
     document.querySelectorAll<HTMLElement>("[data-switch-topic-id]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const topicId = btn.dataset.switchTopicId;
         if (!topicId) return;
-        directTopicsOpen = false;
-        void runCueStageAction(async () => {
+        void runTopicAction(async () => {
           snapshot = await invoke<ManagerSnapshot>("switch_direct_chat_topic", {
             providerId: activeDirectPid,
             uuid: activeCueUuid,
             topicId,
           });
-        });
+        }, true);
+      });
+    });
+    document.querySelectorAll<HTMLElement>("[data-rename-topic-id]").forEach((btn) => {
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        directTopicRenameId = btn.dataset.renameTopicId ?? null;
+        directTopicRenameDraft = btn.dataset.renameTopicTitle ?? "";
+        directTopicDeleteConfirmId = null;
+        directTopicsError = "";
+        rerenderPreservingScroll();
+        const input = document.querySelector<HTMLInputElement>("#direct-topic-rename-input");
+        input?.focus();
+        input?.select();
+      });
+    });
+    document
+      .querySelector<HTMLInputElement>("#direct-topic-rename-input")
+      ?.addEventListener("input", (ev) => {
+        directTopicRenameDraft = (ev.currentTarget as HTMLInputElement).value;
+      });
+    document
+      .querySelector<HTMLInputElement>("#direct-topic-rename-input")
+      ?.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter" && !ev.isComposing) {
+          ev.preventDefault();
+          document
+            .querySelector<HTMLElement>("[data-rename-topic-save]")
+            ?.click();
+        }
+      });
+    document.querySelectorAll<HTMLElement>("[data-rename-topic-cancel]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        directTopicRenameId = null;
+        rerenderPreservingScroll();
+      });
+    });
+    document.querySelectorAll<HTMLElement>("[data-rename-topic-save]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const topicId = btn.dataset.renameTopicSave;
+        const title = directTopicRenameDraft.trim();
+        if (!topicId) return;
+        if (!title) {
+          directTopicsError = t("Session title is required");
+          rerenderPreservingScroll();
+          return;
+        }
+        void runTopicAction(async () => {
+          snapshot = await invoke<ManagerSnapshot>("rename_direct_chat_topic", {
+            providerId: activeDirectPid,
+            uuid: activeCueUuid,
+            topicId,
+            title,
+          });
+          directTopicRenameId = null;
+        }, false);
       });
     });
     document.querySelectorAll<HTMLElement>("[data-delete-topic-id]").forEach((btn) => {
       btn.addEventListener("click", (ev) => {
         ev.stopPropagation();
-        const topicId = btn.dataset.deleteTopicId;
-        if (!topicId) return;
-        void runCueStageAction(async () => {
-          snapshot = await invoke<ManagerSnapshot>("delete_direct_chat_topic", {
-            providerId: activeDirectPid,
-            uuid: activeCueUuid,
-            topicId,
-          });
-          if (topicId === "__current__") {
-            directTopicsOpen = false;
-          }
-        });
+        directTopicDeleteConfirmId = btn.dataset.deleteTopicId ?? null;
+        directTopicRenameId = null;
+        directTopicsError = "";
+        rerenderPreservingScroll();
       });
     });
-    document.querySelector("#cue-direct-new-topic-btn")?.addEventListener("click", () => {
-      directTopicsOpen = false;
-      void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("clear_direct_chat", {
-          providerId: activeDirectPid,
-          uuid: activeCueUuid,
+    document.querySelectorAll<HTMLElement>("[data-delete-topic-cancel]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        directTopicDeleteConfirmId = null;
+        rerenderPreservingScroll();
+      });
+    });
+    document
+      .querySelectorAll<HTMLElement>("[data-delete-topic-confirm-id]")
+      .forEach((btn) => {
+        btn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          const topicId = btn.dataset.deleteTopicConfirmId;
+          if (!topicId) return;
+          void runTopicAction(async () => {
+            snapshot = await invoke<ManagerSnapshot>("delete_direct_chat_topic", {
+              providerId: activeDirectPid,
+              uuid: activeCueUuid,
+              topicId,
+            });
+            directTopicDeleteConfirmId = null;
+          }, topicId === "__current__");
         });
       });
+    document.querySelector("#cue-direct-new-topic-btn")?.addEventListener("click", () => {
+      directHeaderMenuOpen = false;
+      startNewDirectTopic();
     });
   }
 
@@ -19484,15 +20188,42 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
   document.querySelector("#wizard-back-btn")?.addEventListener("click", () => {
     if (modal.kind !== "wizard" || modal.busy) return;
-    modal.step = 1;
-    modal.error = undefined;
-    render();
+    const wiz = modal;
+    const goBack = () => {
+      wiz.step = 1;
+      wiz.error = undefined;
+      render();
+    };
+    // Stack v0.5.43 (B7): leaving a dirty API/CLI form asks first.
+    if (wiz.extForm) requestExtDiscard(wiz.extForm, goBack);
+    else goBack();
   });
   document.querySelector("#wizard-cancel-btn")?.addEventListener("click", async () => {
+    if (modal.kind === "wizard" && modal.extForm) {
+      requestExtDiscard(modal.extForm, () => setModal({ kind: "none" }));
+      return;
+    }
     await setModal({ kind: "none" });
   });
   document.querySelector("#wizard-done-btn")?.addEventListener("click", async () => {
     await setModal({ kind: "none" });
+  });
+  document.querySelector("#wizard-open-ext-chat-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "wizard" || !modal.addedExtId) return;
+    const addedExtId = modal.addedExtId;
+    const ext = (snapshot?.externalAgents ?? []).find((e) => e.id === addedExtId);
+    if (!ext) {
+      await setModal({ kind: "none" });
+      return;
+    }
+    const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
+    cueStageError = "";
+    viewMode = "provider";
+    await setModal({ kind: "none" });
+    const ok = await callCommand("switch_account", { providerId: pid, uuid: ext.id }, null);
+    if (ok && isMobilePlatform(state.platform)) {
+      await setModal({ kind: "cue-auth", providerId: pid, uuid: ext.id });
+    }
   });
   document.querySelector("#wizard-open-login-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "wizard") return;
@@ -19509,13 +20240,39 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!modal.choice) return;
       modal.step = 2;
       modal.error = undefined;
+      // Stack v0.5.43 (B7): step 2 API/CLI hosts the shared form.
+      const picked = wizardChoiceById(state, modal.choice);
+      if (picked?.kind === "api" && !modal.extForm) {
+        modal.extForm = newExtAgentForm();
+      }
       render();
       return;
     }
     const choice = wizardChoiceById(state, modal.choice);
     if (!choice) return;
     if (choice.kind === "api") {
-      await openExternalAgentsModal();
+      // Save in place; step 3 offers "Open chat" with the returned id.
+      if (!modal.extForm) modal.extForm = newExtAgentForm();
+      const wiz = modal;
+      const form = wiz.extForm ?? newExtAgentForm();
+      wiz.extForm = form;
+      wiz.busy = true;
+      render();
+      try {
+        const savedId = await saveExtAgentForm(form);
+        if (savedId && modal === wiz) {
+          form.baseline = extFormSnapshotOf(form);
+          wiz.addedExtId = savedId;
+          wiz.addedExtName = form.nameDraft.trim();
+          wiz.step = 3;
+          wiz.error = undefined;
+        }
+      } finally {
+        if (modal === wiz) {
+          wiz.busy = false;
+          render();
+        }
+      }
       return;
     }
     if (choice.kind === "custom") {
@@ -20547,112 +21304,144 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
+  // Stack v0.5.43 (B5/B7): shared ext form handlers — same bindings
+  // serve the Configure modal and wizard step 2 via currentExtForm().
   document.querySelectorAll<HTMLButtonElement>("[data-ext-kind]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      if (modal.kind !== "external-agents" || modal.saving) return;
+      const form = currentExtForm();
+      if (!form || form.saving) return;
       const nextKind = btn.dataset.extKind as ExternalAgentKind | undefined;
-      if (nextKind && modal.formKind !== nextKind) {
-        modal.formKind = nextKind;
-        modal.error = undefined;
+      if (!nextKind || form.formKind === nextKind) return;
+      requestExtDiscard(form, () => {
+        form.formKind = nextKind;
+        form.error = undefined;
+        form.fieldErrors = {};
         render();
-      }
+      });
     });
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-ext-preset-idx]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      if (modal.kind !== "external-agents" || modal.saving) return;
+      const form = currentExtForm();
+      if (!form || form.saving) return;
       const idx = Number(btn.dataset.extPresetIdx ?? "-1");
       const preset = EXTERNAL_AGENT_PRESETS[idx];
       if (!preset) return;
-      modal.formKind = preset.kind;
-      modal.nameDraft = preset.name;
-      modal.baseUrlDraft = preset.baseUrl ?? "";
-      modal.modelDraft = preset.model ?? "";
-      modal.commandDraft = preset.command ?? "";
-      modal.argsDraft = preset.args ?? "";
-      modal.error = undefined;
-      render();
+      requestExtDiscard(form, () => {
+        form.formKind = preset.kind;
+        form.nameDraft = preset.name;
+        form.baseUrlDraft = preset.baseUrl ?? "";
+        form.modelDraft = preset.model ?? "";
+        form.commandDraft = preset.command ?? "";
+        form.argsDraft = preset.args ?? "";
+        form.error = undefined;
+        form.fieldErrors = {};
+        form.testResult = null;
+        render();
+      });
     });
   });
 
+  const openExtDirectChat = async (ext: ExternalAgentRecord): Promise<void> => {
+    const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
+    cueStageError = "";
+    viewMode = "provider";
+    await setModal({ kind: "none" });
+    const ok = await callCommand("switch_account", { providerId: pid, uuid: ext.id }, null);
+    if (ok && isMobilePlatform(state.platform)) {
+      await setModal({ kind: "cue-auth", providerId: pid, uuid: ext.id });
+    }
+  };
+
   document.querySelectorAll<HTMLButtonElement>("[data-ext-direct-id]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       if (modal.kind !== "external-agents" || modal.saving) return;
-      const eid = btn.dataset.extDirectId;
-      const ext = (state.externalAgents ?? []).find((a) => a.id === eid);
+      const ext = (state.externalAgents ?? []).find((a) => a.id === btn.dataset.extDirectId);
       if (!ext) return;
-      const pid: ProviderId = ext.kind === "openai_api" ? "api" : "cli";
-      cueStageError = "";
-      viewMode = "provider";
-      await setModal({ kind: "none" });
-      const ok = await callCommand("switch_account", { providerId: pid, uuid: ext.id }, null);
-      if (ok && isMobilePlatform(state.platform)) {
-        await setModal({ kind: "cue-auth", providerId: pid, uuid: ext.id });
-      }
+      // Leaving with a dirty form is a close path too.
+      requestExtDiscard(modal, () => openExtDirectChat(ext));
     });
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-edit-ext-id]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "external-agents" || modal.saving) return;
-      const eid = btn.dataset.editExtId;
-      const ext = (state.externalAgents ?? []).find((a) => a.id === eid);
-      if (!ext) return;
-      modal.editingId = ext.id;
-      modal.formKind = ext.kind;
-      modal.nameDraft = ext.name;
-      modal.baseUrlDraft = ext.baseUrl;
-      modal.apiKeyDraft = ext.apiKey;
-      modal.modelDraft = ext.model;
-      modal.commandDraft = ext.command;
-      modal.argsDraft = ext.args.join(" ");
-      modal.workdirDraft = ext.workdir ?? "";
-      modal.error = undefined;
-      render();
+      const ext = (state.externalAgents ?? []).find((a) => a.id === btn.dataset.editExtId);
+      if (!ext || modal.editingId === ext.id) return;
+      const form = modal;
+      requestExtDiscard(form, () => {
+        loadExtAgentIntoForm(form, ext);
+        render();
+        document
+          .querySelector("#ext-agent-name-input")
+          ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+      });
     });
   });
 
   document.querySelectorAll<HTMLButtonElement>("[data-delete-ext-id]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
+    btn.addEventListener("click", () => {
       if (modal.kind !== "external-agents" || modal.saving) return;
-      const eid = btn.dataset.deleteExtId;
-      if (!eid) return;
-      const currentModal = modal;
-      currentModal.saving = true;
-      currentModal.error = undefined;
+      modal.confirmDeleteId = btn.dataset.deleteExtId ?? null;
       render();
-      try {
-        const deleted = await callCommand("delete_external_agent", { id: eid });
-        if (deleted && modal === currentModal && currentModal.editingId === eid) {
-          currentModal.editingId = null;
-          currentModal.nameDraft = "";
-          currentModal.baseUrlDraft = "";
-          currentModal.apiKeyDraft = "";
-          currentModal.modelDraft = "";
-          currentModal.commandDraft = "";
-          currentModal.argsDraft = "";
-          currentModal.workdirDraft = "";
-        }
-      } finally {
-        currentModal.saving = false;
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-delete-ext-cancel]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "external-agents") return;
+      modal.confirmDeleteId = null;
+      render();
+    });
+  });
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-delete-ext-confirm-id]")
+    .forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (modal.kind !== "external-agents" || modal.saving) return;
+        const eid = btn.dataset.deleteExtConfirmId;
+        if (!eid) return;
+        const form = modal;
+        form.saving = true;
+        form.error = undefined;
         render();
-      }
+        try {
+          const deleted = await callCommand("delete_external_agent", { id: eid });
+          if (deleted && modal === form) {
+            form.confirmDeleteId = null;
+            if (form.editingId === eid) loadExtAgentIntoForm(form);
+            if (form.savedId === eid) form.savedId = null;
+          }
+        } finally {
+          form.saving = false;
+          render();
+        }
+      });
+    });
+
+  document.querySelector("#ext-agent-cancel-edit-btn")?.addEventListener("click", () => {
+    const form = currentExtForm();
+    if (!form || form.saving) return;
+    requestExtDiscard(form, () => {
+      loadExtAgentIntoForm(form);
+      render();
     });
   });
 
-  document.querySelector("#ext-agent-cancel-edit-btn")?.addEventListener("click", () => {
-    if (modal.kind !== "external-agents" || modal.saving) return;
-    modal.editingId = null;
-    modal.nameDraft = "";
-    modal.baseUrlDraft = "";
-    modal.apiKeyDraft = "";
-    modal.modelDraft = "";
-    modal.commandDraft = "";
-    modal.argsDraft = "";
-    modal.workdirDraft = "";
-    modal.error = undefined;
+  document.querySelector("#ext-discard-keep-btn")?.addEventListener("click", () => {
+    const form = currentExtForm();
+    if (!form) return;
+    form.confirmDiscard = false;
+    extDiscardPending = null;
     render();
+  });
+  document.querySelector("#ext-discard-yes-btn")?.addEventListener("click", async () => {
+    const form = currentExtForm();
+    const pending = extDiscardPending;
+    extDiscardPending = null;
+    if (form) form.confirmDiscard = false;
+    if (pending) await pending();
+    else render();
   });
 
   document
@@ -20662,61 +21451,106 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.lightweightChat = (ev.target as HTMLInputElement).checked;
     });
 
+  let extNameWarnTimer: ReturnType<typeof setTimeout> | undefined;
   document
     .querySelectorAll<HTMLInputElement>(
       "#ext-agent-name-input, #ext-agent-url-input, #ext-agent-key-input, #ext-agent-model-input, #ext-agent-cmd-input, #ext-agent-args-input, #ext-agent-workdir-input"
     )
     .forEach((input) => {
       input.addEventListener("input", () => {
-        if (modal.kind !== "external-agents") return;
-        if (input.id === "ext-agent-name-input") modal.nameDraft = input.value;
-        else if (input.id === "ext-agent-url-input") modal.baseUrlDraft = input.value;
-        else if (input.id === "ext-agent-key-input") modal.apiKeyDraft = input.value;
-        else if (input.id === "ext-agent-model-input") modal.modelDraft = input.value;
-        else if (input.id === "ext-agent-cmd-input") modal.commandDraft = input.value;
-        else if (input.id === "ext-agent-args-input") modal.argsDraft = input.value;
-        else if (input.id === "ext-agent-workdir-input") modal.workdirDraft = input.value;
-        if (modal.error) {
-          modal.error = undefined;
+        const form = currentExtForm();
+        if (!form) return;
+        if (input.id === "ext-agent-name-input") form.nameDraft = input.value;
+        else if (input.id === "ext-agent-url-input") form.baseUrlDraft = input.value;
+        else if (input.id === "ext-agent-key-input") form.apiKeyDraft = input.value;
+        else if (input.id === "ext-agent-model-input") form.modelDraft = input.value;
+        else if (input.id === "ext-agent-cmd-input") form.commandDraft = input.value;
+        else if (input.id === "ext-agent-args-input") form.argsDraft = input.value;
+        else if (input.id === "ext-agent-workdir-input") form.workdirDraft = input.value;
+        if (form.error) {
+          form.error = undefined;
           document.querySelector("#modal-error-box")?.remove();
+        }
+        if (form.testResult) {
+          form.testResult = null;
+          document.querySelector(".ext-test-result")?.remove();
+        }
+        if (input.id === "ext-agent-name-input") {
+          // Live duplicate-name warning (focus/caret preserved by render).
+          if (extNameWarnTimer) clearTimeout(extNameWarnTimer);
+          extNameWarnTimer = setTimeout(() => render(), 300);
         }
       });
     });
 
-  document.querySelector("#ext-agent-save-btn")?.addEventListener("click", async () => {
-    if (modal.kind !== "external-agents" || modal.saving) return;
-    const currentModal = modal;
-    currentModal.saving = true;
-    currentModal.error = undefined;
+  document
+    .querySelector<HTMLInputElement>("#ext-agent-images-toggle")
+    ?.addEventListener("change", (ev) => {
+      const form = currentExtForm();
+      if (!form) return;
+      form.supportsImagesDraft = (ev.currentTarget as HTMLInputElement).checked;
+      form.testResult = null;
+    });
+
+  // Stack v0.5.43 (B5): test the CURRENT form values, busy-debounced;
+  // the result is shown honestly and never blocks saving.
+  let extTestLastAt = 0;
+  document.querySelector("#ext-agent-test-btn")?.addEventListener("click", async () => {
+    const form = currentExtForm();
+    if (!form || form.saving || form.testBusy) return;
+    if (Date.now() - extTestLastAt < 1000) return;
+    extTestLastAt = Date.now();
+    const errors = validateExtForm(form);
+    form.fieldErrors = errors;
+    if (Object.keys(errors).length > 0) {
+      render();
+      return;
+    }
+    form.testBusy = true;
+    form.testResult = null;
+    form.error = undefined;
     render();
     try {
-      const args = currentModal.argsDraft.trim()
-        ? currentModal.argsDraft.trim().split(/\s+/)
-        : [];
-      const saved = await callCommand("upsert_external_agent", {
-        id: currentModal.editingId,
-        kind: currentModal.formKind,
-        name: currentModal.nameDraft.trim(),
-        baseUrl: currentModal.baseUrlDraft.trim(),
-        apiKey: currentModal.apiKeyDraft.trim(),
-        model: currentModal.modelDraft.trim(),
-        command: currentModal.commandDraft.trim(),
-        args,
-        workdir: currentModal.workdirDraft.trim() || null,
+      const args = extFormInvokeArgs(form);
+      form.testResult = await invoke<TestExternalAgentResult>("test_external_agent", {
+        id: args.id,
+        kind: args.kind,
+        name: args.name,
+        baseUrl: args.baseUrl,
+        apiKey: args.apiKey,
+        model: args.model,
+        command: args.command,
+        args: args.args,
+        workdir: args.workdir,
       });
-      if (saved && modal === currentModal) {
-        currentModal.editingId = null;
-        currentModal.nameDraft = "";
-        currentModal.baseUrlDraft = "";
-        currentModal.apiKeyDraft = "";
-        currentModal.modelDraft = "";
-        currentModal.commandDraft = "";
-        currentModal.argsDraft = "";
-        currentModal.workdirDraft = "";
-      }
+    } catch (err) {
+      form.testResult = {
+        ok: false,
+        status: "failed",
+        detail: String(err),
+        checkedAtMs: Date.now(),
+      };
     } finally {
-      currentModal.saving = false;
+      form.testBusy = false;
       render();
+    }
+  });
+
+  document.querySelector("#ext-agent-save-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "external-agents" || modal.saving) return;
+    const form = modal;
+    const savedId = await saveExtAgentForm(form);
+    if (savedId && modal === form) {
+      // Stay in the modal with clear feedback: notice + row highlight.
+      // The form reloads the saved member so it is clean (not dirty).
+      const savedExt = (snapshot?.externalAgents ?? []).find((e) => e.id === savedId);
+      if (savedExt) loadExtAgentIntoForm(form, savedExt);
+      form.savedId = savedId;
+      form.notice = t("Member saved");
+      render();
+      document
+        .querySelector(".ext-member-row.saved")
+        ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
     }
   });
 
@@ -20848,6 +21682,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     ) {
       return;
     }
+    // Stack v0.5.43 (B7): Done on a dirty ext form asks first.
+    if (modal.kind === "external-agents" && closeModalWithExtGuard()) return;
     await setModal({ kind: "none" });
   });
 
@@ -21430,7 +22266,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       desktopSearchQuery = "";
       mobileMessagesQuery = "";
       clearUnreadForTarget(unreadKeyForAccount(pid, uuid));
-      directTopicsOpen = false;
+      directTopicsSheetOpen = false; directHeaderMenuOpen = false;
       if (topicId) {
         try {
           snapshot = await invoke<ManagerSnapshot>("switch_direct_chat_topic", {
@@ -21719,7 +22555,7 @@ async function bootstrap(): Promise<void> {
       const pid = target.providerId as ProviderId;
       clearUnreadForTarget(unreadKeyForAccount(pid, target.accountUuid));
       viewMode = "provider";
-      directTopicsOpen = false;
+      directTopicsSheetOpen = false; directHeaderMenuOpen = false;
       if (snapshot && !isMobilePlatform(snapshot.platform)) {
         desktopTab = "chats";
       }
@@ -21886,7 +22722,38 @@ async function bootstrap(): Promise<void> {
             true ||
           (modal.kind === "update" &&
             (updateState.checking || updateState.installing));
-        if (!busy) void setModal({ kind: "none" });
+        if (!busy) {
+          // Stack v0.5.43 (B7): backdrop tap on a dirty ext form
+          // (Configure modal or wizard step 2) asks before discarding.
+          if (
+            (modal.kind === "external-agents" ||
+              (modal.kind === "wizard" && modal.extForm)) &&
+            closeModalWithExtGuard()
+          ) {
+            return;
+          }
+          void setModal({ kind: "none" });
+        }
+      }
+      // Stack v0.5.43 (B6): tap outside the direct header menu / topics
+      // sheet closes them (direct chat itself is a modal on mobile).
+      if (
+        directHeaderMenuOpen &&
+        !target.closest(".direct-header-menu") &&
+        !target.closest("#direct-header-menu-btn")
+      ) {
+        directHeaderMenuOpen = false;
+        rerenderPreservingScroll();
+      }
+      if (
+        directTopicsSheetOpen &&
+        target.id === "direct-topics-sheet-overlay"
+      ) {
+        directTopicsSheetOpen = false;
+        directTopicRenameId = null;
+        directTopicDeleteConfirmId = null;
+        directTopicsError = "";
+        rerenderPreservingScroll();
       }
       return;
     }
@@ -21902,6 +22769,21 @@ async function bootstrap(): Promise<void> {
       !target.closest("#mobile-group-tools-toggle-btn")
     ) {
       setMobileHeaderMenuOpen(false);
+    }
+    if (
+      directHeaderMenuOpen &&
+      !target.closest(".direct-header-menu") &&
+      !target.closest("#direct-header-menu-btn")
+    ) {
+      directHeaderMenuOpen = false;
+      rerenderPreservingScroll();
+    }
+    if (directTopicsSheetOpen && target.id === "direct-topics-sheet-overlay") {
+      directTopicsSheetOpen = false;
+      directTopicRenameId = null;
+      directTopicDeleteConfirmId = null;
+      directTopicsError = "";
+      rerenderPreservingScroll();
     }
   });
 
@@ -21963,6 +22845,14 @@ async function bootstrap(): Promise<void> {
         !(modal.kind === "update" && updateState.installing)
       ) {
         ev.preventDefault();
+        // Stack v0.5.43 (B7): Escape on a dirty ext form asks first.
+        if (
+          (modal.kind === "external-agents" ||
+            (modal.kind === "wizard" && modal.extForm)) &&
+          closeModalWithExtGuard()
+        ) {
+          return;
+        }
         await setModal({ kind: "none" });
       }
       return;
