@@ -483,12 +483,13 @@ async fn send_direct_message(
   uuid: String,
   content: String,
   attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
+  text_attachments: Option<Vec<crate::protocol_client::DirectTextAttachmentMeta>>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("This action is only available from the account manager page".to_string());
   }
   mgr
-    .send_direct_message(&app, &provider_id, &uuid, &content, attachments)
+    .send_direct_message(&app, &provider_id, &uuid, &content, attachments, text_attachments)
     .await
 }
 
@@ -1627,6 +1628,43 @@ async fn set_group_avatar(
 }
 
 #[tauri::command]
+async fn set_external_agent_avatar(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: String,
+  avatar: Option<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("This action is only available from the account manager page".to_string());
+  }
+  mgr.set_external_agent_avatar(id, avatar).await
+}
+
+#[tauri::command]
+async fn reorder_group_chats(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  ordered_ids: Vec<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("This action is only available from the account manager page".to_string());
+  }
+  mgr.reorder_group_chats(ordered_ids).await
+}
+
+#[tauri::command]
+async fn reorder_providers(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  ordered_ids: Vec<String>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("This action is only available from the account manager page".to_string());
+  }
+  mgr.reorder_providers(ordered_ids).await
+}
+
+#[tauri::command]
 async fn create_group_chat(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1878,6 +1916,7 @@ async fn upsert_external_agent(
   args: Vec<String>,
   workdir: Option<String>,
   supports_images: bool,
+  clear_api_key: bool,
 ) -> Result<UpsertExternalAgentResult, String> {
   if webview.label() != "manager" {
     return Err("This action is only available from the account manager page".to_string());
@@ -1894,6 +1933,7 @@ async fn upsert_external_agent(
       args,
       workdir,
       supports_images,
+      clear_api_key,
     )
     .await
 }
@@ -1912,13 +1952,14 @@ async fn test_external_agent(
   command: String,
   args: Vec<String>,
   workdir: Option<String>,
+  clear_api_key: bool,
 ) -> Result<group_transport::ExternalTestResult, String> {
   if webview.label() != "manager" {
     return Err("This action is only available from the account manager page".to_string());
   }
   mgr
     .test_external_agent(
-      id, kind, name, base_url, api_key, model, command, args, workdir,
+      id, kind, name, base_url, api_key, model, command, args, workdir, clear_api_key,
     )
     .await
 }
@@ -2811,6 +2852,9 @@ pub fn run() {
       select_group_chat,
       exit_group_chat,
       set_group_avatar,
+      set_external_agent_avatar,
+      reorder_group_chats,
+      reorder_providers,
       create_group_chat,
       update_group_chat,
       delete_group_chat,

@@ -207,6 +207,10 @@ pub struct AppSettings {
   /// sets it). None until the first fallback upload succeeds.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub gofile_guest_token: Option<String>,
+  /// Stack v0.5.44 (A4/U-sort): user provider-section order
+  /// (provider ids). Empty/absent = registry order, never dirty.
+  #[serde(default, skip_serializing_if = "Vec::is_empty")]
+  pub provider_order: Vec<String>,
 }
 
 impl Default for AppSettings {
@@ -230,6 +234,7 @@ impl Default for AppSettings {
       relay_proxy: RelayProxyConfig::default(),
       webdav: WebDavConfig::default(),
       gofile_guest_token: None,
+      provider_order: Vec::new(),
     }
   }
 }
@@ -530,6 +535,46 @@ pub struct ExternalAgentRecord {
   pub health_checked_at_ms: u64,
   #[serde(default)]
   pub health_detail: String,
+  /// Stack v0.5.44 (A2/B8): profile photo as a data URL (256px JPEG
+  /// crop from the frontend, same pattern as the group photo).
+  /// Capped at 128KB because it rides every snapshot render.
+  /// Absent = initial avatar; parser is manual (see load), absent
+  /// never dirties the store, no forced migration. Known limit
+  /// (plan default): sync merge never updates an existing member,
+  /// so a photo change does not propagate to other devices, and a
+  /// downgrade to a pre-avatar build drops the field on save.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub avatar: Option<String>,
+  /// Stack v0.5.44 (A3/B9): snapshot-only key presence + last-4
+  /// hint. NEVER persisted (skip_serializing) and never parsed
+  /// into the store record — snapshot_from_locked fills these on
+  /// the cloned record while clearing api_key, so the full key no
+  /// longer rides every frontend snapshot/render.
+  #[serde(default, skip_serializing)]
+  pub has_api_key: bool,
+  #[serde(default, skip_serializing)]
+  pub api_key_hint: String,
+}
+
+/// Stack v0.5.44 (A2/B8): one avatar validator used by the command,
+/// the load parser AND the sync merge — an unvalidated avatar from
+/// a bundle/store could bloat every snapshot forever. Pure.
+pub fn validate_external_avatar(raw: Option<&str>) -> Option<String> {
+  let value = raw?.trim();
+  if value.is_empty() || value.len() > 128 * 1024 {
+    return None;
+  }
+  let body = ["data:image/jpeg;base64,", "data:image/png;base64,", "data:image/webp;base64,"]
+    .iter()
+    .find_map(|prefix| value.strip_prefix(prefix))?;
+  if body.is_empty()
+    || !body
+      .bytes()
+      .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+  {
+    return None;
+  }
+  Some(value.to_string())
 }
 
 impl ExternalAgentRecord {
@@ -2082,6 +2127,21 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         settings.webdav.last_sync_status = v.to_string();
       }
     }
+    // Stack v0.5.44 (A4): provider order, absent = registry order.
+    if let Some(arr) = settings_obj
+      .get("providerOrder")
+      .or_else(|| settings_obj.get("provider_order"))
+      .and_then(|v| v.as_array())
+    {
+      let mut seen = std::collections::HashSet::new();
+      settings.provider_order = arr
+        .iter()
+        .filter_map(|v| v.as_str())
+        .map(|s| s.trim().chars().take(64).collect::<String>())
+        .filter(|s| !s.is_empty() && seen.insert(s.clone()))
+        .take(32)
+        .collect();
+    }
   }
 
   // Stack v0.5.26 (A7): no auto-approve migration any more. The
@@ -2225,6 +2285,11 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         } else {
           (health_status, health_checked_at_ms, health_detail)
         };
+      // Stack v0.5.44 (A2/B8): avatar, absent/invalid = None
+      // (initial), never dirty, cap enforced here too.
+      let avatar = validate_external_avatar(
+        ext_obj.get("avatar").and_then(|v| v.as_str()),
+      );
       external_agents.push(ExternalAgentRecord {
         id: ext_id,
         kind,
@@ -2240,6 +2305,9 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         health_status,
         health_checked_at_ms,
         health_detail,
+        avatar,
+        has_api_key: false,
+        api_key_hint: String::new(),
       });
     }
   }

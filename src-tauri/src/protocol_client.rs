@@ -23,6 +23,17 @@ pub struct DirectUploadAttachment {
   pub size: usize,
 }
 
+/// Stack v0.5.44 (A1/B11): display metadata for a direct text-file
+/// attachment whose body rides inline in the message content. Lets
+/// the bubble render a compact file card instead of the file body.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DirectTextAttachmentMeta {
+  pub name: String,
+  pub mime_type: String,
+  pub size: u64,
+}
+
 #[derive(Debug)]
 pub enum ProtocolOutcome<T> {
   Ok(T),

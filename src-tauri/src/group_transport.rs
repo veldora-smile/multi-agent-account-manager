@@ -86,6 +86,9 @@ pub fn normalize_external_agent_input(
         health_status: None,
         health_checked_at_ms: 0,
         health_detail: String::new(),
+        avatar: None,
+        has_api_key: false,
+        api_key_hint: String::new(),
       })
     }
     ExternalAgentKind::LocalCli => {
@@ -125,6 +128,9 @@ pub fn normalize_external_agent_input(
         health_status: None,
         health_checked_at_ms: 0,
         health_detail: String::new(),
+        avatar: None,
+        has_api_key: false,
+        api_key_hint: String::new(),
       })
     }
   }
@@ -1155,6 +1161,13 @@ pub fn test_cli_connection(agent: &ExternalAgentRecord) -> ExternalTestResult {
     const CREATE_NO_WINDOW: u32 = 0x08000000;
     cmd.creation_flags(CREATE_NO_WINDOW);
   }
+  // Stack v0.5.44 (A3/B9): own process group so cancel/timeout can
+  // kill the whole tree (see kill_cli_process_tree).
+  #[cfg(unix)]
+  {
+    use std::os::unix::process::CommandExt;
+    cmd.process_group(0);
+  }
   match cmd.spawn() {
     Err(_) => ExternalTestResult {
       ok: false,
@@ -1255,6 +1268,33 @@ enum CliStreamEvent {
   Finished(Result<Option<i32>, String>),
 }
 
+/// Stack v0.5.44 (A3/B9): kill the whole CLI process tree, not
+/// just the direct child — agents spawn shells/tools that would
+/// otherwise keep running after cancel/timeout. Unix: the child
+/// starts in its own process group (below), signal the group.
+/// Windows: taskkill /T. Best-effort; caller still child.kill()s.
+#[cfg(desktop)]
+fn kill_cli_process_tree(pid: u32) {
+  #[cfg(unix)]
+  {
+    let _ = Command::new("kill")
+      .args(["-TERM", &format!("-{pid}")])
+      .stdout(Stdio::null())
+      .stderr(Stdio::null())
+      .status();
+  }
+  #[cfg(windows)]
+  {
+    let _ = Command::new("taskkill")
+      .args(["/PID", &pid.to_string(), "/T", "/F"])
+      .stdout(Stdio::null())
+      .stderr(Stdio::null())
+      .status();
+  }
+  #[cfg(not(any(unix, windows)))]
+  let _ = pid;
+}
+
 #[cfg(desktop)]
 pub async fn execute_local_cli_turn<F>(
   agent: &ExternalAgentRecord,
@@ -1340,13 +1380,21 @@ where
           return;
         }
         Ok(None) => {
-          if kill_rx.try_recv().is_ok() {
-            let _ = child.kill();
-            let _ = child.wait();
-            let _ = tx_done.send(CliStreamEvent::Finished(Err(
-              "Local CLI timed out (120 seconds)".to_string(),
-            )));
-            return;
+          // Stack v0.5.44 (A3/B9): an explicit kill signal OR the
+          // turn future being dropped (user cancel drops kill_tx)
+          // both kill the process TREE — before, cancel left the
+          // CLI running until the 120s timeout.
+          match kill_rx.try_recv() {
+            Ok(()) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+              kill_cli_process_tree(child.id());
+              let _ = child.kill();
+              let _ = child.wait();
+              let _ = tx_done.send(CliStreamEvent::Finished(Err(
+                "Local CLI timed out (120 seconds)".to_string(),
+              )));
+              return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
           }
           std::thread::sleep(Duration::from_millis(80));
         }

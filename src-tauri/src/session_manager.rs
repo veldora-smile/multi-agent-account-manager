@@ -5600,6 +5600,41 @@ struct DirectHistoryInput {
   attachment_names: Vec<String>,
 }
 
+/// Stack v0.5.44 (A1/B11): split a stored direct user content into
+/// (display/history text, inline text-file names). The picker
+/// composes text files as trailing `[Lampiran: name]` fenced blocks
+/// (all three UI locales); everything from the first such block on
+/// is file body, not typed text. Pure + harness-tested.
+fn strip_direct_inline_file_blocks(content: &str) -> (String, Vec<String>) {
+  let markers = ["[Lampiran: ", "[Attachment: ", "[\u{9644}\u{4ef6}: "];
+  let mut first: Option<usize> = None;
+  let mut names: Vec<String> = Vec::new();
+  for marker in markers {
+    let mut from = 0usize;
+    while let Some(rel) = content[from..].find(marker) {
+      let pos = from + rel;
+      let at_line_start = pos == 0 || content[..pos].ends_with('\n');
+      let rest = &content[pos + marker.len()..];
+      if at_line_start {
+        if let Some(end) = rest.find("]\n```") {
+          let name = rest[..end].trim().to_string();
+          if !name.is_empty() && !names.contains(&name) {
+            names.push(name);
+          }
+          if first.is_none() || pos < first.unwrap() {
+            first = Some(pos);
+          }
+        }
+      }
+      from = pos + marker.len();
+    }
+  }
+  match first {
+    Some(pos) => (content[..pos].trim().to_string(), names),
+    None => (content.trim().to_string(), Vec::new()),
+  }
+}
+
 /// Stack v0.5.43 (B1): shared context-budget engine (stage 2 group
 /// budget reuses this). Normalizes to alternating user/assistant
 /// pairs: drops non-Done rows, replaces old inline file blocks with
@@ -5628,7 +5663,17 @@ fn normalize_direct_history(
         break;
       }
     }
-    for name in &input.attachment_names {
+    // Stack v0.5.44 (A1): the picker fence format too — history
+    // carries the [lampiran: name] marker, not the file body.
+    let (stripped, inline_names) = strip_direct_inline_file_blocks(&content);
+    content = stripped;
+    let mut all_names: Vec<String> = input.attachment_names.clone();
+    for name in inline_names {
+      if !all_names.contains(&name) {
+        all_names.push(name);
+      }
+    }
+    for name in &all_names {
       let line = crate::ui_strings::tr_fmt(
         "[附件：{}]",
         &[&sanitize_attachment_name(name)],
@@ -5703,6 +5748,31 @@ fn direct_history_transcript(entries: &[(String, String)]) -> String {
 /// FRESH auth_failed excludes a member from auto-channel/leader
 /// auto-pick; manual eligibility is untouched. 429/5xx transient
 /// results never exclude (they are not auth_failed).
+/// Stack v0.5.44 (A3/B9): a local CLI member can only run on
+/// desktop. On mobile it must not be assigned group turns
+/// (auto-channel/leader/relay/parallel/review) — eligibility
+/// checks platform+kind, not just a label. Pure.
+/// Stack v0.5.44 (A4): saved provider order rank; unlisted ids
+/// sort after listed ones, keeping registry order (stable sort).
+fn provider_order_rank(order: &[String], id: &str) -> usize {
+  order.iter().position(|o| o == id).unwrap_or(usize::MAX)
+}
+
+fn external_member_runnable_here(kind: ExternalAgentKind, desktop: bool) -> bool {
+  desktop || kind == ExternalAgentKind::OpenaiApi
+}
+
+/// Stack v0.5.44 (A3/B9): last-4 key hint for the snapshot; short
+/// keys get no hint (never leak most of a short key). Pure.
+fn api_key_hint(key: &str) -> String {
+  let chars: Vec<char> = key.trim().chars().collect();
+  if chars.len() > 8 {
+    format!("\u{2026}{}", chars[chars.len() - 4..].iter().collect::<String>())
+  } else {
+    String::new()
+  }
+}
+
 fn health_is_fresh(checked_at_ms: u64, now_ms: u64) -> bool {
   checked_at_ms > 0 && now_ms.saturating_sub(checked_at_ms) <= HEALTH_EXPIRY_MS
 }
@@ -6705,7 +6775,16 @@ impl SessionManager {
     #[cfg(not(desktop))]
     let warm_accounts = Vec::new();
 
-    let providers = all_provider_infos();
+    // Stack v0.5.44 (A4): user provider order first (listed ids in
+    // saved order), unlisted providers keep registry order after.
+    let providers = {
+      let mut infos = all_provider_infos();
+      let order = &locked.store.settings.provider_order;
+      if !order.is_empty() {
+        infos.sort_by_key(|p| provider_order_rank(order, p.id.as_str()));
+      }
+      infos
+    };
     let account_errors = locked
       .account_page_errors
       .iter()
@@ -6734,7 +6813,20 @@ impl SessionManager {
       global_shortcut_error: locked.global_shortcut_error.clone(),
       group_chats: locked.store.group_chats.clone(),
       active_group_id: locked.active_group_id.clone(),
-      external_agents: locked.store.external_agents.clone(),
+      // Stack v0.5.44 (A3/B9): snapshot carries key presence+hint
+      // only, never the full API key.
+      external_agents: locked
+        .store
+        .external_agents
+        .iter()
+        .map(|e| {
+          let mut rec = e.clone();
+          rec.has_api_key = !rec.api_key.trim().is_empty();
+          rec.api_key_hint = api_key_hint(&rec.api_key);
+          rec.api_key = String::new();
+          rec
+        })
+        .collect(),
       cue_direct_chats: locked.store.cue_direct_chats.clone(),
       proxy_pools: locked.store.proxy_pools.clone(),
       account_errors,
@@ -12810,7 +12902,19 @@ impl SessionManager {
       .rev()
       .map(|m| {
         let speaker = if m.role == "user" { crate::ui_strings::tr_static("用户") } else { crate::ui_strings::tr_static("助手") };
-        let snippet = m.content.trim().chars().take(600).collect::<String>();
+        // Stack v0.5.44 (A1): old inline file bodies become markers
+        // in history snippets, same as the external budget engine.
+        let (stripped, inline_names) = strip_direct_inline_file_blocks(&m.content);
+        let mut names: Vec<String> = m.media.iter().filter_map(|a| a.name.clone()).collect();
+        for n in m.attachments.iter().map(|a| a.name.clone()).chain(inline_names) {
+          if !names.contains(&n) { names.push(n); }
+        }
+        let mut body = stripped;
+        for n in &names {
+          let line = crate::ui_strings::tr_fmt("[附件：{}]", &[&sanitize_attachment_name(n)]);
+          if body.is_empty() { body = line; } else if !body.contains(&line) { body = format!("{body}\n{line}"); }
+        }
+        let snippet = body.trim().chars().take(600).collect::<String>();
         format!("{}: {}", speaker, snippet)
       })
       .collect();
@@ -12845,6 +12949,7 @@ impl SessionManager {
           .media
           .iter()
           .filter_map(|a| a.name.clone())
+          .chain(m.attachments.iter().map(|a| a.name.clone()))
           .collect(),
       })
       .collect();
@@ -13478,7 +13583,7 @@ impl SessionManager {
     raw_uuid: &str,
     raw_content: &str,
   ) -> Result<ManagerSnapshot, String> {
-    self.send_direct_message(app, "cue", raw_uuid, raw_content, None).await
+    self.send_direct_message(app, "cue", raw_uuid, raw_content, None, None).await
   }
 
   pub async fn send_direct_message(
@@ -13488,6 +13593,7 @@ impl SessionManager {
     raw_uuid: &str,
     raw_content: &str,
     attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
+    text_attachments: Option<Vec<crate::protocol_client::DirectTextAttachmentMeta>>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| crate::ui_strings::tr("无效的服务标识"))?;
     if !provider_id.is_cue()
@@ -13500,7 +13606,13 @@ impl SessionManager {
       return Err(crate::ui_strings::tr("该服务暂不支持原生协议单聊"));
     }
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| crate::ui_strings::tr("无效的账号 UUID"))?;
-    let content = raw_content.trim().chars().take(20000).collect::<String>();
+    // Stack v0.5.44 (A1): typed text is capped at 20000 by the
+    // composer, but inline text-file bodies may add up to the
+    // 60000-char attachment cap on top — the old flat 20000 take
+    // silently ate the file tail (and its truncation marker).
+    let text_metas = text_attachments.unwrap_or_default();
+    let content_cap = if text_metas.is_empty() { 20000 } else { 82000 };
+    let content = raw_content.trim().chars().take(content_cap).collect::<String>();
     let atts = attachments.unwrap_or_default();
     if atts.len() > 3 {
       return Err(crate::ui_strings::tr("单次最多附加 3 个文件"));
@@ -13597,6 +13709,16 @@ impl SessionManager {
       // Stack v0.5.43 (B1/B2): external attachments are processed
       // BEFORE anything is stored — an image without the toggle is
       // refused cleanly, text inlines under the shared cap.
+      // Stack v0.5.44 (A3/B9): a manual direct turn to a CLI
+      // member on mobile is refused clearly BEFORE anything is
+      // stored, not after a wait.
+      if let Some(ext) = &external_agent {
+        if !external_member_runnable_here(ext.kind, cfg!(desktop)) {
+          return Err(crate::ui_strings::tr(
+            "本地 CLI 成员仅桌面端可用，请在电脑上使用",
+          ));
+        }
+      }
       let external_attachment = if let Some(ext) = &external_agent {
         if Self::member_group_turn_in_flight_locked(&locked, &key) {
           return Err(crate::ui_strings::tr(
@@ -13629,7 +13751,19 @@ impl SessionManager {
         hop_depth: 0,
         auto_routed_channel: None,
         media: user_media,
-        attachments: Vec::new(),
+        // Stack v0.5.44 (A1/B11): text-file display metadata so the
+        // bubble renders a compact card; the body stays in content
+        // (provider payload + retry unchanged).
+        attachments: text_metas
+          .iter()
+          .take(3)
+          .map(|m| crate::storage::StagedAttachment {
+            upload_id: "direct-text".to_string(),
+            name: m.name.clone(),
+            mime_type: m.mime_type.clone(),
+            size: m.size,
+          })
+          .collect(),
         pending_approval: None,
         remote_id: None,
         reply_to_msg_id: None,
@@ -14566,7 +14700,10 @@ impl SessionManager {
       let retry_user_id = user_msg.id.clone();
       let user_media_names: Vec<String> =
         user_msg.media.iter().filter_map(|a| a.name.clone()).collect();
-      let prompt = user_msg.content.trim().chars().take(20000).collect::<String>();
+      // Stack v0.5.44 (A1): inline text-file bodies ride in content;
+      // do not re-truncate them at the typed-text cap on retry.
+      let retry_cap = if user_msg.attachments.is_empty() { 20000 } else { 82000 };
+      let prompt = user_msg.content.trim().chars().take(retry_cap).collect::<String>();
       if prompt.is_empty() && user_media_names.is_empty() {
         return Err(crate::ui_strings::tr("纯附件消息请重新选择附件发送"));
       }
@@ -16917,7 +17054,12 @@ impl SessionManager {
           Some(ext.created_at_ms),
           ext.supports_images,
         ) {
-          Ok(record) => {
+          Ok(mut record) => {
+            // Stack v0.5.44 (A2): imported photo passes the same
+            // validator+cap; existing members are never updated by
+            // merge (known limit, plan default).
+            record.avatar =
+              crate::storage::validate_external_avatar(ext.avatar.as_deref());
             if record.kind == ExternalAgentKind::LocalCli {
               import_warnings.push(crate::ui_strings::tr_fmt(
                 "导入的 CLI 成员会在桌面端执行任意命令：{}",
@@ -23454,6 +23596,119 @@ impl SessionManager {
     Ok(Self::snapshot_from_locked(&locked))
   }
 
+  /// Stack v0.5.44 (A2/B8): set/clear an external member profile
+  /// photo. Same shape as set_group_avatar, stricter cap (128KB —
+  /// the avatar rides every snapshot). Invalid input is refused
+  /// with a clear message, never silently dropped.
+  pub async fn set_external_agent_avatar(
+    &self,
+    id: String,
+    avatar: Option<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    let norm_id = normalize_uuid(&id)
+      .ok_or_else(|| crate::ui_strings::tr("外部成员 ID 格式非法"))?;
+    let validated = match &avatar {
+      Some(raw) => Some(
+        crate::storage::validate_external_avatar(Some(raw))
+          .ok_or_else(|| crate::ui_strings::tr("头像图片无效或过大"))?,
+      ),
+      None => None,
+    };
+    let mut locked = self.inner.lock().await;
+    let idx = locked
+      .store
+      .external_agents
+      .iter()
+      .position(|e| e.id == norm_id)
+      .ok_or_else(|| crate::ui_strings::tr("未找到对应的外部成员"))?;
+    let prev = locked.store.external_agents[idx].avatar.clone();
+    locked.store.external_agents[idx].avatar = validated;
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      locked.store.external_agents[idx].avatar = prev;
+      return Err(err);
+    }
+    self.mark_store_dirty();
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  /// Stack v0.5.44 (A4/U-sort): reorder group chats (whole list,
+  /// same contract as reorder_accounts — the frontend sends the
+  /// full ordered id list; a stale list is refused, never merged).
+  pub async fn reorder_group_chats(
+    &self,
+    ordered_ids: Vec<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    let mut locked = self.inner.lock().await;
+    if ordered_ids.len() != locked.store.group_chats.len() {
+      return Err(crate::ui_strings::tr("群聊数量变化，请刷新后重试"));
+    }
+    let mut seen = HashSet::with_capacity(ordered_ids.len());
+    let mut reordered = Vec::with_capacity(ordered_ids.len());
+    for id in &ordered_ids {
+      if !seen.insert(id.clone()) {
+        return Err(crate::ui_strings::tr("存在重复的群聊排序项"));
+      }
+      let rec = locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| &g.id == id)
+        .ok_or_else(|| crate::ui_strings::tr("群聊列表已变更，请刷新后重试"))?
+        .clone();
+      reordered.push(rec);
+    }
+    let unchanged = locked
+      .store
+      .group_chats
+      .iter()
+      .zip(reordered.iter())
+      .all(|(a, b)| a.id == b.id);
+    if unchanged {
+      return Ok(Self::snapshot_from_locked(&locked));
+    }
+    let previous = locked.store.group_chats.clone();
+    locked.store.group_chats = reordered;
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      locked.store.group_chats = previous;
+      return Err(err);
+    }
+    self.mark_store_dirty();
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  /// Stack v0.5.44 (A4/U-sort): save the provider-section order.
+  /// Unknown ids are dropped, missing providers keep registry
+  /// order after the listed ones (snapshot sort); an empty list
+  /// restores the default order.
+  pub async fn reorder_providers(
+    &self,
+    ordered_ids: Vec<String>,
+  ) -> Result<ManagerSnapshot, String> {
+    let known: HashSet<String> = all_provider_infos()
+      .iter()
+      .map(|p| p.id.as_str().to_string())
+      .collect();
+    let mut seen = HashSet::new();
+    let cleaned: Vec<String> = ordered_ids
+      .iter()
+      .map(|s| s.trim().to_string())
+      .filter(|s| known.contains(s) && seen.insert(s.clone()))
+      .take(32)
+      .collect();
+    let mut locked = self.inner.lock().await;
+    if locked.store.settings.provider_order == cleaned {
+      return Ok(Self::snapshot_from_locked(&locked));
+    }
+    let previous = locked.store.settings.provider_order.clone();
+    locked.store.settings.provider_order = cleaned;
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      locked.store.settings.provider_order = previous;
+      return Err(err);
+    }
+    self.mark_store_dirty();
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
   pub async fn create_group_chat(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -23988,6 +24243,7 @@ impl SessionManager {
     args: Vec<String>,
     workdir: Option<String>,
     supports_images: bool,
+    clear_api_key: bool,
   ) -> Result<UpsertExternalAgentResult, String> {
     let mut locked = self.inner.lock().await;
     let existing_pos = id
@@ -23996,12 +24252,25 @@ impl SessionManager {
       .and_then(|norm_id| locked.store.external_agents.iter().position(|e| e.id == norm_id));
     let created_at = existing_pos.map(|pos| locked.store.external_agents[pos].created_at_ms);
 
+    // Stack v0.5.44 (A3/B9): the snapshot no longer carries the
+    // full key, so an empty form key on edit means "keep the
+    // saved key" — deleting it needs the explicit clear action
+    // (empty key is also valid, e.g. local Ollama).
+    let effective_api_key = if clear_api_key {
+      String::new()
+    } else if api_key.trim().is_empty() {
+      existing_pos
+        .map(|pos| locked.store.external_agents[pos].api_key.clone())
+        .unwrap_or_default()
+    } else {
+      api_key.clone()
+    };
     let mut record = group_transport::normalize_external_agent_input(
       id.as_deref(),
       kind,
       &name,
       &base_url,
-      &api_key,
+      &effective_api_key,
       &model,
       &command,
       args,
@@ -24029,6 +24298,9 @@ impl SessionManager {
       let new_key = record.account_key();
       // Health survives an edit that does not change the endpoint
       // identity; model/key/URL/kind/command changes invalidate it.
+      // Stack v0.5.44 (A2): editing (incl. kind change) never
+      // wipes the profile photo — it has its own command.
+      record.avatar = old.avatar.clone();
       if !external_health_invalidated(&old, &record) {
         record.health_status = old.health_status.clone();
         record.health_checked_at_ms = old.health_checked_at_ms;
@@ -24079,6 +24351,9 @@ impl SessionManager {
       locked.store.cue_direct_chats = prev_direct;
       return Err(err);
     }
+    // Stack v0.5.44 (A3/B9): external-member changes must trigger
+    // WebDAV auto-push like every other store mutation.
+    self.mark_store_dirty();
     if duplicate_name {
       notice = Some(crate::ui_strings::tr_fmt(
         "已有同名成员「{}」— @标签可能路由到错误成员",
@@ -24152,6 +24427,8 @@ impl SessionManager {
       return Err(err);
     }
 
+    self.mark_store_dirty();
+
     #[cfg(desktop)]
     locked
       .group_context_synced
@@ -24178,13 +24455,34 @@ impl SessionManager {
     command: String,
     args: Vec<String>,
     workdir: Option<String>,
+    clear_api_key: bool,
   ) -> Result<group_transport::ExternalTestResult, String> {
+    // Stack v0.5.44 (A3/B9): empty form key + existing member =
+    // test with the saved key (the form never receives it).
+    let effective_api_key = if clear_api_key {
+      String::new()
+    } else if api_key.trim().is_empty() {
+      let locked = self.inner.lock().await;
+      id.as_deref()
+        .and_then(normalize_uuid)
+        .and_then(|norm_id| {
+          locked
+            .store
+            .external_agents
+            .iter()
+            .find(|e| e.id == norm_id)
+            .map(|e| e.api_key.clone())
+        })
+        .unwrap_or_default()
+    } else {
+      api_key.clone()
+    };
     let record = group_transport::normalize_external_agent_input(
       id.as_deref(),
       kind,
       &name,
       &base_url,
-      &api_key,
+      &effective_api_key,
       &model,
       &command,
       args,
@@ -25019,7 +25317,11 @@ impl SessionManager {
           .iter()
           .find(|e| &e.account_key() == member)
         {
-          eligible_members.push((member.clone(), ext.name.clone()));
+          // Stack v0.5.44 (A3/B9): CLI members are desktop-only;
+          // on mobile they are never assigned a group turn.
+          if external_member_runnable_here(ext.kind, cfg!(desktop)) {
+            eligible_members.push((member.clone(), ext.name.clone()));
+          }
         }
       } else if let Some(acc) = locked
         .store
@@ -37946,6 +38248,7 @@ impl SessionManager {
             .external_agents
             .iter()
             .find(|e| &e.account_key() == m)
+            .filter(|e| external_member_runnable_here(e.kind, cfg!(desktop)))
             .map(|e| (m.clone(), e.name.clone()))
         } else {
           let now = now_ms();
@@ -40105,6 +40408,8 @@ mod tests {
         String::new(),
         vec![],
         None,
+        false,
+        false,
       )
       .await
       .expect("create api agent");
@@ -40122,6 +40427,8 @@ mod tests {
         "claude".to_string(),
         vec!["-p".to_string()],
         None,
+        false,
+        false,
       )
       .await
       .expect("create cli agent");
