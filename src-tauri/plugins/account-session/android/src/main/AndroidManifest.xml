@@ -10,6 +10,25 @@
     <uses-feature android:name="android.hardware.camera" android:required="false" />
     <uses-feature android:name="android.hardware.microphone" android:required="false" />
 
+    <!-- Stack v0.5.46: package visibility (Android 11+) for the
+         "Open with" and share flows. Without this, resolveActivity
+         and the system chooser cannot see other apps' VIEW/SEND
+         handlers for content:// files, so opening a file claimed
+         "No app can open this file" even with viewer apps installed.
+         Merged into the app manifest from this plugin manifest. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.DEFAULT" />
+            <data android:scheme="content" android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SEND" />
+            <category android:name="android.intent.category.DEFAULT" />
+            <data android:mimeType="*/*" />
+        </intent>
+    </queries>
+
     <application android:networkSecurityConfig="@xml/maam_network_security_config">
         <activity
             android:name="com.ldjx.accountmanager.AccountWebActivity"

@@ -1,6 +1,7 @@
 package com.ldjx.accountmanager
 
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
@@ -1055,13 +1056,22 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
             clipData = ClipData.newUri(activity.contentResolver, displayName, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
-        if (intent.resolveActivity(activity.packageManager) == null) return false
+        // Stack v0.5.46: no resolveActivity pre-check — package
+        // visibility (Android 11+) makes it return null even when
+        // share targets exist. Launch directly; only a real
+        // ActivityNotFoundException means no app can take it.
+        // (<queries> in the plugin manifest also declares the
+        // ACTION_SEND/ACTION_VIEW visibility this relies on.)
         val chooser = Intent.createChooser(
             intent,
             AccountSessionLanguage.text3("分享文件", "Share file", "Bagikan file"),
         )
-        activity.startActivity(chooser)
-        return true
+        return try {
+            activity.startActivity(chooser)
+            true
+        } catch (e: ActivityNotFoundException) {
+            false
+        }
     }
 
     @Command
@@ -1132,31 +1142,41 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                 val uri = fileProviderUri(file)
                 val intent = Intent(Intent.ACTION_VIEW).apply {
                     setDataAndType(uri, mime)
+                    clipData = ClipData.newUri(activity.contentResolver, file.name, uri)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 }
-                if (intent.resolveActivity(activity.packageManager) == null) {
+                // Stack v0.5.46: no resolveActivity pre-check — package
+                // visibility (Android 11+) made it return null on the
+                // user's phone even with many viewer apps installed,
+                // so "Open with" always claimed no app could open the
+                // file. Launch directly (chooser or plain); only a
+                // real ActivityNotFoundException earns the no-app
+                // message. <queries> in the plugin manifest declares
+                // the ACTION_VIEW content visibility so the chooser
+                // can list the handlers.
+                try {
+                    if (args.chooser) {
+                        // Stack v0.5.45 (B10): "Open with..." — the same
+                        // view intent inside createChooser, so the user
+                        // picks the app even when a default exists. The
+                        // grant flag rides the chooser too.
+                        val chooser = Intent.createChooser(
+                            intent,
+                            AccountSessionLanguage.text3("打开方式", "Open with", "Buka dengan"),
+                        ).apply {
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        activity.startActivity(chooser)
+                    } else {
+                        activity.startActivity(intent)
+                    }
+                } catch (e: ActivityNotFoundException) {
                     val ret = JSObject().apply {
                         put("ok", false)
                         put("message", AccountSessionLanguage.text3("没有可打开此文件的应用", "No app can open this file", "Tidak ada aplikasi yang bisa membuka file ini"))
                     }
                     invoke.resolve(ret)
                     return@runOnUiThread
-                }
-                if (args.chooser) {
-                    // Stack v0.5.45 (B10): "Open with..." — the same
-                    // view intent inside createChooser, so the user
-                    // picks the app even when a default exists. The
-                    // grant flag rides the chooser too, and the
-                    // no-app fallback above is unchanged.
-                    val chooser = Intent.createChooser(
-                        intent,
-                        AccountSessionLanguage.text3("打开方式", "Open with", "Buka dengan"),
-                    ).apply {
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
-                    activity.startActivity(chooser)
-                } else {
-                    activity.startActivity(intent)
                 }
                 val ret = JSObject().apply {
                     put("ok", true)
