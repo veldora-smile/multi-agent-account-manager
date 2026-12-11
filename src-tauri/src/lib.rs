@@ -487,12 +487,15 @@ async fn send_direct_message(
   // Stack v0.5.45 (B6-long-press): optional reply-quote target in
   // this direct chat; absent = plain send, byte-identical to before.
   reply_to_msg_id: Option<String>,
+  // Stack v0.5.48 (Quote): optional selected slice of the replied-to
+  // message; validated in the backend, absent = whole-message quote.
+  reply_to_snippet: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("This action is only available from the account manager page".to_string());
   }
   mgr
-    .send_direct_message(&app, &provider_id, &uuid, &content, attachments, text_attachments, reply_to_msg_id)
+    .send_direct_message(&app, &provider_id, &uuid, &content, attachments, text_attachments, reply_to_msg_id, reply_to_snippet)
     .await
 }
 
@@ -1723,6 +1726,9 @@ async fn send_group_message(
   auto_channels: Option<Vec<String>>,
   plan_task: Option<bool>,
   reply_to_msg_id: Option<String>,
+  // Stack v0.5.48 (Quote): optional selected slice of the replied-to
+  // message; validated in the backend, absent = whole-message quote.
+  reply_to_snippet: Option<String>,
   // Stack v0.5.11 (item 11): files staged for this send (finish_upload
   // descriptors; empty / absent for ordinary sends).
   attachments: Option<Vec<crate::storage::StagedAttachment>>,
@@ -1731,7 +1737,7 @@ async fn send_group_message(
     return Err("This action is only available from the account manager page".to_string());
   }
   mgr
-    .send_group_message(&app, group_id, content, target_members, auto_channels, plan_task.unwrap_or(false), reply_to_msg_id, attachments.unwrap_or_default())
+    .send_group_message(&app, group_id, content, target_members, auto_channels, plan_task.unwrap_or(false), reply_to_msg_id, reply_to_snippet, attachments.unwrap_or_default())
     .await
 }
 

@@ -5709,6 +5709,164 @@ struct DirectHistoryInput {
   attachment_names: Vec<String>,
 }
 
+/// Stack v0.5.48 (Quote): cap for the stored group reply-quote
+/// snippet — the same 200 chars the whole-message group snippet
+/// has always used, now also bounding a selected quote.
+pub const GROUP_REPLY_QUOTE_SNIPPET_CAP: usize = 200;
+
+/// Stack v0.5.48 (Quote): whitespace normalization shared by the
+/// selected-quote validation on both sides of the comparison.
+/// Every whitespace run (newlines, tabs, NBSP, the line breaks a
+/// rendered selection inserts) collapses to one space, ends are
+/// trimmed, and zero-width characters a WebView selection may
+/// carry are dropped. Pure + harness-tested.
+fn normalize_selected_quote_text(text: &str) -> String {
+  let cleaned: String = text
+    .chars()
+    .filter(|c| !matches!(c, '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}'))
+    .collect();
+  cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Stack v0.5.48 (Quote): a light display-text variant of a stored
+/// markdown message — what the bubble actually shows, roughly.
+/// Heading/quote/list markers, emphasis/code markers, link and
+/// image syntax (keeping the visible label), table pipes and
+/// backslash escapes are stripped so a selection copied from the
+/// rendered bubble can still be proven to come from the stored
+/// message. This variant is only ever a validation source; the
+/// stored snippet is always the user's own selected text. Pure +
+/// harness-tested.
+fn quote_display_text_variant(content: &str) -> String {
+  let mut lines: Vec<String> = Vec::new();
+  for raw_line in content.lines() {
+    let mut line = raw_line.trim_start();
+    // Heading markers: a run of # followed by a space.
+    let hashes = line.chars().take_while(|c| *c == '#').count();
+    if hashes > 0 && line[hashes..].starts_with(' ') {
+      line = line[hashes..].trim_start();
+    }
+    // Blockquote markers, possibly nested.
+    while let Some(rest) = line.strip_prefix('>') {
+      line = rest.trim_start();
+    }
+    // List markers: -, *, + or a number then . or ), then a space.
+    let mut rest = line;
+    if (rest.starts_with("- ") || rest.starts_with("* ") || rest.starts_with("+ "))
+      && rest.len() > 2
+    {
+      rest = rest[2..].trim_start();
+    } else {
+      let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+      if digits > 0 && digits <= 9 {
+        let tail = &rest[digits..];
+        if (tail.starts_with(". ") || tail.starts_with(") ")) && tail.len() > 2 {
+          rest = tail[2..].trim_start();
+        }
+      }
+    }
+    // Task-list checkbox after a list marker.
+    for checkbox in ["[ ] ", "[x] ", "[X] "] {
+      if let Some(after) = rest.strip_prefix(checkbox) {
+        rest = after.trim_start();
+        break;
+      }
+    }
+    lines.push(rest.to_string());
+  }
+  let mut text = lines.join("\n");
+  // Link / image syntax keeps only the visible label.
+  loop {
+    let Some(close_bracket) = text.find("](") else { break };
+    let Some(open_bracket) = text[..close_bracket].rfind('[') else { break };
+    let Some(close_paren_rel) = text[close_bracket + 2..].find(')') else { break };
+    let close_paren = close_bracket + 2 + close_paren_rel;
+    let label = text[open_bracket + 1..close_bracket].to_string();
+    let start = if open_bracket > 0 && text[..open_bracket].ends_with('!') {
+      open_bracket - 1
+    } else {
+      open_bracket
+    };
+    text.replace_range(start..=close_paren, &label);
+  }
+  // Emphasis / code / strikethrough markers and table pipes are
+  // not part of the displayed text; a backslash escape shows only
+  // the escaped character.
+  let mut out = String::with_capacity(text.len());
+  let mut chars = text.chars().peekable();
+  while let Some(c) = chars.next() {
+    match c {
+      '*' | '_' | '~' | '`' => {}
+      '|' => out.push(' '),
+      '\\' => {
+        if let Some(next) = chars.peek() {
+          if next.is_ascii_punctuation() {
+            out.push(*next);
+            chars.next();
+          } else {
+            out.push(c);
+          }
+        } else {
+          out.push(c);
+        }
+      }
+      _ => out.push(c),
+    }
+  }
+  out
+}
+
+/// Stack v0.5.48 (Quote): prove a frontend-supplied selected quote
+/// really is a slice of the replied-to message. The normalized
+/// selection must appear verbatim inside the normalized stored
+/// content or inside its display-text variant; the stored snippet
+/// is the normalized selection capped at the caller's existing
+/// snippet cap. None = not provable, the caller falls back to the
+/// whole-message snippet. Pure + harness-tested.
+fn validated_selected_quote_snippet(
+  selected: &str,
+  source_content: &str,
+  cap: usize,
+) -> Option<String> {
+  let needle = normalize_selected_quote_text(selected);
+  if needle.is_empty() || cap == 0 {
+    return None;
+  }
+  let raw = normalize_selected_quote_text(source_content);
+  if raw.contains(&needle) {
+    return Some(needle.chars().take(cap).collect());
+  }
+  let shown = normalize_selected_quote_text(&quote_display_text_variant(source_content));
+  if shown.contains(&needle) {
+    return Some(needle.chars().take(cap).collect());
+  }
+  None
+}
+
+/// Stack v0.5.48 (Quote): resolve the snippet stored on a reply.
+/// No selection (absent or blank) keeps the whole-message fallback
+/// byte-identical to the pre-Quote behavior; a provable selection
+/// wins; an unprovable selection falls back honestly and reports
+/// true so the caller can log the rejection (lengths only, never
+/// the text). Pure + harness-tested.
+fn resolve_reply_quote_snippet(
+  selected: Option<&str>,
+  source_content: &str,
+  fallback_snippet: String,
+  cap: usize,
+) -> (String, bool) {
+  let Some(sel) = selected else {
+    return (fallback_snippet, false);
+  };
+  if normalize_selected_quote_text(sel).is_empty() {
+    return (fallback_snippet, false);
+  }
+  match validated_selected_quote_snippet(sel, source_content, cap) {
+    Some(snippet) => (snippet, false),
+    None => (fallback_snippet, true),
+  }
+}
+
 /// Stack v0.5.44 (A1/B11): split a stored direct user content into
 /// (display/history text, inline text-file names). The picker
 /// composes text files as trailing `[Lampiran: name]` fenced blocks
@@ -6285,6 +6443,11 @@ struct QueuedGroupSend {
   auto_channels: Option<Vec<String>>,
   plan_task: bool,
   reply_to_msg_id: Option<String>,
+  // Stack v0.5.48 (Quote): the selected quote slice rides the
+  // queue with the send and is validated when it drains, exactly
+  // like an immediate send. In-memory only, like the rest of the
+  // queue — no stored shape changes.
+  reply_to_snippet: Option<String>,
   attachments: Vec<crate::storage::StagedAttachment>,
 }
 
@@ -13720,7 +13883,7 @@ impl SessionManager {
     raw_uuid: &str,
     raw_content: &str,
   ) -> Result<ManagerSnapshot, String> {
-    self.send_direct_message(app, "cue", raw_uuid, raw_content, None, None, None).await
+    self.send_direct_message(app, "cue", raw_uuid, raw_content, None, None, None, None).await
   }
 
   pub async fn send_direct_message(
@@ -13734,6 +13897,10 @@ impl SessionManager {
     // Stack v0.5.45 (B6-long-press): reply-quote target message id
     // in this direct chat. None = plain send (byte-identical).
     reply_to_msg_id: Option<String>,
+    // Stack v0.5.48 (Quote): selected slice of the replied-to
+    // message. Validated against the stored message below; None
+    // (or unprovable) keeps the whole-message snippet.
+    reply_to_snippet: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| crate::ui_strings::tr("无效的服务标识"))?;
     if !provider_id.is_cue()
@@ -13978,8 +14145,10 @@ impl SessionManager {
       let bound_thread = locked.store.cue_direct_chats[pos].thread_url.clone();
       let last_remote_event_id = locked.store.cue_direct_chats[pos].last_remote_event_id.clone();
       // Stack v0.5.45 (B6-long-press): resolve the reply-quote
-      // against THIS chat's stored messages (never trust a snippet
-      // from the frontend). Unknown id = plain send, no quote.
+      // against THIS chat's stored messages (a frontend snippet is
+      // only ever accepted after the v0.5.48 Quote validation
+      // below proves it came from the stored message). Unknown id
+      // = plain send, no quote.
       // The metadata lands on the stored user message (same
       // reply_to_* fields the group quote uses, already persisted
       // by storage.rs) so the bubble quote survives restart; the
@@ -13996,7 +14165,26 @@ impl SessionManager {
         } else {
           alias.clone()
         };
-        let snippet = Self::direct_reply_quote_snippet(quoted);
+        // Stack v0.5.48 (Quote): a selected slice wins only when
+        // it is provably part of the quoted message's displayed
+        // text (inline file bodies are not displayed, so they are
+        // not a valid quote source either). Unprovable selections
+        // fall back to the whole-message snippet and are logged
+        // with lengths only — never the text.
+        let (display_text, _inline_names) = strip_direct_inline_file_blocks(&quoted.content);
+        let (snippet, selected_rejected) = resolve_reply_quote_snippet(
+          reply_to_snippet.as_deref(),
+          &display_text,
+          Self::direct_reply_quote_snippet(quoted),
+          Self::DIRECT_REPLY_QUOTE_SNIPPET_CAP,
+        );
+        if selected_rejected {
+          crate::diag_log::diag_log(&format!(
+            "[quote] direct selected snippet rejected (selected_chars={} fallback_chars={}) — whole-message snippet kept",
+            reply_to_snippet.as_deref().map(|s| s.chars().count()).unwrap_or(0),
+            snippet.chars().count()
+          ));
+        }
         user_msg.reply_to_msg_id = Some(qid.to_string());
         user_msg.reply_to_sender_name = sender_name.clone();
         user_msg.reply_to_snippet = snippet.clone();
@@ -25872,6 +26060,10 @@ impl SessionManager {
     auto_channels: Option<Vec<String>>,
     plan_task: bool,
     reply_to_msg_id: Option<String>,
+    // Stack v0.5.48 (Quote): selected slice of the replied-to
+    // message. Validated against the stored message below; None
+    // (or unprovable) keeps the whole-message snippet.
+    reply_to_snippet: Option<String>,
     // Stack v0.5.11 (item 11): files staged for this send (empty for
     // ordinary sends).
     attachments: Vec<crate::storage::StagedAttachment>,
@@ -25928,7 +26120,26 @@ impl SessionManager {
               .find(|m| m.id == rid)
               .and_then(|m| {
                 m.sender.clone().map(|s| {
-                  let snippet: String = m.content.chars().take(200).collect();
+                  // Stack v0.5.48 (Quote): a selected slice wins
+                  // only when provably part of the stored message;
+                  // otherwise the whole-message snippet above is
+                  // kept byte-identical and the rejection is
+                  // logged with lengths only — never the text.
+                  let fallback: String =
+                    m.content.chars().take(GROUP_REPLY_QUOTE_SNIPPET_CAP).collect();
+                  let (snippet, selected_rejected) = resolve_reply_quote_snippet(
+                    reply_to_snippet.as_deref(),
+                    &m.content,
+                    fallback,
+                    GROUP_REPLY_QUOTE_SNIPPET_CAP,
+                  );
+                  if selected_rejected {
+                    crate::diag_log::diag_log(&format!(
+                      "[quote] group selected snippet rejected (selected_chars={} fallback_chars={}) — whole-message snippet kept",
+                      reply_to_snippet.as_deref().map(|s| s.chars().count()).unwrap_or(0),
+                      snippet.chars().count()
+                    ));
+                  }
                   (s, m.sender_name.clone(), snippet)
                 })
               })
@@ -26030,6 +26241,7 @@ impl SessionManager {
                     auto_channels: auto_channels.clone(),
                     plan_task,
                     reply_to_msg_id: reply_to_msg_id.clone(),
+                    reply_to_snippet: reply_to_snippet.clone(),
                     attachments: attachments.clone(),
                   });
                 if let Some(q) = locked.group_round_queue.get(&group_id) {
@@ -38396,6 +38608,7 @@ impl SessionManager {
           send.auto_channels,
           send.plan_task,
           send.reply_to_msg_id,
+          send.reply_to_snippet,
           send.attachments,
         )
         .await;
