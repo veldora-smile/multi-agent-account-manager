@@ -13304,8 +13304,8 @@ body.wx-col-resizing * {
 .group-action-sheet-overlay.group-action-sheet-closing {
   animation: held-overlay-out 0.12s ease-in forwards;
 }
-.group-action-sheet-overlay.group-action-sheet-closing .group-action-menu,
-.group-action-sheet-overlay.group-action-sheet-closing .group-action-sheet-spotlight {
+.group-action-sheet-overlay.group-action-sheet-closing .group-action-sheet-spotlight,
+.group-action-menu.group-action-sheet-closing {
   animation: held-out 0.12s ease-in forwards;
 }
 /* Stack v0.5.36 (R21): WA-iPhone spotlight — a static clone of the held
@@ -13342,10 +13342,14 @@ body.wx-col-resizing * {
    A compact menu floating next to the held row, positioned from the
    precomputed final layout (inline top/left from openSheet, 0.5.41
    L1b; positionHeldMenu is only the post-render fallback). The 8 px
-   top/left is only the fallback when no valid row rect exists yet. */
+   top/left is only the fallback when no valid row rect exists yet.
+   Stack v0.5.42 (S1): position:fixed as a SIBLING of the overlay
+   (not its child), z-index above the overlay — the menu no longer
+   sits inside an element with backdrop-filter, so a hit-testing
+   quirk there cannot swallow taps; the blur stays on the overlay. */
 .group-action-menu {
-  position: absolute;
-  z-index: 2;
+  position: fixed;
+  z-index: 71;
   top: 8px;
   left: 8px;
   min-width: 200px;

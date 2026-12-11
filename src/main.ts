@@ -1069,6 +1069,17 @@ let pendingTextSelectMsgId: string | null = null;
 /** Stack v0.5.41 (S1): the document-level tap-outside / Escape listener
  * is attached exactly once (bindEvents runs on every render). */
 let textSelectOutsideBound = false;
+/** Stack v0.5.42 (S1): the document-level sheet-action click listener
+ * and the touch/click probes are attached exactly once (bindEvents
+ * runs on every render). */
+let sheetActionClickBound = false;
+let sheetActionProbesBound = false;
+/** Stack v0.5.42 (S1): the bindEvents-local sync function, exposed to
+ * the once-bound delegated sheet-action handler below — it stays
+ * defined inside bindEvents (shared with the error-box Sync button),
+ * so bindEvents refreshes this reference on every render and the
+ * handler always calls the latest closure. */
+let sheetActionSyncById: ((msgId: string) => Promise<void>) | null = null;
 
 function closeGroupActionSheet(): void {
   // Stack v0.5.41 (L1b): un-hide the live row the sheet was holding
@@ -1104,6 +1115,10 @@ function dismissGroupActionSheetAnimated(): void {
     return;
   }
   overlay.classList.add("group-action-sheet-closing");
+  // Stack v0.5.42 (S1): the menu is a sibling of the overlay now, so
+  // it needs its own closing class (the old descendant selector no
+  // longer reaches it).
+  document.querySelector<HTMLElement>(".group-action-menu")?.classList.add("group-action-sheet-closing");
   window.setTimeout(() => {
     closeGroupActionSheet();
     render();
@@ -1206,12 +1221,16 @@ type HeldMenuPlacement = { top: number; left: number };
 
 /** Stack v0.5.39 (B3): pure floating-menu placement for a held row —
  * the same side preference as 0.5.38 (below when the row sits high,
- * above when it sits low, roomier side when neither fits, clamped
- * into the viewport), PLUS the intersection guard: a clamped
+ * above when it sits low), PLUS the intersection guard: a clamped
  * placement that still covers the row loses to the other side when
- * the other side is clear; when both sides intersect, the smaller
- * overlap wins. The row is NEVER covered when a clear side exists.
- * Pure, so the Node geometry test reads it verbatim from this file. */
+ * the other side is clear; when both sides intersect but one side
+ * FITS, the smaller overlap wins. The row is NEVER covered when a
+ * clear side exists. Stack v0.5.42 (L1b-menu): when NEITHER side
+ * fits, there is no minimal-overlap pick anymore — the side
+ * preference decides (below when the row sits in the upper half of
+ * the viewport, above when it sits in the lower half), so the menu
+ * hugs the row's edge instead of landing at top=8 like the old 8,8
+ * bug. Pure, so the Node geometry test reads it verbatim from this file. */
 function computeHeldMenuPlacement(r: HeldSpotlightRect, mw: number, mh: number, vw: number, vh: number): HeldMenuPlacement {
   const gap = 8;
   const rowBottom = r.top + r.height;
@@ -1224,6 +1243,18 @@ function computeHeldMenuPlacement(r: HeldSpotlightRect, mw: number, mh: number, 
   const above = clampTop(r.top - gap - mh);
   const belowFits = rowBottom + gap + mh <= vh - gap;
   const aboveFits = r.top - gap - mh >= gap;
+  // Stack v0.5.42 (L1b-menu): NO-FIT branch — neither side fits, so
+  // do NOT pick by smallest overlap (0.5.41 did that and landed the
+  // menu at top=8, visually identical to the old 8,8 bug). Pick by
+  // side preference instead: below when the row sits in the upper
+  // half of the viewport, above when it sits in the lower half. The
+  // winning side is already clamped to the viewport edge nearest the
+  // row (below = vh-mh-gap, above = gap), so the menu hugs the row's
+  // edge. top=8 only happens on the above side, i.e. only when the
+  // row really is low.
+  if (!belowFits && !aboveFits) {
+    return { top: r.top < vh / 2 ? below : above, left };
+  }
   const first = belowFits || (!aboveFits && vh - (rowBottom + gap) >= r.top - gap) ? below : above;
   const second = first === below ? above : below;
   if (!heldMenuIntersectsRow(first, left, mw, mh, r)) return { top: first, left };
@@ -1349,6 +1380,15 @@ function liveHeldRow(msgId: string): HTMLElement | null {
  * poster, if any. */
 function spotlightHtmlForRow(row: HTMLElement): string {
   const clone = row.cloneNode(true) as HTMLElement;
+  // Stack v0.5.42 (L1b-clone): the clone must NEVER inherit the live
+  // row's hidden state — refreshHeldSpotlight hides the live row with
+  // visibility:hidden while the sheet is open, and a second openSheet
+  // cloned the already-hidden row verbatim (0.5.41: the clone was
+  // invisible on the phone). Strip visibility (and a display:none,
+  // if any) from the clone itself so it is always visible, however
+  // many times openSheet runs.
+  clone.style.visibility = "";
+  if (clone.style.display === "none") clone.style.display = "";
   clone.querySelectorAll("video").forEach((v) => {
     v.removeAttribute("src");
     v.removeAttribute("autoplay");
@@ -7073,7 +7113,11 @@ function renderSharePickModal(state: ManagerSnapshot): string {
  * carries the precomputed final inline top/left (heldMenuFinalPlacement,
  * set by openSheet before the opening render) — positionHeldMenu is
  * only the post-render fallback now, so the menu never flashes at the
- * CSS default top:8px; left:8px. */
+ * CSS default top:8px; left:8px. Stack v0.5.42 (S1): the menu is a
+ * SIBLING of the overlay, not its child — its own fixed element with
+ * a z-index above the overlay — so it no longer sits inside an
+ * element with backdrop-filter (the D3 hit-testing suspect), while
+ * the blur stays on the overlay untouched. */
 function renderGroupActionSheet(): string {
   const sheet = groupActionSheet;
   if (!sheet) return "";
@@ -7098,17 +7142,17 @@ function renderGroupActionSheet(): string {
   return `
     <div class="group-action-sheet-overlay${animateClass}" id="group-action-sheet-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("消息操作")}">
       ${spotlight}
-      <div class="group-action-menu${animateClass}" role="menu"${heldMenuFinalPlacement ? ` style="top:${heldMenuFinalPlacement.top}px;left:${heldMenuFinalPlacement.left}px;"` : ""}>
-        <div class="group-action-sheet-title">${escapeHtml(sheet.senderName)}</div>
-        ${sheet.canReply ? item("reply", ICON_REPLY, t("回复")) : ""}
-        ${sheet.hasText ? item("copy", ICON_COPY, t("复制")) : ""}
-        ${sheet.hasText ? item("select-text", ICON_SELECT_TEXT, t("选择文本")) : ""}
-        ${sheet.canSync ? item("sync", ICON_REFRESH, t("同步回复")) : ""}
-        ${sheet.hasText ? item("pin", ICON_PIN, t("沉淀到共享上下文")) : ""}
-        ${sheet.imageRef ? item("download-image", ICON_UPDATE, t("下载图片")) : ""}
-        ${sheet.imageRef ? item("share-image", ICON_EXPORT, t("分享图片")) : ""}
-        <button class="group-action-sheet-btn cancel" id="group-action-sheet-cancel-btn" type="button">${tHtml("取消")}</button>
-      </div>
+    </div>
+    <div class="group-action-menu${animateClass}" role="menu"${heldMenuFinalPlacement ? ` style="top:${heldMenuFinalPlacement.top}px;left:${heldMenuFinalPlacement.left}px;"` : ""}>
+      <div class="group-action-sheet-title">${escapeHtml(sheet.senderName)}</div>
+      ${sheet.canReply ? item("reply", ICON_REPLY, t("回复")) : ""}
+      ${sheet.hasText ? item("copy", ICON_COPY, t("复制")) : ""}
+      ${sheet.hasText ? item("select-text", ICON_SELECT_TEXT, t("选择文本")) : ""}
+      ${sheet.canSync ? item("sync", ICON_REFRESH, t("同步回复")) : ""}
+      ${sheet.hasText ? item("pin", ICON_PIN, t("沉淀到共享上下文")) : ""}
+      ${sheet.imageRef ? item("download-image", ICON_UPDATE, t("下载图片")) : ""}
+      ${sheet.imageRef ? item("share-image", ICON_EXPORT, t("分享图片")) : ""}
+      <button class="group-action-sheet-btn cancel" id="group-action-sheet-cancel-btn" type="button">${tHtml("取消")}</button>
     </div>`;
 }
 
@@ -7133,12 +7177,14 @@ function exitTextSelectMode(): void {
  * render. Pending activation (the sheet closed first, so the fresh
  * bubble only exists now) selects the WHOLE bubble text via the
  * Selection API — the native handles appear and the user drags to
- * narrow. An active mode is kept across re-renders: a wholesale
- * rebuild drops the native selection, so it is restored to the full
- * bubble text ONLY when the user has no live selection inside the
- * bubble (never fight a drag-narrow). The mode ends when the group
- * changes or the bubble leaves the DOM. Returns true when it just
- * exited an active mode (caller re-renders to drop the bar). */
+ * narrow. Stack v0.5.42 (S1): that full selection happens ONLY on
+ * activation (pendingTextSelectMsgId set); a maintenance render must
+ * NOT touch the selection — the old code re-selected the whole bubble
+ * whenever the user had no live selection, so any re-render (a
+ * streaming tick ~450 ms) reset a drag-narrowed selection. The mode
+ * ends when the group changes or the bubble leaves the DOM. Returns
+ * true when it just exited an active mode (caller re-renders to drop
+ * the bar). */
 function syncTextSelectMode(state: ManagerSnapshot): boolean {
   if (pendingTextSelectMsgId) {
     const msgId = pendingTextSelectMsgId;
@@ -7153,6 +7199,9 @@ function syncTextSelectMode(state: ManagerSnapshot): boolean {
         range.selectNodeContents(el);
         sel.addRange(range);
       }
+      // Stack v0.5.42 (S1): diagnostic — the line that proves the
+      // select-text activation actually applied a selection.
+      logDiag(`[muse-sheet-action] text-select applied msgId=${msgId} t=${Date.now()}`);
     }
   }
   if (!textSelectMode) return false;
@@ -7162,18 +7211,126 @@ function syncTextSelectMode(state: ManagerSnapshot): boolean {
   }
   const el = textSelectTargetEl(textSelectMode.msgId);
   if (!el) {
+    // Stack v0.5.42 (S1): diagnostic — the bubble is gone, so the
+    // mode exits instead of selecting nothing.
+    logDiag(`[muse-sheet-action] text-select target null msgId=${textSelectMode.msgId}`);
     exitTextSelectMode();
     return true;
   }
-  const sel = window.getSelection();
-  const inside = Boolean(sel && sel.rangeCount > 0 && el.contains(sel.anchorNode));
-  if (!inside && sel) {
-    sel.removeAllRanges();
-    const range = document.createRange();
-    range.selectNodeContents(el);
-    sel.addRange(range);
-  }
   return false;
+}
+
+/** Stack v0.5.42 (S1): ONE document-level click listener for sheet
+ * actions — replaces the per-button binding that used to live in
+ * bindEvents. render() rebuilds #app wholesale, so a listener on the
+ * buttons themselves can go stale mid-tap (a re-render replaces the
+ * node the finger is on); a listener on document catches buttons
+ * created by any later render. Behaviour when the binding is healthy
+ * is identical to the old per-button handler: close first, then
+ * dispatch. Bound exactly once; reads the live `snapshot`, never a
+ * stale bindEvents closure (bindEvents runs on every render).
+ * HONEST LIMIT: delegation cannot resurrect a click the browser
+ * never generated (D1 touchcancel / D2 suppression) — it only closes
+ * the "binding lost on re-render" hole. The probes below are what
+ * tell those cases apart. */
+function bindSheetActionClickOnce(): void {
+  if (sheetActionClickBound) return;
+  sheetActionClickBound = true;
+  document.addEventListener("click", async (e) => {
+    const btn = (e.target as HTMLElement | null)?.closest?.("[data-sheet-action]") as HTMLElement | null;
+    if (!btn || !groupActionSheet) return;
+    const action = btn.dataset.sheetAction;
+    const sheetMsgId = btn.dataset.sheetMsgId;
+    // Stack v0.5.42 (S1): diagnostic — the first line that proves
+    // whether a tap on a menu button ever reached the handler. Do NOT
+    // remove before the S1 root cause is proven.
+    logDiag(`[muse-sheet-action] click action=${action ?? "?"} msgId=${sheetMsgId ?? "?"} t=${Date.now()}`);
+    // Stack v0.5.27 (V4): capture the image ref before the sheet is
+    // closed — the download/share actions need it.
+    const sheetImageRef = groupActionSheet?.imageRef ?? null;
+    closeGroupActionSheet();
+    const state = snapshot;
+    if (!state) {
+      render();
+      return;
+    }
+    if (action === "download-image" && sheetImageRef) {
+      await saveOrShareImage(sheetImageRef, "save");
+      return;
+    }
+    if (action === "share-image" && sheetImageRef) {
+      await saveOrShareImage(sheetImageRef, "share");
+      return;
+    }
+    if (action === "select-text" && sheetMsgId && state.activeGroupId) {
+      // Stack v0.5.41 (S1): enter select mode on the LIVE bubble
+      // after the sheet closes — the clone is pointer-events:none
+      // and dies with the sheet, so selection targets the real row.
+      // syncTextSelectMode (bindEvents) applies the selection once
+      // the rebuild has recreated the bubble.
+      textSelectMode = { msgId: sheetMsgId, groupId: state.activeGroupId };
+      pendingTextSelectMsgId = sheetMsgId;
+      // Stack v0.5.42 (S1): diagnostic — the mode was armed; the
+      // matching "text-select applied" line comes from
+      // syncTextSelectMode after the rebuild.
+      logDiag(`[muse-sheet-action] select-text mode set msgId=${sheetMsgId} t=${Date.now()}`);
+      render();
+      return;
+    }
+    if (!sheetMsgId || !state.activeGroupId) {
+      render();
+      return;
+    }
+    const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
+    const msg = activeGroup?.messages.find((m) => m.id === sheetMsgId);
+    if (action === "reply" && msg) {
+      startGroupReply(state, msg);
+      return;
+    }
+    if (action === "copy" && msg?.content) {
+      await copyTextWithFlash(msg.content, null);
+      render();
+      return;
+    }
+    if (action === "sync") {
+      if (sheetActionSyncById) await sheetActionSyncById(sheetMsgId);
+      return;
+    }
+    if (action === "pin" && msg?.content.trim()) {
+      const prefix =
+        msg.role === "user" ? t("[用户]") : `[${resolveGroupMessageSenderName(state, msg)}]`;
+      await callCommand("append_group_shared_context", {
+        groupId: state.activeGroupId,
+        snippet: `${prefix}: ${msg.content.trim()}`,
+      });
+      return;
+    }
+    render();
+  });
+}
+
+/** Stack v0.5.42 (S1): diagnostic probes — touchstart / touchend /
+ * click on menu buttons, attached once at document level. They only
+ * log while a sheet is open, so a tap that never becomes a click
+ * still leaves a trace: touchstart + touchend with no click and a
+ * render() line in between means D1 (render swapped the node
+ * mid-tap); touchstart + touchend with no click and NO render in
+ * between means D2/D3 (the WebView suppressed the click or the
+ * hit-test missed). Paired with the per-render log in render() and
+ * the handler log in bindSheetActionClickOnce. Do NOT remove before
+ * the S1 root cause is proven. */
+function bindSheetActionProbesOnce(): void {
+  if (sheetActionProbesBound) return;
+  sheetActionProbesBound = true;
+  const probe = (kind: string) => (e: Event) => {
+    if (!groupActionSheet) return;
+    const btn = (e.target as HTMLElement | null)?.closest?.("[data-sheet-action]") as HTMLElement | null;
+    if (!btn) return;
+    logDiag(`[muse-sheet-action] probe ${kind} action=${btn.dataset.sheetAction ?? "?"} msgId=${btn.dataset.sheetMsgId ?? "?"} t=${Date.now()}`);
+  };
+  document.addEventListener("touchstart", probe("touchstart"), { passive: true });
+  document.addEventListener("touchend", probe("touchend"), { passive: true });
+  document.addEventListener("click", probe("click"));
 }
 
 /** Stack v0.5.41 (S1): tap-outside / Escape exits text-select mode.
@@ -13411,6 +13568,14 @@ function tryUpdateStreamingBubblesInPlace(
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  // Stack v0.5.42 (S1): diagnostic — a timestamped line per render
+  // while the sheet is open, so the phone log can tell whether a
+  // render landed inside a tap window (D1) or not (D2/D3). Paired
+  // with the touch/click probes in bindSheetActionProbesOnce. Do NOT
+  // remove before the S1 root cause is proven.
+  if (groupActionSheet) {
+    logDiag(`[muse-sheet-action] render while sheet open msgId=${groupActionSheet.msgId} t=${Date.now()}`);
+  }
   saveChatMessageScrollPositions();
   // Stack v0.5.25 (F10): was a drawer open before this render? render()
   // rebuilds #app wholesale, so a drawer entrance animation must only
@@ -13629,6 +13794,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   // Stack v0.5.41 (S1): tap-outside / Escape listener (once) + activate
   // or maintain text-select mode for this render.
   bindTextSelectOutsideOnce();
+  // Stack v0.5.42 (S1): sheet-action probes + delegated click listener
+  // (both once) — probes first, so a probe click line lands before
+  // the handler closes the sheet.
+  bindSheetActionProbesOnce();
+  bindSheetActionClickOnce();
   if (syncTextSelectMode(state)) {
     // The mode just ended (group changed / bubble gone) — drop the bar
     // on the next tick instead of re-entering render() mid-render.
@@ -14963,6 +15133,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       rerenderPreservingScroll();
     }
   };
+  // Stack v0.5.42 (S1): expose the fresh closure to the once-bound
+  // delegated sheet-action handler (see sheetActionSyncById).
+  sheetActionSyncById = syncGroupMessageById;
 
   document.querySelectorAll<HTMLButtonElement>("[data-sync-msg-id]").forEach((btn) => {
     btn.addEventListener("click", async () => {
@@ -14984,6 +15157,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     let lpTimer: ReturnType<typeof setTimeout> | null = null;
     let lpFired = false;
     const openSheet = () => {
+      // Stack v0.5.42 (L1b-clone): re-entry guard — one long-press
+      // fires openSheet TWICE on Android (the 500 ms timer AND the
+      // contextmenu event), and the second open re-cloned the row
+      // after refreshHeldSpotlight had hidden it (0.5.41: invisible
+      // clone) and replayed the enter animation. A sheet already open
+      // for this msgId returns early: no re-clone, no re-render, no
+      // animation replay. This closes every re-entry path, not just
+      // contextmenu (the lpFired check there is only a shortcut).
+      if (groupActionSheet && groupActionSheet.msgId === msgId) return;
       if (modal.kind !== "none" || !state.activeGroupId) return;
       const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
       const msg = activeGroup?.messages.find((m) => m.id === msgId);
@@ -15048,6 +15230,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           height: heldRect.height,
         };
         heldSpotlightHtml = spotlightHtmlForRow(liveRow);
+        // Stack v0.5.42 (L1b-clone): prove the clone fix in the phone
+        // log — the visibility of the live row at clone time (visible
+        // on a first open; hidden only if a re-entry slipped past the
+        // guard above).
+        logDiag(`[muse-longpress] clone row visibility=${liveRow.style.visibility === "hidden" ? "hidden" : "visible"}`);
         // Stack v0.5.39 (B2): clamp instead of dropping — a row
         // clipped by the viewport keeps its visible part as the clone
         // (SS1: the old null here hid the clone AND stranded the menu
@@ -15150,6 +15337,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
     bubble.addEventListener("contextmenu", (e) => {
       e.preventDefault();
+      // Stack v0.5.42 (L1b-clone): skip when the long-press timer
+      // already fired for this press — the openSheet re-entry guard
+      // is the real protection; this just avoids the duplicate call.
+      if (lpFired) return;
       // Stack v0.5.41 (S1): no sheet on the bubble being text-selected.
       if (textSelectMode?.msgId === msgId) return;
       // Stack v0.5.39 (B2): press point for the menu fallback (desktop).
@@ -15172,64 +15363,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     // Stack v0.5.38: Cancel dismisses with the exit animation.
     dismissGroupActionSheetAnimated();
   });
-  document.querySelectorAll<HTMLButtonElement>("[data-sheet-action]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const action = btn.dataset.sheetAction;
-      const sheetMsgId = btn.dataset.sheetMsgId;
-      // Stack v0.5.27 (V4): capture the image ref before the sheet is
-      // closed — the download/share actions need it.
-      const sheetImageRef = groupActionSheet?.imageRef ?? null;
-      closeGroupActionSheet();
-      if (action === "download-image" && sheetImageRef) {
-        await saveOrShareImage(sheetImageRef, "save");
-        return;
-      }
-      if (action === "share-image" && sheetImageRef) {
-        await saveOrShareImage(sheetImageRef, "share");
-        return;
-      }
-      if (action === "select-text" && sheetMsgId && state.activeGroupId) {
-        // Stack v0.5.41 (S1): enter select mode on the LIVE bubble
-        // after the sheet closes — the clone is pointer-events:none
-        // and dies with the sheet, so selection targets the real row.
-        // syncTextSelectMode (bindEvents) applies the selection once
-        // the rebuild has recreated the bubble.
-        textSelectMode = { msgId: sheetMsgId, groupId: state.activeGroupId };
-        pendingTextSelectMsgId = sheetMsgId;
-        render();
-        return;
-      }
-      if (!sheetMsgId || !state.activeGroupId) {
-        render();
-        return;
-      }
-      const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
-      const msg = activeGroup?.messages.find((m) => m.id === sheetMsgId);
-      if (action === "reply" && msg) {
-        startGroupReply(state, msg);
-        return;
-      }
-      if (action === "copy" && msg?.content) {
-        await copyTextWithFlash(msg.content, null);
-        render();
-        return;
-      }
-      if (action === "sync") {
-        await syncGroupMessageById(sheetMsgId);
-        return;
-      }
-      if (action === "pin" && msg?.content.trim()) {
-        const prefix =
-          msg.role === "user" ? t("[用户]") : `[${resolveGroupMessageSenderName(state, msg)}]`;
-        await callCommand("append_group_shared_context", {
-          groupId: state.activeGroupId,
-          snippet: `${prefix}: ${msg.content.trim()}`,
-        });
-        return;
-      }
-      render();
-    });
-  });
+  // Stack v0.5.42 (S1): the per-button [data-sheet-action] binding
+  // used to live here — replaced by the single document-level
+  // listener in bindSheetActionClickOnce (bound at the top of
+  // bindEvents), so buttons created by a later re-render stay
+  // clickable. The tap-outside overlay listener and the Cancel
+  // button below are unchanged.
 
   // Stack v0.5.41 (S1): floating bar actions. Copy copies the current
   // selection (or the whole bubble when the user did not narrow it),
