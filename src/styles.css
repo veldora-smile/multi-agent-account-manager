@@ -23,6 +23,16 @@
   --warn-bg: #fffbeb;
   --warn-border: #fde68a;
   --warn-text: #92400e;
+  /* Stack v0.5.46 (motion): one motion language. fast = exit/press,
+     base = menu/sheet/modal/toast entrance, slow = screen/bottom
+     sheet. Only transform + opacity are animated (expand height and
+     desktop column resize are the deliberate exceptions). */
+  --motion-fast: 120ms;
+  --motion-base: 180ms;
+  --motion-slow: 240ms;
+  --ease-out: cubic-bezier(0.2, 0, 0, 1);
+  --ease-in: cubic-bezier(0.4, 0, 1, 1);
+  --ease-spring: cubic-bezier(0.25, 1.25, 0.4, 1);
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
   font-size: 14px;
   color: var(--text-main);
@@ -61,14 +71,155 @@ body,
   }
 }
 
+/* Stack v0.5.46 (motion): pure opacity fade — full-screen overlays
+   (some with backdrop blur) never translate. Small floating surfaces
+   use maam-pop-in / maam-header-menu-in for their drop. */
 @keyframes maam-fade-in {
   from {
     opacity: 0;
-    transform: translateY(3px);
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@keyframes maam-fade-out {
+  from {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes maam-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px);
   }
   to {
     opacity: 1;
     transform: translateY(0);
+  }
+}
+
+@keyframes maam-menu-out {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+}
+
+@keyframes maam-toast-in {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -4px);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+}
+
+@keyframes maam-toast-out {
+  from {
+    opacity: 1;
+    transform: translate(-50%, 0);
+  }
+  to {
+    opacity: 0;
+    transform: translate(-50%, -4px);
+  }
+}
+
+@keyframes maam-sheet-in {
+  from {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes maam-sheet-out {
+  from {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateY(24px);
+  }
+}
+
+@keyframes maam-modal-card-out {
+  from {
+    opacity: 1;
+    transform: scale(1) translateY(0);
+  }
+  to {
+    opacity: 0;
+    transform: scale(0.98) translateY(4px);
+  }
+}
+
+@keyframes maam-drawer-out {
+  from {
+    opacity: 1;
+    transform: translateX(0);
+  }
+  to {
+    opacity: 0;
+    transform: translateX(14px);
+  }
+}
+
+@keyframes maam-screen-forward {
+  from {
+    opacity: 0;
+    transform: translateX(12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes maam-screen-back {
+  from {
+    opacity: 0;
+    transform: translateX(-12px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes maam-thinking-dot {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+@keyframes maam-quote-flash {
+  from {
+    opacity: 0.55;
+    transform: scale(0.99);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
   }
 }
 
@@ -143,7 +294,7 @@ body,
   height: 38px;
   border-radius: 10px;
   box-shadow: 0 2px 8px rgba(15, 23, 42, 0.12);
-  transition: transform 0.18s ease;
+  transition: transform var(--motion-base) var(--ease-out);
 }
 
 .rail-brand-img:hover {
@@ -170,7 +321,7 @@ body,
   align-items: center;
   gap: 5px;
   position: relative;
-  transition: background 0.15s ease, color 0.15s ease, transform 0.12s ease;
+  transition: background var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out), transform var(--motion-fast) var(--ease-out);
 }
 
 .rail-btn:hover {
@@ -210,7 +361,7 @@ body,
   justify-content: center;
   overflow: hidden;
   box-shadow: 0 2px 5px rgba(15, 23, 42, 0.05);
-  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  transition: border-color var(--motion-base) var(--ease-out);
 }
 
 .rail-btn.active .rail-logo-box {
@@ -390,7 +541,7 @@ body,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: all 0.14s ease;
+  transition: background-color var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out), border-color var(--motion-base) var(--ease-out), opacity var(--motion-base) var(--ease-out), transform var(--motion-base) var(--ease-out);
 }
 
 .ghost-icon-btn:hover {
@@ -406,7 +557,7 @@ body,
 
 .ghost-icon-btn.spinning svg,
 .action-icon-btn.spinning svg {
-  animation: icon-spin 0.65s linear infinite;
+  animation: icon-spin 0.8s linear infinite;
 }
 
 .icon-btn {
@@ -422,7 +573,7 @@ body,
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  transition: all 0.14s ease;
+  transition: background-color var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out), border-color var(--motion-base) var(--ease-out), opacity var(--motion-base) var(--ease-out), transform var(--motion-base) var(--ease-out);
 }
 
 .icon-btn.primary {
@@ -517,7 +668,7 @@ body,
   background: #ffffff;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.02);
   cursor: pointer;
-  transition: background 0.16s ease, border-color 0.16s ease, box-shadow 0.16s ease;
+  transition: background var(--motion-base) var(--ease-out), border-color var(--motion-base) var(--ease-out);
 }
 
 .account-row:hover {
@@ -658,7 +809,7 @@ body,
   border-radius: 10px;
   border: 2px solid rgba(94, 122, 99, 0.15);
   border-top-color: var(--primary);
-  animation: maam-spin 0.75s linear infinite;
+  animation: maam-spin 0.8s linear infinite;
   pointer-events: none;
 }
 
@@ -1289,14 +1440,12 @@ body,
 }
 
 .quota-bar-fill {
+  width: 100%;
   height: 100%;
   border-radius: 999px;
   background: var(--primary);
-  transition: width 0.25s ease;
-}
-
-.quota-bar-fill.has-fill {
-  min-width: 4px;
+  transform-origin: left center;
+  transition: transform var(--motion-slow) var(--ease-out);
 }
 
 .quota-bar-fill.extra {
@@ -1321,7 +1470,7 @@ body,
 .row-ops > .action-icon-btn:not(.copy-cookie-btn),
 .row-ops > .reorder-stack {
   opacity: 0;
-  transition: opacity 0.14s ease;
+  transition: opacity var(--motion-base) var(--ease-out);
 }
 
 .account-row:is(:hover, :focus-within, .active) .row-ops > .action-icon-btn,
@@ -1357,7 +1506,7 @@ body,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: background 0.12s ease, color 0.12s ease;
+  transition: background var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out);
 }
 
 .reorder-btn:hover:not(:disabled) {
@@ -1395,7 +1544,7 @@ body,
   font-size: 11.5px;
   color: var(--text-main);
   flex-shrink: 0;
-  animation: maam-fade-in 0.14s ease-out;
+  animation: maam-fade-in var(--motion-base) var(--ease-out);
 }
 
 .download-toast.success {
@@ -1461,7 +1610,7 @@ body,
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  transition: background 0.14s ease, color 0.14s ease, opacity 0.14s ease;
+  transition: background var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out), opacity var(--motion-base) var(--ease-out);
 }
 
 .action-icon-btn:hover {
@@ -1568,7 +1717,7 @@ body,
   color: var(--text-main);
   cursor: pointer;
   /* Stack v0.5.25 (F10): transition for the press feedback below. */
-  transition: all 0.14s ease;
+  transition: background-color var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out), border-color var(--motion-base) var(--ease-out), opacity var(--motion-base) var(--ease-out), transform var(--motion-base) var(--ease-out);
 }
 
 /* Stack v0.5.25 (F10): press feedback for the small buttons (incl. the
@@ -1631,14 +1780,14 @@ body,
 }
 
 .inline-modal.animate-in {
-  animation: maam-fade-in 0.14s ease-out;
+  animation: maam-fade-in var(--motion-base) var(--ease-out);
 }
 
 /* Stack v0.5.25 (F10): the card itself settles from a slight scale while
    the overlay fades (opacity is left to the overlay, so it does not
    double-fade). */
 .inline-modal.animate-in .modal-card {
-  animation: maam-modal-card-in 0.16s ease-out;
+  animation: maam-modal-card-in var(--motion-base) var(--ease-out);
 }
 
 .modal-card {
@@ -1678,7 +1827,7 @@ body,
   outline: none;
   user-select: text;
   -webkit-user-select: text;
-  transition: border-color 0.15s ease, box-shadow 0.15s ease, background 0.15s ease;
+  transition: border-color var(--motion-base) var(--ease-out), background var(--motion-base) var(--ease-out);
 }
 
 .modal-input::placeholder {
@@ -1725,7 +1874,7 @@ body,
   gap: 5px;
   white-space: nowrap;
   cursor: pointer;
-  transition: all 0.14s ease;
+  transition: background-color var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out), border-color var(--motion-base) var(--ease-out), opacity var(--motion-base) var(--ease-out), transform var(--motion-base) var(--ease-out);
 }
 
 .btn:hover {
@@ -1802,7 +1951,7 @@ body,
   border: 2.5px solid rgba(94, 122, 99, 0.13);
   border-top-color: var(--primary);
   border-right-color: rgba(94, 122, 99, 0.5);
-  animation: maam-spin 0.85s cubic-bezier(0.45, 0.15, 0.55, 0.85) infinite;
+  animation: maam-spin 0.8s linear infinite;
 }
 
 .stage-logo-tile {
@@ -2180,7 +2329,7 @@ body,
   align-items: center;
   gap: 3px;
   position: relative;
-  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+  transition: background var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out), border-color var(--motion-base) var(--ease-out);
 }
 
 .rail-util-btn:hover {
@@ -2237,7 +2386,7 @@ body,
   inset: 0;
   border-radius: 999px;
   background: #ef4444;
-  animation: maam-update-pulse 2.2s ease-out infinite;
+  animation: maam-update-pulse 2.2s var(--ease-out) infinite;
 }
 
 .warn-dot {
@@ -2358,10 +2507,12 @@ body,
 }
 
 .update-progress-fill {
+  width: 100%;
   height: 100%;
   border-radius: 999px;
   background: linear-gradient(90deg, #7ba183, var(--primary));
-  transition: width 0.16s ease;
+  transform-origin: left center;
+  transition: transform var(--motion-base) var(--ease-out);
 }
 
 .update-progress-fill.indeterminate {
@@ -2585,7 +2736,7 @@ body,
   justify-content: center;
   gap: 4px;
   white-space: nowrap;
-  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  transition: background var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out), border-color var(--motion-base) var(--ease-out);
 }
 
 .toolbar-chip:hover {
@@ -2612,7 +2763,7 @@ body,
   font-size: 11.5px;
   font-weight: 560;
   cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease, box-shadow 0.14s ease;
+  transition: background var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out), border-color var(--motion-base) var(--ease-out);
 }
 
 :root[data-theme="dark"] img.mono-dark-logo {
@@ -2807,7 +2958,7 @@ body,
   font-size: 12px;
   line-height: 1.3;
   cursor: pointer;
-  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+  transition: border-color var(--motion-base) var(--ease-out), background-color var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out);
 }
 
 .notify-preset-btn:hover:not(:disabled) {
@@ -3194,7 +3345,7 @@ body,
   padding: 6px 8px;
   border-radius: 7px;
   cursor: pointer;
-  transition: background 0.15s ease, color 0.15s ease;
+  transition: background var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out);
 }
 
 .xiaodou-login-tab.active {
@@ -3354,7 +3505,7 @@ body,
 /* Stack v0.5.25 (F10): same open-transition gating as .wx-detail-drawer
    (main.ts adds .animate-in only when the strip newly appears). */
 .cue-direct-drawer.animate-in {
-  animation: maam-fade-in 0.14s ease-out;
+  animation: maam-fade-in var(--motion-base) var(--ease-out);
 }
 
 .cue-direct-err {
@@ -3718,7 +3869,7 @@ body,
   border-radius: 10px;
   border: 1px solid transparent;
   cursor: pointer;
-  transition: background 0.14s ease, border-color 0.14s ease;
+  transition: background var(--motion-base) var(--ease-out), border-color var(--motion-base) var(--ease-out);
 }
 
 .group-row:hover {
@@ -3857,7 +4008,7 @@ body,
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
-  transition: all 0.14s ease;
+  transition: background-color var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out), border-color var(--motion-base) var(--ease-out), opacity var(--motion-base) var(--ease-out), transform var(--motion-base) var(--ease-out);
 }
 
 .group-member-chip:hover {
@@ -3976,7 +4127,7 @@ body,
    rebuilds #app wholesale, so animating every bubble would replay on each
    snapshot update. New bubbles fade + rise 4px in 0.18s. */
 .group-msg.is-new {
-  animation: maam-bubble-in 0.18s ease-out;
+  animation: maam-bubble-in var(--motion-base) var(--ease-out);
 }
 
 .group-msg-avatar-btn {
@@ -4714,7 +4865,7 @@ body,
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
-  transition: all 0.14s ease;
+  transition: background-color var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out), border-color var(--motion-base) var(--ease-out), opacity var(--motion-base) var(--ease-out), transform var(--motion-base) var(--ease-out);
 }
 
 .group-target-chip:hover {
@@ -4830,7 +4981,7 @@ body,
   color: var(--text-main);
   cursor: pointer;
   text-align: left;
-  transition: all 0.14s ease;
+  transition: background-color var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out), border-color var(--motion-base) var(--ease-out), opacity var(--motion-base) var(--ease-out), transform var(--motion-base) var(--ease-out);
 }
 
 .group-member-option:hover:not(:disabled) {
@@ -5365,7 +5516,7 @@ body,
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
-  transition: all 0.14s ease;
+  transition: background-color var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out), border-color var(--motion-base) var(--ease-out), opacity var(--motion-base) var(--ease-out), transform var(--motion-base) var(--ease-out);
 }
 
 .workflow-mode-btn:hover,
@@ -5670,7 +5821,7 @@ body,
   background: var(--list-bg);
   border: 1px solid var(--border);
   cursor: pointer;
-  transition: all 0.14s ease;
+  transition: background-color var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out), border-color var(--motion-base) var(--ease-out), opacity var(--motion-base) var(--ease-out), transform var(--motion-base) var(--ease-out);
 }
 
 .target-category-badge:hover {
@@ -5875,7 +6026,7 @@ body,
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  transition: all 0.14s ease;
+  transition: background-color var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out), border-color var(--motion-base) var(--ease-out), opacity var(--motion-base) var(--ease-out), transform var(--motion-base) var(--ease-out);
 }
 
 .sync-tab-btn.active {
@@ -6383,7 +6534,7 @@ body,
   font-weight: 550;
   line-height: 1.3;
   white-space: nowrap;
-  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+  transition: border-color var(--motion-base) var(--ease-out), background-color var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out);
 }
 
 .cue-agent-bar-ops .mini-link-btn:hover:not(:disabled) {
@@ -6583,7 +6734,7 @@ body,
   flex-direction: column;
   gap: 2px;
   z-index: 45;
-  animation: maam-fade-in 0.14s ease;
+  animation: maam-fade-in var(--motion-base) var(--ease-out);
 }
 
 .mobile-quick-item {
@@ -6761,7 +6912,7 @@ body,
   width: 14px;
   font-size: 12px;
   color: var(--text-sub);
-  transition: transform 0.16s ease;
+  transition: transform var(--motion-base) var(--ease-out);
   flex-shrink: 0;
 }
 
@@ -7231,7 +7382,7 @@ body,
   gap: 3px;
   cursor: pointer;
   position: relative;
-  transition: background 0.14s ease, color 0.14s ease;
+  transition: background var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out);
 }
 
 .wx-rail-btn:hover,
@@ -7411,7 +7562,7 @@ body,
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease;
+  transition: background var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out);
 }
 
 .wx-plus-btn:hover,
@@ -7459,7 +7610,7 @@ body,
   line-height: 1;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 0.14s ease, color 0.14s ease;
+  transition: background var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out);
 }
 
 .wx-chat-filter-pill:hover {
@@ -7565,7 +7716,7 @@ body,
   padding: 12px 14px;
   cursor: pointer;
   position: relative;
-  transition: background 0.12s ease;
+  transition: background var(--motion-fast) var(--ease-out);
 }
 
 .wx-chat-row.pinned {
@@ -8422,7 +8573,7 @@ body,
 
 .wx-pool-card {
   cursor: pointer;
-  transition: border-color 0.14s ease;
+  transition: border-color var(--motion-base) var(--ease-out);
 }
 
 .wx-pool-card:hover {
@@ -8694,7 +8845,7 @@ body,
    #app wholesale, so an unconditional animation here would replay on
    every snapshot update while the drawer stays open. */
 .wx-detail-drawer.animate-in {
-  animation: maam-drawer-in 0.18s ease-out;
+  animation: maam-drawer-in var(--motion-base) var(--ease-out);
 }
 
 .wx-drawer-header {
@@ -9941,7 +10092,7 @@ body,
   font-size: 12px;
   color: #1f2937;
   z-index: 95;
-  animation: maam-fade-in 0.16s ease-out;
+  animation: maam-fade-in var(--motion-base) var(--ease-out);
 }
 
 :root[data-theme="dark"] .desktop-shell.wx-desktop > .wx-top-toast,
@@ -10775,7 +10926,7 @@ body,
   }
 }
 .wx-mobile .wx-mob-header-menu.animate-in {
-  animation: maam-header-menu-in 0.15s ease-out;
+  animation: maam-header-menu-in var(--motion-base) var(--ease-out);
 }
 .wx-mobile .wx-mob-header-menu.is-closed {
   display: none;
@@ -10935,7 +11086,7 @@ body,
      the mode sheet from the drawer must paint above the drawer, while
      the drawer state itself stays open behind it (guarded behaviour). */
   z-index: 20;
-  animation: maam-drawer-in 0.18s ease-out;
+  animation: maam-drawer-in var(--motion-base) var(--ease-out);
 }
 
 /* Stack v0.5.30 (D9): the drawer could never scroll — it is a flex
@@ -11251,7 +11402,7 @@ body,
   gap: 4px;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 0.14s ease, color 0.14s ease;
+  transition: background var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out);
 }
 
 .wx-pane-toggle-btn:hover {
@@ -11299,7 +11450,7 @@ body,
   width: 2px;
   border-radius: 999px;
   background: transparent;
-  transition: background 0.14s ease;
+  transition: background var(--motion-base) var(--ease-out);
 }
 
 .wx-col-resizer:hover::after,
@@ -11347,7 +11498,7 @@ body.wx-col-resizing * {
 .desktop-shell.wx-layout-animating .wx-stage-drag-bar,
 .desktop-shell.wx-layout-animating .group-chat-header,
 .desktop-shell.wx-layout-animating .cue-direct-header {
-  transition: width 0.15s ease, flex-basis 0.15s ease, padding 0.15s ease;
+  transition: width var(--motion-base) var(--ease-out), flex-basis var(--motion-base) var(--ease-out), padding var(--motion-base) var(--ease-out);
 }
 
 .wx-middle-col.is-narrow .wx-chat-row,
@@ -11455,7 +11606,6 @@ body.wx-col-resizing * {
 
 .group-msg.is-search-hit .group-bubble {
   box-shadow: 0 0 0 2px var(--wx-accent);
-  transition: box-shadow 0.25s ease;
 }
 
 .slash-menu {
@@ -11797,7 +11947,7 @@ body.wx-col-resizing * {
   border-radius: 6px;
   cursor: pointer;
   white-space: nowrap;
-  transition: background 0.15s ease, color 0.15s ease;
+  transition: background var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out);
 }
 
 .pool-source-tab span {
@@ -12159,7 +12309,9 @@ body.wx-col-resizing * {
   gap: 8px;
   font-size: 12px;
   color: var(--text-muted);
-  transition: height 0.15s ease-out;
+}
+.ptr-indicator.ptr-snap {
+  transition: height var(--motion-base) var(--ease-out);
 }
 .ptr-indicator.ready {
   color: var(--primary);
@@ -13173,11 +13325,11 @@ body.wx-col-resizing * {
   position: relative;
 }
 .group-msg-col {
-  transition: transform 0.2s ease-out;
-  will-change: transform;
+  transition: transform var(--motion-base) var(--ease-spring);
 }
 .group-msg-col.swiping {
   transition: none;
+  will-change: transform;
 }
 .swipe-reply-hint {
   position: absolute;
@@ -13238,7 +13390,7 @@ body.wx-col-resizing * {
    rebuilds #app wholesale, so an unconditional animation would replay
    on every later render and the backdrop would pulse. */
 .group-action-sheet-overlay.animate-in {
-  animation: maam-fade-in 0.14s ease-out;
+  animation: maam-fade-in var(--motion-base) var(--ease-out);
 }
 /* Stack v0.5.38: exit animation — the overlay fades out and the menu
    + spotlight scale/fade out with it. Applied by
@@ -13246,11 +13398,11 @@ body.wx-col-resizing * {
    The overlay keeps intercepting taps while closing, so a second tap
    just re-arms the same (harmless) dismiss. */
 .group-action-sheet-overlay.group-action-sheet-closing {
-  animation: held-overlay-out 0.12s ease-in forwards;
+  animation: held-overlay-out var(--motion-fast) var(--ease-in) forwards;
 }
 .group-action-sheet-overlay.group-action-sheet-closing .group-action-sheet-spotlight,
 .group-action-menu.group-action-sheet-closing {
-  animation: held-out 0.12s ease-in forwards;
+  animation: held-out var(--motion-fast) var(--ease-in) forwards;
 }
 /* Stack v0.5.36 (R21): WA-iPhone spotlight — a static clone of the held
    row at its original screen position, sharp above the blurred
@@ -13272,7 +13424,7 @@ body.wx-col-resizing * {
   max-width: 100vw;
 }
 .group-action-sheet-spotlight.animate-in {
-  animation: held-spotlight-in 0.15s ease-out;
+  animation: held-spotlight-in var(--motion-base) var(--ease-out);
 }
 .group-action-sheet-spotlight .group-msg {
   animation: none;
@@ -13304,7 +13456,7 @@ body.wx-col-resizing * {
   box-shadow: 0 8px 32px rgba(15, 23, 42, 0.25);
 }
 .group-action-menu.animate-in {
-  animation: held-menu-in 0.15s ease-out;
+  animation: held-menu-in var(--motion-base) var(--ease-out);
 }
 /* Stack v0.5.41 (S1): floating Copy / Done bar while text-select mode
    is active. Fixed above the mobile bottom nav; reuses .mini-btn. */
@@ -13416,14 +13568,14 @@ body.wx-col-resizing * {
   -webkit-backdrop-filter: blur(16px);
 }
 .direct-action-sheet-overlay.animate-in {
-  animation: maam-fade-in 0.14s ease-out;
+  animation: maam-fade-in var(--motion-base) var(--ease-out);
 }
 .direct-action-sheet-overlay.direct-action-sheet-closing {
-  animation: held-overlay-out 0.12s ease-in forwards;
+  animation: held-overlay-out var(--motion-fast) var(--ease-in) forwards;
 }
 .direct-action-sheet-overlay.direct-action-sheet-closing .direct-action-sheet-spotlight,
 .direct-action-menu.direct-action-sheet-closing {
-  animation: held-out 0.12s ease-in forwards;
+  animation: held-out var(--motion-fast) var(--ease-in) forwards;
 }
 .direct-action-sheet-spotlight {
   position: absolute;
@@ -13433,7 +13585,7 @@ body.wx-col-resizing * {
   max-width: 100vw;
 }
 .direct-action-sheet-spotlight.animate-in {
-  animation: held-spotlight-in 0.15s ease-out;
+  animation: held-spotlight-in var(--motion-base) var(--ease-out);
 }
 .direct-action-sheet-spotlight .group-msg {
   animation: none;
@@ -13455,7 +13607,7 @@ body.wx-col-resizing * {
   box-shadow: 0 8px 32px rgba(15, 23, 42, 0.25);
 }
 .direct-action-menu.animate-in {
-  animation: held-menu-in 0.15s ease-out;
+  animation: held-menu-in var(--motion-base) var(--ease-out);
 }
 /* Stack v0.5.45 (B6-long-press): swipe-left-to-reply in direct
    chat — hint icon on the right (bubble slides left), transform
@@ -13492,7 +13644,7 @@ button.direct-msg-quote {
   display: flex;
   flex-direction: column;
   background: rgba(0, 0, 0, 0.92);
-  animation: maam-fade-in 0.14s ease-out;
+  animation: maam-fade-in var(--motion-base) var(--ease-out);
 }
 .media-lightbox-top {
   display: flex;
@@ -13611,7 +13763,7 @@ button.direct-msg-quote {
   align-items: flex-end;
   justify-content: center;
   background: rgba(0, 0, 0, 0.55);
-  animation: maam-fade-in 0.14s ease-out;
+  animation: maam-fade-in var(--motion-base) var(--ease-out);
 }
 .file-preview-sheet {
   display: flex;
@@ -13799,7 +13951,7 @@ button.direct-msg-quote {
   display: flex;
   flex-direction: column;
   background: #000000;
-  animation: maam-fade-in 0.14s ease-out;
+  animation: maam-fade-in var(--motion-base) var(--ease-out);
 }
 .media-video-fullscreen-top {
   display: flex;
@@ -14182,7 +14334,7 @@ button.direct-msg-quote {
   background: var(--wx-mob-surface, var(--wx-card-bg, var(--bg-panel)));
   border: 1px solid var(--wx-border, var(--border));
   box-shadow: 0 10px 28px rgba(29, 43, 31, 0.2);
-  animation: maam-header-menu-in 0.15s ease-out;
+  animation: maam-header-menu-in var(--motion-base) var(--ease-out);
 }
 .direct-header-menu-item {
   display: flex;
@@ -14226,7 +14378,7 @@ button.direct-msg-quote {
   border-radius: 20px 20px 0 0;
   background: var(--wx-mob-surface, var(--wx-card-bg, var(--bg-panel)));
   box-shadow: 0 -8px 32px rgba(15, 23, 42, 0.25);
-  animation: maam-header-menu-in 0.16s ease-out;
+  animation: maam-header-menu-in var(--motion-base) var(--ease-out);
 }
 .direct-topics-sheet-head {
   display: flex;
@@ -14352,4 +14504,206 @@ button.direct-msg-quote {
   justify-content: flex-start;
   border: none;
   background: transparent;
+}
+
+/* ===== Stack v0.5.46 (motion): gated entrances + exits =====
+   Every floating surface animates in ONLY with .animate-in (added by
+   main.ts on the closed -> open transition) and out with .is-closing
+   (JS state, so snapshot renders in the exit window keep it). The
+   ungated animation declarations above are neutralised here; no
+   surface replays its entrance while it stays open. */
+.download-toast,
+.mobile-quick-menu,
+.direct-header-menu,
+.direct-topics-sheet,
+.file-preview-overlay,
+.media-lightbox-overlay,
+.media-video-fullscreen-overlay,
+.wx-mob-group-tools-drawer {
+  animation: none;
+}
+.wx-desktop > .wx-top-toast,
+.wx-mobile > .wx-top-toast {
+  animation: none;
+  opacity: 1;
+}
+
+.download-toast.animate-in,
+.mobile-quick-menu.animate-in {
+  animation: maam-pop-in var(--motion-base) var(--ease-out);
+}
+.download-toast.is-closing,
+.mobile-quick-menu.is-closing {
+  animation: maam-menu-out var(--motion-fast) var(--ease-in) forwards;
+}
+
+.wx-desktop > .wx-top-toast.animate-in,
+.wx-mobile > .wx-top-toast.animate-in {
+  animation: maam-toast-in var(--motion-base) var(--ease-out);
+}
+.wx-desktop > .wx-top-toast.is-closing,
+.wx-mobile > .wx-top-toast.is-closing {
+  animation: maam-toast-out var(--motion-fast) var(--ease-in) forwards;
+  pointer-events: none;
+}
+
+.direct-header-menu.animate-in {
+  animation: maam-header-menu-in var(--motion-base) var(--ease-out);
+}
+.direct-header-menu.is-closing,
+.wx-mobile .wx-mob-header-menu.is-closing {
+  animation: maam-menu-out var(--motion-fast) var(--ease-in) forwards;
+}
+
+/* Header "..." dropdown scrim (group + direct): dims the background
+   while the menu is open; tapping it closes the menu (document
+   outside-tap handler). The toggle button stays above it. */
+.header-menu-scrim {
+  position: fixed;
+  inset: 0;
+  z-index: 55;
+  background: rgba(15, 23, 42, 0.32);
+}
+.header-menu-scrim.is-closed {
+  display: none;
+}
+.header-menu-scrim.animate-in {
+  animation: maam-fade-in var(--motion-base) var(--ease-out);
+}
+.header-menu-scrim.is-closing {
+  animation: maam-fade-out var(--motion-fast) var(--ease-in) forwards;
+}
+#mobile-group-tools-toggle-btn,
+#direct-header-menu-btn {
+  position: relative;
+  z-index: 61;
+}
+
+/* Bottom sheets slide up; overlays fade (opacity only). */
+.direct-topics-sheet-overlay.animate-in,
+.file-preview-overlay.animate-in,
+.media-lightbox-overlay.animate-in,
+.media-video-fullscreen-overlay.animate-in {
+  animation: maam-fade-in var(--motion-base) var(--ease-out);
+}
+.direct-topics-sheet-overlay.is-closing,
+.file-preview-overlay.is-closing,
+.media-lightbox-overlay.is-closing,
+.media-video-fullscreen-overlay.is-closing {
+  animation: maam-fade-out var(--motion-fast) var(--ease-in) forwards;
+}
+.direct-topics-sheet-overlay.animate-in .direct-topics-sheet,
+.file-preview-overlay.animate-in .file-preview-sheet {
+  animation: maam-sheet-in var(--motion-slow) var(--ease-out);
+}
+.direct-topics-sheet-overlay.is-closing .direct-topics-sheet,
+.file-preview-overlay.is-closing .file-preview-sheet {
+  animation: maam-sheet-out var(--motion-fast) var(--ease-in) forwards;
+}
+
+/* Modal + drawer exits. */
+.inline-modal.is-closing {
+  animation: maam-fade-out var(--motion-fast) var(--ease-in) forwards;
+}
+.inline-modal.is-closing .modal-card {
+  animation: maam-modal-card-out var(--motion-fast) var(--ease-in) forwards;
+}
+.wx-detail-drawer.is-closing {
+  animation: maam-drawer-out var(--motion-fast) var(--ease-in) forwards;
+}
+
+/* Screen transitions: armed only by user navigation in main.ts. */
+.screen-motion-forward {
+  animation: maam-screen-forward var(--motion-slow) var(--ease-out);
+}
+.screen-motion-back {
+  animation: maam-screen-back var(--motion-slow) var(--ease-out);
+}
+
+/* Composer surfaces. */
+.group-reply-preview.animate-in,
+.direct-attach-row.animate-in {
+  animation: maam-pop-in var(--motion-base) var(--ease-out);
+}
+.group-mention-menu:not([hidden]) {
+  animation: maam-pop-in var(--motion-base) var(--ease-out);
+}
+
+/* Thinking dots + first streamed content. */
+.thinking-dots {
+  display: inline-flex;
+  gap: 3px;
+  margin-left: 5px;
+  vertical-align: baseline;
+}
+.thinking-dots i {
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: currentColor;
+  animation: maam-thinking-dot 1.2s var(--ease-out) infinite;
+}
+.thinking-dots i:nth-child(2) {
+  animation-delay: 0.15s;
+}
+.thinking-dots i:nth-child(3) {
+  animation-delay: 0.3s;
+}
+.group-msg-text.is-stream-in {
+  animation: maam-fade-in var(--motion-base) var(--ease-out);
+}
+
+/* Swipe: will-change only during the gesture; one base transition
+   for group + direct columns. Direct swipe is rightward now, so its
+   hint sits on the left like the group hint. */
+.group-msg-col {
+  will-change: auto;
+  transition: transform var(--motion-base) var(--ease-spring);
+}
+.group-msg-main,
+.group-msg-user-col {
+  transition: transform var(--motion-base) var(--ease-spring);
+}
+.group-msg-col.swiping,
+.group-msg-main.direct-swiping,
+.group-msg-user-col.direct-swiping {
+  transition: none;
+  will-change: transform;
+}
+.direct-swipe-reply-hint {
+  left: 12px;
+  right: auto;
+}
+
+/* Long-press press feedback (removed before clone capture). */
+.group-bubble {
+  transition: transform var(--motion-fast) var(--ease-out);
+}
+.group-msg.lp-pressing .group-bubble {
+  transform: scale(0.98);
+}
+
+/* Quote flash fades instead of popping. */
+.group-msg.direct-quote-flash .group-bubble {
+  animation: maam-quote-flash var(--motion-slow) var(--ease-out);
+}
+
+/* Lightbox zoom = transform scale around the tap point; prev/next
+   image fades in once. */
+.media-lightbox-img {
+  transition: transform var(--motion-base) var(--ease-out);
+}
+.media-lightbox-stage.is-zoomed {
+  overflow: hidden;
+  align-items: center;
+  justify-content: center;
+}
+.media-lightbox-stage.is-zoomed .media-lightbox-img {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  transform: scale(1.8);
+}
+.media-lightbox-img.lb-img-in {
+  animation: maam-fade-in var(--motion-base) var(--ease-out);
 }

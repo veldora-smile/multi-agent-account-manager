@@ -1174,19 +1174,20 @@ function computeDirectSheetLayout(rowRect: HeldSpotlightRect, contentHeight: num
   return computeFinalSpotlightLayout(rowRect, contentHeight, menuSize, vw, vh);
 }
 
-/** Stack v0.5.45 (B6-long-press): swipe-left-to-reply slide for a
- * finger dx (negative = left) — damped, capped at 80 px, never
- * rightward. Pure, Node-tested. */
+/** Stack v0.5.45 (B6-long-press): swipe-to-reply slide for a finger
+ * dx — damped, capped at 80 px. Stack v0.5.46: direction flipped to
+ * RIGHT like WhatsApp and the group swipe (user decision); never
+ * leftward. Pure, Node-tested. */
 function directSwipeSlidePx(dx: number): number {
-  if (!Number.isFinite(dx) || dx >= 0) return 0;
-  return Math.max(dx * 0.45, -80);
+  if (!Number.isFinite(dx) || dx <= 0) return 0;
+  return Math.min(dx * 0.45, 80);
 }
 
-/** Stack v0.5.45 (B6-long-press): release past 60 px left within
+/** Stack v0.5.45 (B6-long-press): release past 60 px right within
  * 800 ms arms the reply (mirrors the group swipe threshold).
  * Pure, Node-tested. */
 function directSwipeShouldFire(dx: number, dtMs: number): boolean {
-  return Number.isFinite(dx) && dx < -60 && dtMs >= 0 && dtMs < 800;
+  return Number.isFinite(dx) && dx > 60 && dtMs >= 0 && dtMs < 800;
 }
 
 /** Stack v0.5.45 (B6-long-press): composer-preview snippet cap for
@@ -1197,6 +1198,7 @@ function capDirectQuoteSnippet(text: string): string {
 }
 
 function closeDirectActionSheet(): void {
+  cancelSurfaceClose("direct-sheet");
   const heldMsgId = directActionSheet?.msgId;
   if (heldMsgId) {
     const liveRow = liveHeldRow(heldMsgId);
@@ -1212,18 +1214,13 @@ function closeDirectActionSheet(): void {
 }
 
 function dismissDirectActionSheetAnimated(): void {
-  const overlay = document.querySelector<HTMLElement>("#direct-action-sheet-overlay");
-  if (!overlay) {
+  // Stack v0.5.46 (motion): closing state in JS — a snapshot render in
+  // the exit window re-renders WITH the closing class instead of
+  // reviving the menu; a second tap finishes the close at once.
+  if (!directActionSheet) return;
+  beginSurfaceClose("direct-sheet", () => {
     closeDirectActionSheet();
-    render();
-    return;
-  }
-  overlay.classList.add("direct-action-sheet-closing");
-  document.querySelector<HTMLElement>(".direct-action-menu")?.classList.add("direct-action-sheet-closing");
-  window.setTimeout(() => {
-    closeDirectActionSheet();
-    render();
-  }, 120);
+  });
 }
 
 /** Stack v0.5.45 (B6-long-press): refresh the direct spotlight
@@ -1295,6 +1292,7 @@ function refreshDirectSpotlight(): void {
 }
 
 function closeGroupActionSheet(): void {
+  cancelSurfaceClose("group-sheet");
   // Stack v0.5.41 (L1b): un-hide the live row the sheet was holding
   // (refreshHeldSpotlight hides it with visibility:hidden while the
   // sheet is open so the clone does not double with the original).
@@ -1321,21 +1319,13 @@ function closeGroupActionSheet(): void {
  * vanish. Action buttons close instantly instead: their action runs
  * right away and provides its own feedback. */
 function dismissGroupActionSheetAnimated(): void {
-  const overlay = document.querySelector<HTMLElement>("#group-action-sheet-overlay");
-  if (!overlay) {
+  // Stack v0.5.46 (motion): closing state in JS (see the direct twin
+  // above) — geometry/clone placement untouched, only the closing
+  // class now comes from state on every render in the exit window.
+  if (!groupActionSheet) return;
+  beginSurfaceClose("group-sheet", () => {
     closeGroupActionSheet();
-    render();
-    return;
-  }
-  overlay.classList.add("group-action-sheet-closing");
-  // Stack v0.5.42 (S1): the menu is a sibling of the overlay now, so
-  // it needs its own closing class (the old descendant selector no
-  // longer reaches it).
-  document.querySelector<HTMLElement>(".group-action-menu")?.classList.add("group-action-sheet-closing");
-  window.setTimeout(() => {
-    closeGroupActionSheet();
-    render();
-  }, 120);
+  });
 }
 
 /** Stack v0.5.37 (U4a): a spotlight rect is only trusted when it looks
@@ -1844,7 +1834,9 @@ let mediaLightbox: {
   }>;
   index: number;
   zoomed: boolean;
+  zoomOrigin?: { x: number; y: number };
 } | null = null;
+let lastLightboxStepKey: string | null = null;
 
 /** Stack v0.5.26 (W4/B8): diagnosis log viewer — view-only text filter
  * (applied straight to the <pre>, no re-render so focus is kept) and an
@@ -1976,20 +1968,40 @@ let mobileGroupHeaderMenuOpen = false;
  * rerenderPreservingScroll() when the menu element is not on screen
  * (e.g. the toggle fired outside the group stage). */
 function setMobileHeaderMenuOpen(open: boolean): void {
+  // Stack v0.5.46 (motion + scrim): closing keeps the menu + scrim
+  // mounted with .is-closing from JS state for the exit window (a
+  // snapshot render in between re-renders them closing, never revived);
+  // a second toggle tap finishes the close immediately.
+  if (!open && mobileGroupHeaderMenuOpen) {
+    beginSurfaceClose("group-menu", () => {
+      mobileGroupHeaderMenuOpen = false;
+      surfacePrevIdentity.set("group-menu", null);
+    });
+    return;
+  }
+  if (open) cancelSurfaceClose("group-menu");
   const wasOpen = mobileGroupHeaderMenuOpen;
   mobileGroupHeaderMenuOpen = open;
+  surfacePrevIdentity.set("group-menu", open ? "open" : null);
   const menuEl = document.querySelector<HTMLElement>(".wx-mob-header-menu");
+  const scrimEl = document.querySelector<HTMLElement>("#group-header-menu-scrim");
   if (!menuEl) {
     rerenderPreservingScroll();
     return;
   }
   menuEl.classList.toggle("is-open", open);
   menuEl.classList.toggle("is-closed", !open);
-  menuEl.classList.remove("animate-in");
+  menuEl.classList.remove("animate-in", "is-closing");
+  if (scrimEl) {
+    scrimEl.classList.toggle("is-open", open);
+    scrimEl.classList.toggle("is-closed", !open);
+    scrimEl.classList.remove("animate-in", "is-closing");
+  }
   if (open && !wasOpen) {
     // Force a reflow so the animation starts from its first frame.
     void menuEl.offsetWidth;
     menuEl.classList.add("animate-in");
+    scrimEl?.classList.add("animate-in");
   }
   document
     .querySelector("#mobile-group-tools-toggle-btn")
@@ -2436,10 +2448,25 @@ const desktopCollapsedGroups = new Set<string>(loadStringSetStorage(DESKTOP_COLL
 const desktopPinnedIds = new Set<string>(loadStringSetStorage(DESKTOP_PINNED_IDS_KEY));
 
 function canShowDesktopDrawer(): boolean {
-  return desktopDrawerOpen && window.innerWidth - getDesktopLeftPaneWidth() >= 620;
+  return (
+    (desktopDrawerOpen || surfaceClosingKeys.has("drawer")) &&
+    window.innerWidth - getDesktopLeftPaneWidth() >= 620
+  );
 }
 
 async function setDesktopDrawerOpen(open: boolean): Promise<void> {
+  // Stack v0.5.46 (motion): drawer exit from JS closing state; a
+  // second toggle finishes the close, reopening cancels it.
+  if (!open && desktopDrawerOpen) {
+    beginSurfaceClose("drawer", () => {
+      desktopDrawerOpen = false;
+      void invoke<void>("set_desktop_drawer_open", { open: false }).catch(
+        () => {}
+      );
+    });
+    return;
+  }
+  if (open) cancelSurfaceClose("drawer");
   desktopDrawerOpen = open;
   // Stack v0.5.18 (b): a freshly opened drawer starts capped at 5 members.
   if (open) desktopMembersExpanded = false;
@@ -2474,6 +2501,311 @@ let shouldAnimateModal = false;
  * shows the history without animating it. */
 const seenGroupMsgIds = new Set<string>();
 let seenGroupMsgGroupId: string | null = null;
+
+/** Stack v0.5.46 (motion): one gating + exit system for every floating
+ * surface. render() rebuilds #app wholesale, so an entrance animation
+ * must play only on the closed -> open transition (or when a toast's
+ * identity changes), never on snapshot re-renders while the surface
+ * stays open. syncSurfaceMotion() runs at the top of render() with the
+ * current open-identity of each surface; render functions only read
+ * surfaceMotionClass(). Exit state lives in JS (surfaceClosingKeys),
+ * not just a DOM class, so a snapshot render inside the 120 ms exit
+ * window re-renders the surface WITH .is-closing instead of reviving
+ * it. A second close/toggle tap while closing finishes the close
+ * immediately (surfaceCloseDecision) — it never re-arms silently and
+ * never leaves a stuck surface. If the surface state is forced closed
+ * or replaced by another path mid-exit, syncSurfaceMotion cancels the
+ * pending exit. */
+type SurfaceMotionKey =
+  | "lightbox"
+  | "video"
+  | "file-preview"
+  | "direct-menu"
+  | "group-menu"
+  | "topics-sheet"
+  | "quick-menu"
+  | "notice-toast"
+  | "download-toast"
+  | "modal"
+  | "drawer"
+  | "group-sheet"
+  | "direct-sheet"
+  | "reply-preview"
+  | "attach-row";
+const SURFACE_EXIT_MS = 120;
+const surfacePrevIdentity = new Map<string, string | null>();
+const surfaceAnimateInKeys = new Set<string>();
+const surfaceClosingKeys = new Set<string>();
+const surfaceClosingIdentity = new Map<string, string | null>();
+const surfaceCloseTimers = new Map<string, number>();
+const surfaceCloseApply = new Map<string, () => void>();
+let pendingScreenMotion: "forward" | "back" | null = null;
+
+/** Pure: which surfaces newly opened (or changed identity) between two
+ * identity snapshots. Node-tested verbatim. */
+function surfaceAnimateKeys(
+  prev: Record<string, string | null>,
+  next: Record<string, string | null>
+): string[] {
+  return Object.keys(next).filter((k) => next[k] !== null && prev[k] !== next[k]);
+}
+
+/** Pure: a close request while already closing finishes the close now;
+ * otherwise it starts the exit. Node-tested verbatim. */
+function surfaceCloseDecision(isClosing: boolean): string {
+  return isClosing ? "finish-close" : "start-close";
+}
+
+function cancelSurfaceClose(key: SurfaceMotionKey): void {
+  const timer = surfaceCloseTimers.get(key);
+  if (timer !== undefined) window.clearTimeout(timer);
+  surfaceCloseTimers.delete(key);
+  surfaceClosingKeys.delete(key);
+  surfaceClosingIdentity.delete(key);
+  surfaceCloseApply.delete(key);
+}
+
+function finishSurfaceClose(key: SurfaceMotionKey): boolean {
+  if (!surfaceClosingKeys.has(key)) return false;
+  const apply = surfaceCloseApply.get(key);
+  cancelSurfaceClose(key);
+  if (apply) apply();
+  render();
+  return true;
+}
+
+/** Start the exit animation for a surface whose state is still open;
+ * applyClose runs after SURFACE_EXIT_MS (or immediately on a second
+ * close request). The opening render of the exit carries .is-closing
+ * from JS state, and so does every snapshot render in the window. */
+function beginSurfaceClose(key: SurfaceMotionKey, applyClose: () => void): void {
+  if (surfaceCloseDecision(surfaceClosingKeys.has(key)) === "finish-close") {
+    finishSurfaceClose(key);
+    return;
+  }
+  surfaceClosingKeys.add(key);
+  surfaceClosingIdentity.set(key, surfacePrevIdentity.get(key) ?? "open");
+  surfaceCloseApply.set(key, applyClose);
+  render();
+  const timer = window.setTimeout(() => {
+    surfaceCloseTimers.delete(key);
+    surfaceClosingKeys.delete(key);
+    surfaceClosingIdentity.delete(key);
+    surfaceCloseApply.delete(key);
+    applyClose();
+    render();
+  }, SURFACE_EXIT_MS);
+  surfaceCloseTimers.set(key, timer);
+}
+
+function surfaceMotionClass(key: SurfaceMotionKey): string {
+  if (surfaceClosingKeys.has(key)) return " is-closing";
+  return surfaceAnimateInKeys.has(key) ? " animate-in" : "";
+}
+
+function surfaceClosingClass(key: SurfaceMotionKey): string {
+  return surfaceClosingKeys.has(key) ? " is-closing" : "";
+}
+
+function syncSurfaceMotion(next: Record<string, string | null>): void {
+  for (const key of Object.keys(next)) {
+    if (
+      surfaceClosingKeys.has(key) &&
+      next[key] !== surfaceClosingIdentity.get(key)
+    ) {
+      // Forced closed or replaced by a new instance mid-exit: the
+      // pending exit no longer describes what is on screen.
+      cancelSurfaceClose(key as SurfaceMotionKey);
+    }
+  }
+  const prev: Record<string, string | null> = {};
+  surfacePrevIdentity.forEach((v, k) => {
+    prev[k] = v;
+  });
+  for (const key of surfaceAnimateKeys(prev, next)) {
+    if (!surfaceClosingKeys.has(key)) surfaceAnimateInKeys.add(key);
+  }
+  for (const key of Object.keys(next)) {
+    surfacePrevIdentity.set(key, next[key]);
+  }
+}
+
+/** Screen transition (tab switch / open chat / back): armed only by a
+ * user navigation action, consumed by the next render — snapshot
+ * renders never arm it, so it cannot replay on incoming messages. */
+function armScreenMotion(dir: "forward" | "back"): void {
+  pendingScreenMotion = dir;
+}
+
+function closeLightboxAnimated(): void {
+  if (mediaLightbox) {
+    beginSurfaceClose("lightbox", () => {
+      mediaLightbox = null;
+    });
+  }
+}
+
+function closeVideoFullscreenAnimated(): void {
+  if (videoFullscreen) {
+    beginSurfaceClose("video", () => {
+      videoFullscreen = null;
+    });
+  }
+}
+
+function closeQuickMenuAnimated(): void {
+  if (mobileQuickMenuOpen) {
+    beginSurfaceClose("quick-menu", () => {
+      mobileQuickMenuOpen = false;
+    });
+  }
+}
+
+function closeDirectHeaderMenuAnimated(): void {
+  if (directHeaderMenuOpen) {
+    beginSurfaceClose("direct-menu", () => {
+      directHeaderMenuOpen = false;
+    });
+  }
+}
+
+function closeTopicsSheetAnimated(): void {
+  if (directTopicsSheetOpen) {
+    beginSurfaceClose("topics-sheet", () => {
+      directTopicsSheetOpen = false;
+      directTopicRenameId = null;
+      directTopicDeleteConfirmId = null;
+      directTopicsError = "";
+    });
+  }
+}
+
+function replyPreviewIdentity(): string | null {
+  const ids = [
+    ...Object.values(groupReplyTo).map((r) => r.msgId),
+    ...Object.values(directReplyTo).map((r) => r.msgId),
+  ];
+  return ids.length ? ids.join(",") : null;
+}
+
+/** Stack v0.5.46 (motion): animated Thinking dots (opacity only). */
+function thinkingDotsHtml(): string {
+  return `<span class="thinking-dots" aria-hidden="true"><i></i><i></i><i></i></span>`;
+}
+
+const pendingBubbleMsgIds = new Set<string>();
+/** Stack v0.5.46 (motion): first content after a pending/Thinking
+ * bubble fades in once instead of swapping abruptly. */
+function streamInClass(msg: {
+  id: string;
+  content: string;
+  status: string;
+}): string {
+  const pending =
+    !msg.content.trim() &&
+    (msg.status === "sending" ||
+      msg.status === "streaming" ||
+      msg.status === "queued" ||
+      msg.status === "conn_down");
+  if (pending) {
+    pendingBubbleMsgIds.add(msg.id);
+    return "";
+  }
+  if (pendingBubbleMsgIds.has(msg.id)) {
+    pendingBubbleMsgIds.delete(msg.id);
+    return " is-stream-in";
+  }
+  return "";
+}
+
+const seenDirectMsgIds = new Set<string>();
+let seenDirectChatKey: string | null = null;
+
+/** Stack v0.5.46 (motion): expand/collapse height animation for the
+ * N-files card, image grid and Review stages. The caller toggles
+ * state + re-renders first, then this animates the fresh container
+ * from its pre-toggle height to its natural height, keeping the
+ * container's top anchored in the scroll list (no scroll jump). */
+function animateExpandHeight(el: HTMLElement | null, fromPx: number): void {
+  if (!el || !Number.isFinite(fromPx) || fromPx <= 0) return;
+  const toPx = el.getBoundingClientRect().height;
+  if (Math.abs(toPx - fromPx) < 2) return;
+  const scroller = el.closest<HTMLElement>(".group-messages");
+  const topBefore = el.getBoundingClientRect().top;
+  el.style.overflow = "hidden";
+  el.style.height = `${fromPx}px`;
+  if (scroller) {
+    scroller.scrollTop += el.getBoundingClientRect().top - topBefore;
+  }
+  void el.offsetHeight;
+  el.style.transition = "height 180ms cubic-bezier(0.2, 0, 0, 1)";
+  el.style.height = `${toPx}px`;
+  window.setTimeout(() => {
+    el.style.transition = "";
+    el.style.height = "";
+    el.style.overflow = "";
+  }, 210);
+}
+
+/** Stack v0.5.46 (motion): simple reorder FLIP — capture row tops by
+ * move-button key before the reorder command, invert after the
+ * settling render, then play to identity (transform only). */
+function reorderRowEl(btn: HTMLElement): HTMLElement | null {
+  return btn.closest<HTMLElement>(
+    ".group-row, .qq-section, .account-row, .wx-chat-row, .wx-contact-row"
+  );
+}
+function captureReorderFlip(attr: string): Map<string, number> {
+  const tops = new Map<string, number>();
+  document
+    .querySelectorAll<HTMLElement>(`[${attr}]`)
+    .forEach((btn) => {
+      const key = btn.getAttribute(attr);
+      const row = reorderRowEl(btn);
+      if (key && row && !tops.has(key)) {
+        tops.set(key, row.getBoundingClientRect().top);
+      }
+    });
+  return tops;
+}
+function playReorderFlip(attr: string, before: Map<string, number>): void {
+  const done = new Set<string>();
+  document
+    .querySelectorAll<HTMLElement>(`[${attr}]`)
+    .forEach((btn) => {
+      const key = btn.getAttribute(attr);
+      const row = reorderRowEl(btn);
+      if (!key || !row || done.has(key)) return;
+      done.add(key);
+      const oldTop = before.get(key);
+      if (oldTop === undefined) return;
+      const dy = oldTop - row.getBoundingClientRect().top;
+      if (!dy) return;
+      row.style.transition = "none";
+      row.style.transform = `translateY(${dy}px)`;
+      requestAnimationFrame(() => {
+        row.style.transition =
+          "transform 180ms cubic-bezier(0.2, 0, 0, 1)";
+        row.style.transform = "";
+        window.setTimeout(() => {
+          row.style.transition = "";
+        }, 210);
+      });
+    });
+}
+
+function attachRowIdentity(): string | null {
+  const names = [
+    ...Object.values(groupStagedFiles).flatMap((files) =>
+      files.map((f) => f.name)
+    ),
+    ...Object.values(directAttachedFiles).flatMap((files) =>
+      files.map((f) => f.name)
+    ),
+  ];
+  return names.length ? names.join(",") : null;
+}
+
 let modalOverlayScrollTop = 0;
 let groupMemberPickerScrollTop = 0;
 let modalCardScrollTop = 0;
@@ -2486,6 +2818,7 @@ let dashTableScrollTop = 0;
 let chatInputFocusedBeforeModal = false;
 
 function modalOverlayClass(): string {
+  if (surfaceClosingKeys.has("modal")) return "inline-modal is-closing";
   return shouldAnimateModal ? "inline-modal animate-in" : "inline-modal";
 }
 const groupDrafts: Record<string, string> = {};
@@ -3198,6 +3531,15 @@ function isErrorNoticeText(text: string): boolean {
   );
 }
 
+/** Stack v0.5.46 (motion): notice toast exit — state stays until the
+ * fade-out finishes; a newer notice identity cancels the exit in
+ * syncSurfaceMotion so the new toast is never swallowed. */
+function dismissNoticeToastAnimated(): void {
+  if (snapshot?.notice) {
+    beginSurfaceClose("notice-toast", dismissDesktopNoticeNow);
+  }
+}
+
 function scheduleDesktopNoticeDismiss(text: string): void {
   clearDesktopNoticeTimer();
   const isErr = isErrorNoticeText(text);
@@ -3206,7 +3548,7 @@ function scheduleDesktopNoticeDismiss(text: string): void {
     desktopNoticeTimer = undefined;
     if (desktopNoticeHovering) return;
     if (snapshot?.notice?.trim() === text) {
-      dismissDesktopNoticeNow();
+      dismissNoticeToastAnimated();
     }
   }, delayMs);
 }
@@ -3231,7 +3573,7 @@ function renderDesktopNoticeToast(state: ManagerSnapshot): string {
   if (!text) return "";
   const isErr = isErrorNoticeText(text);
   return `
-    <div id="wx-top-toast" class="wx-top-toast ${isErr ? "is-error" : "is-info"}" role="status" aria-live="polite">
+    <div id="wx-top-toast" class="wx-top-toast ${isErr ? "is-error" : "is-info"}${surfaceMotionClass("notice-toast")}" role="status" aria-live="polite">
       <span class="wx-top-toast-dot" aria-hidden="true"></span>
       <span class="wx-top-toast-text" title="${escapeHtml(text)}">${escapeHtml(text)}</span>
       <button id="dismiss-notice-btn" class="wx-top-toast-close" type="button" title="${tHtml("关闭提示")}" aria-label="${tHtml("关闭提示")}">×</button>
@@ -3250,9 +3592,18 @@ function scheduleDownloadToastDismiss(): void {
   clearDownloadToastTimer();
   if (!downloadToast || downloadToast.status === "started") return;
   downloadToastTimer = window.setTimeout(() => {
-    downloadToast = null;
-    rerenderPreservingScroll();
+    closeDownloadToastAnimated();
   }, 12000);
+}
+
+/** Stack v0.5.46 (motion): download toast exit (see notice twin). */
+function closeDownloadToastAnimated(): void {
+  clearDownloadToastTimer();
+  if (downloadToast) {
+    beginSurfaceClose("download-toast", () => {
+      downloadToast = null;
+    });
+  }
 }
 
 const updateState: {
@@ -4600,7 +4951,7 @@ function renderDesktopDetailDrawer(
         ? group.members
         : group.members.slice(0, 5);
     return `
-      <aside class="wx-detail-drawer">
+      <aside class="wx-detail-drawer${surfaceClosingClass("drawer")}">
         ${closeHeader}
         <div class="wx-drawer-body">
           <!-- Stack v0.5.15 (§11): Tele/WA-style group settings menu —
@@ -4715,7 +5066,7 @@ function renderDesktopDetailDrawer(
     if (!ext) return "";
     const pinId = `ext:${ext.id}`;
     return `
-      <aside class="wx-detail-drawer">
+      <aside class="wx-detail-drawer${surfaceClosingClass("drawer")}">
         ${closeHeader}
         <div class="wx-drawer-body">
           <div class="wx-drawer-card">
@@ -4765,7 +5116,7 @@ function renderDesktopDetailDrawer(
     (acc.authState === "authenticated" || Boolean(acc.lightweightChat));
 
   return `
-    <aside class="wx-detail-drawer">
+    <aside class="wx-detail-drawer${surfaceClosingClass("drawer")}">
       ${closeHeader}
       <div class="wx-drawer-body">
         <div class="wx-drawer-card">
@@ -6190,10 +6541,13 @@ async function renderPdfPreviewPage(cache: PdfPreviewCache, pageNum: number): Pr
 }
 
 function closeFilePreview(): void {
-  filePreview = null;
-  filePreviewSeq += 1;
-  filePreviewScrollTop = 0;
-  render();
+  // Stack v0.5.46 (motion): exit slide-down from JS closing state.
+  if (!filePreview) return;
+  beginSurfaceClose("file-preview", () => {
+    filePreview = null;
+    filePreviewSeq += 1;
+    filePreviewScrollTop = 0;
+  });
 }
 
 /** Stack v0.5.45 (B10): read the local bytes for the open preview.
@@ -6550,7 +6904,7 @@ function renderFilePreview(): string {
             <button class="file-preview-action-btn" id="file-preview-open-with-btn" type="button">${escapeHtml(t("Open with…"))}</button>
           </div>`;
   return `
-    <div class="file-preview-overlay" id="file-preview-overlay" role="dialog" aria-modal="true" aria-label="${escapeHtml(fp.ref.name)}">
+    <div class="file-preview-overlay${surfaceMotionClass("file-preview")}" id="file-preview-overlay" role="dialog" aria-modal="true" aria-label="${escapeHtml(fp.ref.name)}">
       <div class="file-preview-sheet">
         <div class="file-preview-head">
           <span class="file-preview-head-icon">${ICON_FILE}</span>
@@ -7145,7 +7499,7 @@ function renderQuotaDetailPanel(
       : null;
   const barHtml =
     clamped !== null
-      ? `<div class="quota-bar-track ${status}"><div class="quota-bar-fill ${status} ${clamped > 0 ? "has-fill" : ""}" style="width:${clamped}%"></div></div>`
+      ? `<div class="quota-bar-track ${status}"><div class="quota-bar-fill ${status}" style="transform:scaleX(${clamped / 100})"></div></div>`
       : `<div class="quota-compact-spacer"></div>`;
 
   const rawReset = detail.planSubtext ?? "";
@@ -7449,6 +7803,19 @@ async function setModal(next: ModalMode): Promise<void> {
   const prevKind = modal.kind;
   const wasActive = prevKind !== "none";
   const isActive = next.kind !== "none";
+  // Stack v0.5.46 (motion): modal exit — keep the modal mounted with
+  // .is-closing for the fade/scale-out, then run the real close
+  // (set_modal_active, focus restore) in the recursive call. A second
+  // close request finishes immediately; opening another modal cancels
+  // the exit. Callers awaiting setModal(none) see the modal gone
+  // ~120 ms later; sequencing into another modal is unaffected.
+  if (wasActive && !isActive) {
+    beginSurfaceClose("modal", () => {
+      void setModal(next);
+    });
+    return;
+  }
+  if (isActive) cancelSurfaceClose("modal");
   // Stack v0.5.37 (X5): remember whether the group composer had
   // focus when a modal opened, so focus can return to it when the
   // modal closes. The U5 visualViewport keyboard logic is untouched.
@@ -7551,6 +7918,9 @@ async function callCommand(
     } finally {
       if (myGen === navSwitchGen) {
         optimisticSwitching = null;
+        // Stack v0.5.46 (motion): opening a group/direct chat slides
+        // in — armed here so only the settling render animates.
+        armScreenMotion("forward");
         render();
         restoreScrollPosition();
       }
@@ -7739,7 +8109,7 @@ function renderUpdateModal(): string {
   if (showProgress) {
     lastRenderedUpdateStage = prog.stage;
     const isIndeterminate = prog.percent === null;
-    const widthStyle = isIndeterminate ? "" : `style="width:${Math.max(0, Math.min(100, prog.percent!))}%"`;
+    const widthStyle = isIndeterminate ? "" : `style="transform:scaleX(${Math.max(0, Math.min(100, prog.percent!)) / 100})"`;
     bodyHtml += `
       <div class="update-progress-wrap">
         <div class="update-progress-meta">
@@ -8078,15 +8448,18 @@ function renderGroupActionSheet(): string {
   // as before). The animate-in class runs only on the opening render
   // (heldMenuAnimateIn), never on later re-renders.
   const animateClass = heldMenuAnimateIn ? " animate-in" : "";
+  const closingClass = surfaceClosingKeys.has("group-sheet")
+    ? " group-action-sheet-closing"
+    : "";
   const spotlight =
     heldSpotlightRect && heldSpotlightHtml
       ? `<div class="group-action-sheet-spotlight${animateClass}" style="left:${heldSpotlightRect.left}px;top:${heldSpotlightRect.top}px;width:${heldSpotlightRect.width}px;height:${heldSpotlightRect.height}px;" aria-hidden="true">${heldSpotlightHtml}</div>`
       : "";
   return `
-    <div class="group-action-sheet-overlay${animateClass}" id="group-action-sheet-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("消息操作")}">
+    <div class="group-action-sheet-overlay${animateClass}${closingClass}" id="group-action-sheet-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("消息操作")}">
       ${spotlight}
     </div>
-    <div class="group-action-menu${animateClass}" role="menu"${heldMenuFinalPlacement ? ` style="top:${heldMenuFinalPlacement.top}px;left:${heldMenuFinalPlacement.left}px;"` : ""}>
+    <div class="group-action-menu${animateClass}${closingClass}" role="menu"${heldMenuFinalPlacement ? ` style="top:${heldMenuFinalPlacement.top}px;left:${heldMenuFinalPlacement.left}px;"` : ""}>
       <div class="group-action-sheet-title">${escapeHtml(sheet.senderName)}</div>
       ${sheet.canReply ? item("reply", ICON_REPLY, t("回复")) : ""}
       ${sheet.hasText ? item("copy", ICON_COPY, t("复制")) : ""}
@@ -8329,15 +8702,18 @@ function renderDirectActionSheet(): string {
         <span>${escapeHtml(label)}</span>
       </button>`;
   const animateClass = directMenuAnimateIn ? " animate-in" : "";
+  const closingClass = surfaceClosingKeys.has("direct-sheet")
+    ? " direct-action-sheet-closing"
+    : "";
   const spotlight =
     directSpotlightRect && directSpotlightHtml
       ? `<div class="direct-action-sheet-spotlight${animateClass}" style="left:${directSpotlightRect.left}px;top:${directSpotlightRect.top}px;width:${directSpotlightRect.width}px;height:${directSpotlightRect.height}px;" aria-hidden="true">${directSpotlightHtml}</div>`
       : "";
   return `
-    <div class="direct-action-sheet-overlay${animateClass}" id="direct-action-sheet-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("消息操作")}">
+    <div class="direct-action-sheet-overlay${animateClass}${closingClass}" id="direct-action-sheet-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("消息操作")}">
       ${spotlight}
     </div>
-    <div class="direct-action-menu${animateClass}" role="menu"${directMenuFinalPlacement ? ` style="top:${directMenuFinalPlacement.top}px;left:${directMenuFinalPlacement.left}px;"` : ""}>
+    <div class="direct-action-menu${animateClass}${closingClass}" role="menu"${directMenuFinalPlacement ? ` style="top:${directMenuFinalPlacement.top}px;left:${directMenuFinalPlacement.left}px;"` : ""}>
       <div class="group-action-sheet-title">${escapeHtml(sheet.senderName)}</div>
       ${sheet.canReply ? item("reply", ICON_REPLY, t("回复")) : ""}
       ${sheet.hasText ? item("copy", ICON_COPY, t("复制")) : ""}
@@ -8465,8 +8841,19 @@ function renderDirectTextSelectBar(): string {
  * between the images on screen. */
 function renderMediaLightbox(): string {
   const lb = mediaLightbox;
-  if (!lb || lb.items.length === 0) return "";
+  if (!lb || lb.items.length === 0) {
+    lastLightboxStepKey = null;
+    return "";
+  }
   const cur = lb.items[lb.index];
+  // Stack v0.5.46 (motion): prev/next image fades in once; snapshot
+  // re-renders of the same image do not replay it.
+  const stepKey = `${lb.index}:${cur.url}`;
+  const stepClass =
+    lastLightboxStepKey !== null && lastLightboxStepKey !== stepKey
+      ? " lb-img-in"
+      : "";
+  lastLightboxStepKey = stepKey;
   // Stack v0.5.27 (V4): Unduh/Bagikan live in a footer row below the
   // nav buttons — never over the image. Usable when the image has a
   // cache file, or when it can be materialized from its group message;
@@ -8475,13 +8862,13 @@ function renderMediaLightbox(): string {
     cur.cacheFile !== null ||
     (cur.groupId !== null && cur.msgId !== null && cur.mediaIndex !== null);
   return `
-    <div class="media-lightbox-overlay" id="media-lightbox-overlay" role="dialog" aria-modal="true">
+    <div class="media-lightbox-overlay${surfaceMotionClass("lightbox")}" id="media-lightbox-overlay" role="dialog" aria-modal="true">
       <div class="media-lightbox-top">
         <span class="media-lightbox-count">${lb.index + 1} / ${lb.items.length}</span>
         <button class="media-lightbox-close" id="media-lightbox-close-btn" type="button" aria-label="${tHtml("关闭")}">×</button>
       </div>
       <div class="media-lightbox-stage ${lb.zoomed ? "is-zoomed" : ""}" id="media-lightbox-stage">
-        <img class="media-lightbox-img" src="${escapeHtml(cur.url)}" alt="${escapeHtml(cur.name)}" />
+        <img class="media-lightbox-img${stepClass}" src="${escapeHtml(cur.url)}" alt="${escapeHtml(cur.name)}"${lb.zoomed && lb.zoomOrigin ? ` style="transform-origin:${lb.zoomOrigin.x}% ${lb.zoomOrigin.y}%"` : ""} />
       </div>
       <div class="media-lightbox-caption">${escapeHtml(cur.name)}</div>
       <div class="media-lightbox-nav">
@@ -8502,7 +8889,7 @@ function renderVideoFullscreenOverlay(): string {
   const vf = videoFullscreen;
   if (!vf) return "";
   return `
-    <div class="media-video-fullscreen-overlay" id="media-video-fullscreen-overlay" role="dialog" aria-modal="true">
+    <div class="media-video-fullscreen-overlay${surfaceMotionClass("video")}" id="media-video-fullscreen-overlay" role="dialog" aria-modal="true">
       <div class="media-video-fullscreen-top">
         <span class="media-video-fullscreen-name">${escapeHtml(vf.name)}</span>
         <button class="media-lightbox-close" id="media-video-fullscreen-close-btn" type="button" aria-label="${tHtml("关闭")}">×</button>
@@ -10658,8 +11045,8 @@ function renderMobileQuickMenu(state: ManagerSnapshot): string {
   if (!mobileQuickMenuOpen) return "";
   const enabledProviders = state.providers.filter((p) => p.enabled);
   return `
-    <div id="mobile-quick-backdrop" class="mobile-quick-backdrop"></div>
-    <div class="mobile-quick-menu" role="menu">
+    <div id="mobile-quick-backdrop" class="mobile-quick-backdrop${surfaceMotionClass("quick-menu")}"></div>
+    <div class="mobile-quick-menu${surfaceMotionClass("quick-menu")}" role="menu">
       <button class="mobile-quick-item" data-quick-action="create-group" type="button">${ICON_GROUP}<span>${tHtml("发起群聊")}</span></button>
       ${enabledProviders
         .map(
@@ -11405,7 +11792,7 @@ function renderDownloadToast(): string {
       ? t("下载完成：{0}", downloadToast.filename)
       : t("下载失败：{0}{1}", downloadToast.filename, downloadToast.error ? `（${downloadToast.error}）` : "");
   return `
-    <div id="download-toast" class="download-toast ${isFail ? "error" : isDone ? "success" : ""}" role="status" aria-live="polite">
+    <div id="download-toast" class="download-toast ${isFail ? "error" : isDone ? "success" : ""}${surfaceMotionClass("download-toast")}" role="status" aria-live="polite">
       <span class="download-toast-text" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
       ${isDone ? `<button id="download-reveal-btn" class="download-toast-action" data-download-id="${downloadToast.id}" type="button">${tHtml("在文件夹中显示")}</button>` : ""}
       <button id="download-close-btn" class="download-toast-close" type="button" aria-label="${tHtml("关闭下载提示")}">✕</button>
@@ -11650,6 +12037,13 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
   );
 
   const isMobile = isMobilePlatform(state.platform);
+  // Stack v0.5.46 (motion): direct bubble entrance, same seen-id
+  // gating as group bubbles — first paint of a chat seeds history.
+  const directMsgsSeeded = seenDirectChatKey === draftKey;
+  if (!directMsgsSeeded) {
+    seenDirectChatKey = draftKey;
+    allMessages.forEach((m) => seenDirectMsgIds.add(m.id));
+  }
   let prevDirectMsgMs: number | null = null;
   const msgsHtml =
     allMessages.length === 0
@@ -11668,6 +12062,9 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
         `
         : messages
             .map((msg) => {
+              const isNewDirectMsg =
+                directMsgsSeeded && !seenDirectMsgIds.has(msg.id);
+              seenDirectMsgIds.add(msg.id);
               const showTimeDivider = shouldShowChatTimeDivider(prevDirectMsgMs, msg.createdAtMs);
               prevDirectMsgMs = msg.createdAtMs;
               const timeDividerHtml = showTimeDivider
@@ -11717,7 +12114,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                     : msg.content;
                 return `
                   ${timeDividerHtml}
-                  <div class="group-msg user" data-msg-id="${escapeHtml(msg.id)}" data-direct-chat-key="${escapeHtml(draftKey)}">
+                  <div class="group-msg user${isNewDirectMsg ? " is-new" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-direct-chat-key="${escapeHtml(draftKey)}">
                     <div class="group-msg-user-col">
                       <div class="group-bubble user">
                         ${userMediaHtml}
@@ -11749,13 +12146,13 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               const mediaHtml = renderGroupMessageMedia(msg.media ?? [], msg.id);
               const bodyContent =
                 msg.content.trim() || mediaHtml
-                  ? `${msg.content.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, [])}</div>` : ""}${mediaHtml}`
+                  ? `${msg.content.trim() ? `<div class="group-msg-text md-rendered${streamInClass(msg)}">${renderMessageTextWithMentions(msg.content, [])}</div>` : ""}${mediaHtml}`
                   : msg.status === "sending"
-                    ? `<div class="group-msg-pending">${tHtml("已建立连接，正在思考…")}</div>`
+                    ? `<div class="group-msg-pending">${tHtml("已建立连接，正在思考…")}${thinkingDotsHtml()}</div>`
                     : msg.status === "streaming"
-                      ? `<div class="group-msg-pending">${escapeHtml(t("{0} 正在输入…", cfg.displayName))}</div>`
+                      ? `<div class="group-msg-pending">${escapeHtml(t("{0} 正在输入…", cfg.displayName))}${thinkingDotsHtml()}</div>`
                       : msg.status === "conn_down"
-                        ? `<div class="group-msg-pending">${tHtml("koneksi putus, mencoba lagi…")}</div>`
+                        ? `<div class="group-msg-pending">${tHtml("koneksi putus, mencoba lagi…")}${thinkingDotsHtml()}</div>`
                         : "";
               const approvalHtml =
                 msg.status === "waiting_approval" && msg.pendingApproval
@@ -11809,7 +12206,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                 .join("");
               return `
                 ${timeDividerHtml}
-                <div class="group-msg assistant" data-msg-id="${escapeHtml(msg.id)}" data-direct-chat-key="${escapeHtml(draftKey)}">
+                <div class="group-msg assistant${isNewDirectMsg ? " is-new" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-direct-chat-key="${escapeHtml(draftKey)}">
                   <div class="group-msg-avatar">${cfg.avatarHtml}</div>
                   <div class="group-msg-main">
                     ${metaParts ? `<div class="group-msg-meta">${metaParts}</div>` : ""}
@@ -11835,7 +12232,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
   // when the text was cut to the backend cap (B2).
   const attachRowHtml =
     attached.length > 0
-      ? `<div class="direct-attach-row">${attached
+      ? `<div class="direct-attach-row${surfaceMotionClass("attach-row")}">${attached
           .map(
             (f, idx) =>
               `<span class="direct-attach-chip">${f.previewDataUrl ? `<img class="direct-attach-thumb" src="${escapeHtml(f.previewDataUrl)}" alt="" />` : ""}<span class="direct-attach-name">${escapeHtml(f.name)}</span><span class="direct-attach-size">${escapeHtml(formatBytes(f.size))}</span>${f.truncated ? `<span class="direct-attach-truncated">${escapeHtml(t("Truncated to fit {0} characters", DIRECT_TEXT_ATTACHMENT_CHAR_CAP.toLocaleString(getLanguage())))}</span>` : ""}<button class="direct-attach-remove" data-remove-attach-idx="${idx}" type="button" aria-label="${tHtml("移除附件")}">×</button></span>`
@@ -11905,7 +12302,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
   // clipped the old popover. Always openable, empty state included.
   const topicsSheetHtml = directTopicsSheetOpen
     ? `
-      <div class="direct-topics-sheet-overlay" id="direct-topics-sheet-overlay">
+      <div class="direct-topics-sheet-overlay${surfaceMotionClass("topics-sheet")}" id="direct-topics-sheet-overlay">
         <div class="direct-topics-sheet" role="dialog" aria-modal="true" aria-label="${escapeHtml(t("Chat sessions"))}">
           <div class="group-mode-sheet-grabber" aria-hidden="true"></div>
           <div class="direct-topics-sheet-head">
@@ -11951,7 +12348,8 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
   // same decision as the group header); desktop keeps export inline.
   const headerMenuHtml = directHeaderMenuOpen
     ? `
-      <div class="direct-header-menu" role="menu">
+      <div class="header-menu-scrim is-open${surfaceMotionClass("direct-menu")}" id="direct-header-menu-scrim"></div>
+      <div class="direct-header-menu${surfaceMotionClass("direct-menu")}" role="menu">
         <button id="direct-topics-toggle-btn" class="direct-header-menu-item" type="button">
           <span class="direct-header-menu-label">${ICON_HISTORY} ${escapeHtml(t("Chat sessions"))}</span>
           <span class="direct-header-menu-value">${archivedTopics.length}</span>
@@ -12054,7 +12452,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           // Stack v0.5.45 (B6-long-press): reply-quote preview above
           // the composer (WA/Telegram pattern, group preview classes).
           directReplyTo[draftKey]
-            ? `<div class="group-reply-preview">
+            ? `<div class="group-reply-preview${surfaceMotionClass("reply-preview")}">
               <span class="group-reply-preview-text">${escapeHtml(t("回复 {0}").replace("{0}", directReplyTo[draftKey].senderName))}: ${escapeHtml(directReplyTo[draftKey].snippet)}</span>
               <button id="direct-reply-cancel-btn" class="group-reply-cancel-btn" type="button" aria-label="${tHtml("取消回复")}">✕</button>
             </div>`
@@ -14204,7 +14602,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   const groupFiles = groupStagedFiles[activeGroup.id] ?? [];
   const groupAttachRowHtml =
     groupFiles.length > 0
-      ? `<div class="direct-attach-row">${groupFiles
+      ? `<div class="direct-attach-row${surfaceMotionClass("attach-row")}">${groupFiles
           .map(
             (f, idx) => `
         <span class="direct-attach-chip ${f.status === "staging" ? "staging" : ""} ${f.status === "error" ? "attach-error" : ""}"${f.status === "error" && f.errorDetail ? ` title="${escapeHtml(f.errorDetail)}"` : ""}>
@@ -14569,15 +14967,15 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 : t("{0} 正在输入…", senderDisplayName);
             const bodyContent =
               msg.content.trim() || mediaHtml
-                ? `${msg.content.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>` : ""}${mediaHtml}`
+                ? `${msg.content.trim() ? `<div class="group-msg-text md-rendered${streamInClass(msg)}">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>` : ""}${mediaHtml}`
                 : msg.status === "queued"
-                  ? `<div class="group-msg-pending">${tHtml("正在协调成员次序，稍后接入发言…")}</div>`
+                  ? `<div class="group-msg-pending">${tHtml("正在协调成员次序，稍后接入发言…")}${thinkingDotsHtml()}</div>`
                   : msg.status === "sending"
-                    ? `<div class="group-msg-pending">${tHtml("已收到问题，正在组织思路…")}</div>`
+                    ? `<div class="group-msg-pending">${tHtml("已收到问题，正在组织思路…")}${thinkingDotsHtml()}</div>`
                     : msg.status === "streaming"
-                      ? `<div class="group-msg-pending">${escapeHtml(typingText)}</div>`
+                      ? `<div class="group-msg-pending">${escapeHtml(typingText)}${thinkingDotsHtml()}</div>`
                       : msg.status === "conn_down"
-                        ? `<div class="group-msg-pending">${tHtml("koneksi putus, mencoba lagi…")}</div>`
+                        ? `<div class="group-msg-pending">${tHtml("koneksi putus, mencoba lagi…")}${thinkingDotsHtml()}</div>`
                         : "";
 
             const canSyncReply = Boolean(
@@ -14932,7 +15330,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
            opens the tools drawer below.
            Stack v0.5.30 (D10): always rendered — .is-closed hides it, so
            open/close needs no #app rebuild (see setMobileHeaderMenuOpen). -->
-      <div class="wx-mob-header-menu ${mobileGroupHeaderMenuOpen ? "is-open" : "is-closed"}">
+      <div class="header-menu-scrim ${mobileGroupHeaderMenuOpen ? "is-open" : "is-closed"}${surfaceMotionClass("group-menu")}" id="group-header-menu-scrim"></div>
+      <div class="wx-mob-header-menu ${mobileGroupHeaderMenuOpen ? "is-open" : "is-closed"}${surfaceMotionClass("group-menu")}">
         <button id="wx-mob-menu-mode-btn" class="wx-mob-header-menu-item" type="button">
           <span class="wx-mob-header-menu-label">${tHtml("对话模式")}</span>
           <span class="wx-mob-header-menu-value">${escapeHtml(headerModeLabel)}</span>
@@ -15112,7 +15511,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         `
         }
         ${replyTo
-          ? `<div class="group-reply-preview">
+          ? `<div class="group-reply-preview${surfaceMotionClass("reply-preview")}">
               <span class="group-reply-preview-text">${escapeHtml(t("回复 {0}").replace("{0}", replyTo.senderName))}: ${escapeHtml(replyTo.snippet)}</span>
               <button id="group-reply-cancel-btn" class="group-reply-cancel-btn" type="button" aria-label="${tHtml("取消回复")}">✕</button>
             </div>`
@@ -15262,6 +15661,28 @@ function render(): void {
     logDiag(`[muse-sheet-action] render while sheet open msgId=${groupActionSheet.msgId} t=${Date.now()}`);
   }
   saveChatMessageScrollPositions();
+  // Stack v0.5.46 (motion): gate every floating surface's entrance on
+  // its closed -> open transition (toast identity change included)
+  // and cancel exits whose surface was forced closed/replaced.
+  syncSurfaceMotion({
+    lightbox: mediaLightbox ? "open" : null,
+    video: videoFullscreen ? "open" : null,
+    "file-preview": filePreview ? "open" : null,
+    "direct-menu": directHeaderMenuOpen ? "open" : null,
+    "group-menu": mobileGroupHeaderMenuOpen ? "open" : null,
+    "topics-sheet": directTopicsSheetOpen ? "open" : null,
+    "quick-menu": mobileQuickMenuOpen ? "open" : null,
+    "notice-toast": snapshot.notice?.trim() || null,
+    "download-toast": downloadToast
+      ? `${downloadToast.id}:${downloadToast.status}`
+      : null,
+    modal: modal.kind !== "none" ? modal.kind : null,
+    drawer: desktopDrawerOpen ? "open" : null,
+    "group-sheet": groupActionSheet ? "open" : null,
+    "direct-sheet": directActionSheet ? "open" : null,
+    "reply-preview": replyPreviewIdentity(),
+    "attach-row": attachRowIdentity(),
+  });
   // Stack v0.5.25 (F10): was a drawer open before this render? render()
   // rebuilds #app wholesale, so a drawer entrance animation must only
   // play on the closed -> open transition, not on every snapshot update
@@ -15421,6 +15842,22 @@ function render(): void {
   if (detailDrawerEl && !detailDrawerWasOpen) detailDrawerEl.classList.add("animate-in");
   const cueDrawerEl = document.querySelector(".cue-direct-drawer");
   if (cueDrawerEl && !cueDrawerWasOpen) cueDrawerEl.classList.add("animate-in");
+  // Stack v0.5.46 (motion): screen transition armed only by a user
+  // navigation action (tab/open/back), consumed by this render.
+  if (pendingScreenMotion) {
+    const screenEl =
+      document.querySelector<HTMLElement>(".mobile-im-body") ??
+      document.querySelector<HTMLElement>(
+        ".group-chat-stage:not(.cue-direct-stage)"
+      ) ??
+      document.querySelector<HTMLElement>(".wx-stage");
+    screenEl?.classList.add(
+      pendingScreenMotion === "forward"
+        ? "screen-motion-forward"
+        : "screen-motion-back"
+    );
+    pendingScreenMotion = null;
+  }
 
   bindEvents(snapshot, provider);
   if (accountInputSelection) {
@@ -15465,6 +15902,8 @@ function render(): void {
   heldMenuAnimateIn = false;
   directMenuAnimateIn = false;
   shouldAnimateModal = false;
+  // Stack v0.5.46 (motion): entrance flags consumed by this render.
+  surfaceAnimateInKeys.clear();
   if (
     activeQuotaHoverKey &&
     snapshot &&
@@ -15627,6 +16066,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", () => {
       const next = btn.dataset.mobileTab as MobileTab | undefined;
       if (!next || mobileTab === next) return;
+      const tabOrder: MobileTab[] = ["messages", "contacts", "me"];
+      armScreenMotion(
+        tabOrder.indexOf(next) > tabOrder.indexOf(mobileTab)
+          ? "forward"
+          : "back"
+      );
       mobileTab = next;
       mobileQuickMenuOpen = false;
       mobileGroupToolsOpen = false;
@@ -15653,13 +16098,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#mobile-quick-menu-btn")?.addEventListener("click", (ev) => {
     ev.stopPropagation();
-    mobileQuickMenuOpen = !mobileQuickMenuOpen;
-    rerenderPreservingScroll();
+    if (mobileQuickMenuOpen) {
+      closeQuickMenuAnimated();
+    } else {
+      cancelSurfaceClose("quick-menu");
+      mobileQuickMenuOpen = true;
+      rerenderPreservingScroll();
+    }
   });
 
   document.querySelector("#mobile-quick-backdrop")?.addEventListener("click", () => {
-    mobileQuickMenuOpen = false;
-    rerenderPreservingScroll();
+    closeQuickMenuAnimated();
   });
 
   document.querySelectorAll<HTMLElement>("[data-quick-add-provider]").forEach((btn) => {
@@ -15719,7 +16168,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         cancelAnimationFrame(ptrRafId);
         ptrRafId = 0;
       }
+      // Stack v0.5.46 (motion): no height transition while pulling
+      // (the indicator sticks to the finger); the transition exists
+      // only for this snap-back.
+      ptrIndicatorEl.classList.add("ptr-snap");
       ptrIndicatorEl.style.height = "";
+      window.setTimeout(() => ptrIndicatorEl.classList.remove("ptr-snap"), 200);
       ptrIndicatorEl.classList.remove("ready");
       ptrIndicatorEl.querySelector("span:last-child")?.replaceChildren(t("继续下拉刷新"));
     };
@@ -15748,6 +16202,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           ptrStartY = e.changedTouches[0].clientY;
           ptrPulling = true;
           ptrDist = 0;
+          ptrIndicatorEl.classList.remove("ptr-snap");
         }
       },
       { passive: true }
@@ -16359,6 +16814,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     mobileGroupHeaderMenuOpen = false;
     mobileMembersExpanded = false;
     mobileGroupListOpen = true;
+    armScreenMotion("back");
     render();
   });
 
@@ -16423,6 +16879,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
    * scrim edge tap in the document click handler) is how it closes. */
   document.querySelector("#wx-mob-group-tools-close-btn")?.addEventListener("click", () => {
     mobileGroupToolsOpen = false;
+    armScreenMotion("back");
     rerenderPreservingScroll();
   });
 
@@ -16464,6 +16921,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     mobileGroupHeaderMenuOpen = false;
     mobileMembersExpanded = false;
     mobileGroupToolsOpen = true;
+    armScreenMotion("forward");
     rerenderPreservingScroll();
   });
 
@@ -16692,7 +17150,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const resetSlide = (animate: boolean) => {
       col.classList.remove("swiping");
       if (animate) {
-        col.style.transition = "transform 0.2s ease-out";
+        col.style.transition = "transform 200ms cubic-bezier(0.25, 1.25, 0.4, 1)";
         setSlide(0);
         window.setTimeout(() => {
           col.style.transition = "";
@@ -16869,6 +17327,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     let lpTimer: ReturnType<typeof setTimeout> | null = null;
     let lpFired = false;
     const openSheet = () => {
+      // Stack v0.5.46 (motion): press feedback ends before the clone
+      // is captured/measured, so the spotlight geometry is untouched.
+      row.classList.remove("lp-pressing");
       // Stack v0.5.42 (L1b-clone): re-entry guard — one long-press
       // fires openSheet TWICE on Android (the 500 ms timer AND the
       // contextmenu event), and the second open re-cloned the row
@@ -17024,6 +17485,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         // Stack v0.5.41 (S1): no long-press sheet on the bubble being
         // text-selected — the user is dragging the native handles.
         if (textSelectMode?.msgId === msgId) return;
+        row.classList.add("lp-pressing");
         if (lpTimer !== null) window.clearTimeout(lpTimer);
         lpTimer = window.setTimeout(() => {
           lpFired = true;
@@ -17033,6 +17495,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       { passive: true }
     );
     const cancelLp = () => {
+      row.classList.remove("lp-pressing");
       if (lpTimer !== null) {
         window.clearTimeout(lpTimer);
         lpTimer = null;
@@ -17062,7 +17525,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   // Stack v0.5.45 (B6-long-press): DIRECT row gestures — long-press
-  // opens the slim direct sheet, swipe-left arms reply-quote
+  // opens the slim direct sheet, swipe-right arms reply-quote
   // (WA/Telegram). Separate from the group bindings above; group
   // rows never carry data-direct-chat-key. Vertical scroll wins
   // unless horizontal intent is clear (|dx| > |dy| past 10 px);
@@ -17095,13 +17558,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     };
     const setSlide = (px: number) => {
       if (col) col.style.transform = px ? `translateX(${px}px)` : "";
-      if (hintEl) hintEl.style.opacity = px < -4 ? String(Math.min(1, -px / 56)) : "0";
+      if (hintEl) hintEl.style.opacity = px > 4 ? String(Math.min(1, px / 56)) : "0";
     };
     const resetSlide = (animate: boolean) => {
       if (col) {
         col.classList.remove("direct-swiping");
         if (animate) {
-          col.style.transition = "transform 0.2s ease-out";
+          col.style.transition = "transform 200ms cubic-bezier(0.25, 1.25, 0.4, 1)";
           setSlide(0);
           window.setTimeout(() => {
             col.style.transition = "";
@@ -17116,6 +17579,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       lastDx = 0;
     };
     const openDirectSheet = () => {
+      row.classList.remove("lp-pressing");
       if (directActionSheet && directActionSheet.msgId === msgId) return;
       const msg = findDirectMessage(chatKey, msgId);
       if (!msg) return;
@@ -17197,6 +17661,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (col) col.style.transition = "";
         ensureHint();
         if (directTextSelectMode?.msgId === msgId) return;
+        row.classList.add("lp-pressing");
         if (lpTimer !== null) window.clearTimeout(lpTimer);
         lpTimer = window.setTimeout(() => {
           lpFired = true;
@@ -17215,10 +17680,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (lpTimer !== null && (Math.abs(dx) > 6 || Math.abs(dy) > 6)) {
           window.clearTimeout(lpTimer);
           lpTimer = null;
+          row.classList.remove("lp-pressing");
         }
         if (directTextSelectMode?.msgId === msgId) return;
         if (!swiping) {
-          if (dx < -10 && Math.abs(dx) > Math.abs(dy)) {
+          if (dx > 10 && Math.abs(dx) > Math.abs(dy)) {
             // A horizontally scrollable code/table block keeps its
             // own scroll — swipe-reply does not hijack it.
             const scroller = (e.target as HTMLElement | null)?.closest?.("pre, table") as HTMLElement | null;
@@ -17229,7 +17695,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             return;
           }
         }
-        if (dx >= 0) {
+        if (dx <= 0) {
           setSlide(0);
           lastDx = 0;
           return;
@@ -17241,6 +17707,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       { passive: false }
     );
     const finishTouch = (e: TouchEvent) => {
+      row.classList.remove("lp-pressing");
       if (lpTimer !== null) {
         window.clearTimeout(lpTimer);
         lpTimer = null;
@@ -17262,6 +17729,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     };
     bubble.addEventListener("touchend", finishTouch);
     bubble.addEventListener("touchcancel", () => {
+      row.classList.remove("lp-pressing");
       if (lpTimer !== null) {
         window.clearTimeout(lpTimer);
         lpTimer = null;
@@ -17376,9 +17844,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   // immediately calls onCustomViewHidden), so the old requestVideoFullscreen
   // silently fell back to play(). Close via × / overlay tap / back button.
   const closeVideoFullscreen = (): void => {
-    if (!videoFullscreen) return;
-    videoFullscreen = null;
-    render();
+    closeVideoFullscreenAnimated();
   };
   document.querySelector("#media-video-fullscreen-close-btn")?.addEventListener("click", closeVideoFullscreen);
   document.querySelector("#media-video-fullscreen-overlay")?.addEventListener("click", (e) => {
@@ -17501,6 +17967,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           return;
         }
         clicked.url = resolvedClicked ?? clicked.url;
+        cancelSurfaceClose("lightbox");
         mediaLightbox = { items, index, zoomed: false };
         render();
         // Resolve the rest in the background so ‹ › / swipe show the
@@ -17532,13 +17999,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
   document.querySelector("#media-lightbox-close-btn")?.addEventListener("click", () => {
-    mediaLightbox = null;
-    render();
+    closeLightboxAnimated();
   });
   document.querySelector("#media-lightbox-overlay")?.addEventListener("click", (e) => {
     if ((e.target as HTMLElement).id === "media-lightbox-overlay") {
-      mediaLightbox = null;
-      render();
+      closeLightboxAnimated();
     }
   });
   const stepLightbox = (d: number): void => {
@@ -17715,9 +18180,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       { passive: true }
     );
     // Tap toggles zoom; a swipe never toggles it (see lbSwiped above).
-    lbStage.addEventListener("click", () => {
+    // Stack v0.5.46 (motion): zoom is a transform scale around the tap
+    // point (focal origin), transitioned in CSS.
+    lbStage.addEventListener("click", (e) => {
       if (!mediaLightbox || lbSwiped) return;
-      mediaLightbox = { ...mediaLightbox, zoomed: !mediaLightbox.zoomed };
+      const rect = lbStage.getBoundingClientRect();
+      const zoomOrigin = {
+        x: rect.width ? ((e.clientX - rect.left) / rect.width) * 100 : 50,
+        y: rect.height ? ((e.clientY - rect.top) / rect.height) * 100 : 50,
+      };
+      mediaLightbox = {
+        ...mediaLightbox,
+        zoomed: !mediaLightbox.zoomed,
+        zoomOrigin,
+      };
       render();
     });
   }
@@ -17995,8 +18471,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", () => {
       const id = (btn as HTMLElement).dataset.expandReviewMsg;
       if (id) {
+        const fromPx =
+          (btn as HTMLElement).closest(".group-msg")?.getBoundingClientRect()
+            .height ?? 0;
         expandedReviewMsgIds.add(id);
         rerenderPreservingScroll();
+        animateExpandHeight(
+          document.querySelector<HTMLElement>(
+            `.group-msg[data-msg-id="${CSS.escape(id)}"]`
+          ),
+          fromPx
+        );
       }
     });
   });
@@ -18004,8 +18489,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", () => {
       const id = (btn as HTMLElement).dataset.collapseReviewMsg;
       if (id) {
+        const fromPx =
+          (btn as HTMLElement).closest(".group-msg")?.getBoundingClientRect()
+            .height ?? 0;
         expandedReviewMsgIds.delete(id);
         rerenderPreservingScroll();
+        animateExpandHeight(
+          document.querySelector<HTMLElement>(
+            `.group-msg[data-msg-id="${CSS.escape(id)}"]`
+          ),
+          fromPx
+        );
       }
     });
   });
@@ -18016,9 +18510,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", () => {
       const key = btn.dataset.mediaCollapse;
       if (!key) return;
+      const fromPx =
+        btn.closest(".group-media-collapse")?.getBoundingClientRect()
+          .height ?? 0;
       if (expandedMediaGroups.has(key)) expandedMediaGroups.delete(key);
       else expandedMediaGroups.add(key);
       rerenderPreservingScroll();
+      animateExpandHeight(
+        document
+          .querySelector<HTMLElement>(
+            `[data-media-collapse="${CSS.escape(key)}"]`
+          )
+          ?.closest<HTMLElement>(".group-media-collapse") ?? null,
+        fromPx
+      );
     });
   });
   // Stack v0.5.31 (E4): expand/collapse an image grid with 5+ images
@@ -18027,9 +18532,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", () => {
       const key = btn.dataset.mediaGridExpand;
       if (!key) return;
+      const fromPx =
+        btn.closest(".group-media-img-grid")?.getBoundingClientRect()
+          .height ?? 0;
       if (expandedImageGrids.has(key)) expandedImageGrids.delete(key);
       else expandedImageGrids.add(key);
       rerenderPreservingScroll();
+      animateExpandHeight(
+        document
+          .querySelector<HTMLElement>(
+            `[data-media-grid-expand="${CSS.escape(key)}"]`
+          )
+          ?.closest<HTMLElement>(".group-media-img-grid") ?? null,
+        fromPx
+      );
     });
   });
   const toggleReviewStages = () => {
@@ -21279,10 +21795,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       directTopicsError = "";
       try {
         await fn();
-        if (closeSheetOnSuccess) {
-          directTopicsSheetOpen = false;
-          directTopicRenameId = null;
-          directTopicDeleteConfirmId = null;
+        if (closeSheetOnSuccess && directTopicsSheetOpen) {
+          // Exit slide-down; the finally rerender shows .is-closing.
+          beginSurfaceClose("topics-sheet", () => {
+            directTopicsSheetOpen = false;
+            directTopicRenameId = null;
+            directTopicDeleteConfirmId = null;
+          });
         }
       } catch (err) {
         directTopicsError = String(err);
@@ -21313,8 +21832,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     };
     document.querySelector("#direct-header-menu-btn")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      directHeaderMenuOpen = !directHeaderMenuOpen;
-      rerenderPreservingScroll();
+      if (directHeaderMenuOpen) {
+        closeDirectHeaderMenuAnimated();
+      } else {
+        cancelSurfaceClose("direct-menu");
+        directHeaderMenuOpen = true;
+        rerenderPreservingScroll();
+      }
     });
     document.querySelector("#direct-topics-toggle-btn")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
@@ -21325,6 +21849,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         `[direct-topics] open provider=${activeDirectPid} archived=${chat?.archivedTopics?.length ?? 0} activeMsgs=${chat?.messages.length ?? 0}`
       );
       directHeaderMenuOpen = false;
+      cancelSurfaceClose("topics-sheet");
       directTopicsSheetOpen = true;
       directTopicsError = "";
       directTopicRenameId = null;
@@ -21336,11 +21861,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
     document.querySelector("#direct-topics-close-btn")?.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      directTopicsSheetOpen = false;
-      directTopicRenameId = null;
-      directTopicDeleteConfirmId = null;
-      directTopicsError = "";
-      rerenderPreservingScroll();
+      closeTopicsSheetAnimated();
     });
     document.querySelector("#direct-topics-new-btn")?.addEventListener("click", () => {
       startNewDirectTopic();
@@ -21492,7 +22013,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   }
 
   document.querySelector("#dismiss-notice-btn")?.addEventListener("click", () => {
-    dismissDesktopNoticeNow();
+    dismissNoticeToastAnimated();
   });
 
   const topToastEl = document.querySelector("#wx-top-toast");
@@ -21533,9 +22054,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
   document.querySelector("#download-close-btn")?.addEventListener("click", () => {
-    clearDownloadToastTimer();
-    downloadToast = null;
-    rerenderPreservingScroll();
+    closeDownloadToastAnimated();
   });
 
   document.querySelector("#check-update-btn")?.addEventListener("click", async () => {
@@ -22051,10 +22570,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const targetIdx = dir === "up" ? idx - 1 : idx + 1;
       if (targetIdx < 0 || targetIdx >= ordered.length) return;
       [ordered[idx], ordered[targetIdx]] = [ordered[targetIdx], ordered[idx]];
+      const flipBefore = captureReorderFlip("data-move-uuid");
       await callCommand("reorder_accounts", {
         providerId: provider.id,
         orderedUuids: ordered,
       });
+      playReorderFlip("data-move-uuid", flipBefore);
     });
   });
 
@@ -22072,7 +22593,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const targetIdx = dir === "up" ? idx - 1 : idx + 1;
       if (idx === -1 || targetIdx < 0 || targetIdx >= ordered.length) return;
       [ordered[idx], ordered[targetIdx]] = [ordered[targetIdx], ordered[idx]];
+      const flipBefore = captureReorderFlip("data-move-group-id");
       await callCommand("reorder_group_chats", { orderedIds: ordered });
+      playReorderFlip("data-move-group-id", flipBefore);
     });
   });
 
@@ -22088,7 +22611,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const targetIdx = dir === "up" ? idx - 1 : idx + 1;
       if (idx === -1 || targetIdx < 0 || targetIdx >= ordered.length) return;
       [ordered[idx], ordered[targetIdx]] = [ordered[targetIdx], ordered[idx]];
+      const flipBefore = captureReorderFlip("data-move-provider-id");
       await callCommand("reorder_providers", { orderedIds: ordered });
+      playReorderFlip("data-move-provider-id", flipBefore);
     });
   });
 
@@ -24033,8 +24558,7 @@ function handleAndroidBackPress(): "handled" | "exit" {
     return "handled";
   }
   if (mediaLightbox) {
-    mediaLightbox = null;
-    render();
+    closeLightboxAnimated();
     return "handled";
   }
   // Stack v0.5.45 (B10): back closes the file preview sheet (same
@@ -24045,8 +24569,7 @@ function handleAndroidBackPress(): "handled" | "exit" {
   }
   // Stack v0.5.30 (D4): back closes the video fullscreen overlay.
   if (videoFullscreen) {
-    videoFullscreen = null;
-    render();
+    closeVideoFullscreenAnimated();
     return "handled";
   }
   if (mobileGroupHeaderMenuOpen) {
@@ -24056,6 +24579,7 @@ function handleAndroidBackPress(): "handled" | "exit" {
   }
   if (mobileGroupToolsOpen) {
     mobileGroupToolsOpen = false;
+    armScreenMotion("back");
     render();
     return "handled";
   }
@@ -24070,8 +24594,7 @@ function handleAndroidBackPress(): "handled" | "exit" {
     return "handled";
   }
   if (mobileQuickMenuOpen) {
-    mobileQuickMenuOpen = false;
-    render();
+    closeQuickMenuAnimated();
     return "handled";
   }
   const inGroupStage =
@@ -24083,6 +24606,7 @@ function handleAndroidBackPress(): "handled" | "exit" {
     mobileGroupHeaderMenuOpen = false;
     mobileMembersExpanded = false;
     mobileGroupListOpen = true;
+    armScreenMotion("back");
     void callCommand("exit_group_chat").catch(() => {});
     render();
     return "handled";
@@ -24091,6 +24615,7 @@ function handleAndroidBackPress(): "handled" | "exit" {
     mobileTab = "messages";
     mobileGroupListOpen = true;
     viewMode = "groups";
+    armScreenMotion("back");
     render();
     return "handled";
   }
@@ -24330,10 +24855,10 @@ async function bootstrap(): Promise<void> {
       pctEl.textContent = formatProgressSummary(evt);
       if (evt.percent === null) {
         barEl.classList.add("indeterminate");
-        barEl.style.width = "";
+        barEl.style.transform = "";
       } else {
         barEl.classList.remove("indeterminate");
-        barEl.style.width = `${Math.max(0, Math.min(100, evt.percent))}%`;
+        barEl.style.transform = `scaleX(${Math.max(0, Math.min(100, evt.percent)) / 100})`;
       }
       return;
     }
@@ -24432,18 +24957,13 @@ async function bootstrap(): Promise<void> {
         !target.closest(".direct-header-menu") &&
         !target.closest("#direct-header-menu-btn")
       ) {
-        directHeaderMenuOpen = false;
-        rerenderPreservingScroll();
+        closeDirectHeaderMenuAnimated();
       }
       if (
         directTopicsSheetOpen &&
         target.id === "direct-topics-sheet-overlay"
       ) {
-        directTopicsSheetOpen = false;
-        directTopicRenameId = null;
-        directTopicDeleteConfirmId = null;
-        directTopicsError = "";
-        rerenderPreservingScroll();
+        closeTopicsSheetAnimated();
       }
       return;
     }
@@ -24465,15 +24985,10 @@ async function bootstrap(): Promise<void> {
       !target.closest(".direct-header-menu") &&
       !target.closest("#direct-header-menu-btn")
     ) {
-      directHeaderMenuOpen = false;
-      rerenderPreservingScroll();
+      closeDirectHeaderMenuAnimated();
     }
     if (directTopicsSheetOpen && target.id === "direct-topics-sheet-overlay") {
-      directTopicsSheetOpen = false;
-      directTopicRenameId = null;
-      directTopicDeleteConfirmId = null;
-      directTopicsError = "";
-      rerenderPreservingScroll();
+      closeTopicsSheetAnimated();
     }
   });
 
