@@ -4651,6 +4651,30 @@ struct ReviewRoundLive {
   next_idx: usize,
 }
 
+/// Stack v0.5.42 (item 5, Relay-retry): the minimal persisted state
+/// of one live Relay chain, so a manual Retry of a failed hop can
+/// resume the chain instead of ending in silence. In-memory only,
+/// per app session — a restart already kills the chain task itself,
+/// so nothing new is lost. Keyed by (group_id, opener_msg_id) in
+/// `relay_chain_state`; `relay_hop_chain` indexes every hop message
+/// to its chain's opener. `visited` / `hop_depth` describe the hop
+/// currently in flight (visited excludes its speaker);
+/// `ordinary_backstop_used` is item 6's one-backstop flag;
+/// `auto_pick` is the chain's auto-pick flag (only the first chain
+/// of a round gets it).
+#[derive(Debug, Clone)]
+struct RelayChainState {
+  visited: Vec<AccountKey>,
+  hop_depth: u8,
+  moderator_hops_used: u8,
+  frozen_leader: Option<AccountKey>,
+  frozen_mode: Option<GroupWorkflowMode>,
+  relay_gen: u64,
+  user_msg_id: String,
+  ordinary_backstop_used: bool,
+  auto_pick: bool,
+}
+
 struct InnerState {
   store_path: PathBuf,
   app_data_dir: PathBuf,
@@ -4706,6 +4730,15 @@ struct InnerState {
   /// (`group_relay_superseded_notice` remembers the last notified value).
   group_relay_generation: HashMap<String, u64>,
   group_relay_superseded_notice: HashMap<String, u64>,
+  /// Stack v0.5.42 (item 5): persisted Relay chain state (see
+  /// RelayChainState) + hop-to-chain index, and the one-shot guard
+  /// for item 8b auto-sync: `auto_sync_seen_msgs` holds every
+  /// (group_id, msg_id) that already got an auto-sync attempt OR a
+  /// manual Sync/Retry, so a message is never auto-synced twice and
+  /// never auto-synced after the user handled it by hand.
+  relay_chain_state: HashMap<(String, String), RelayChainState>,
+  relay_hop_chain: HashMap<(String, String), String>,
+  auto_sync_seen_msgs: std::collections::HashSet<(String, String)>,
   /// Stack v0.5.16: anti-loop guards for the plan pipeline (in-memory,
   /// per app session). `plan_last_signature` maps a group to the
   /// signature of the last executed plan (+ms), so an identical plan
@@ -5268,6 +5301,121 @@ fn review_stage_timeout_secs(has_large_attachment: bool) -> u64 {
   }
 }
 
+/// Stack v0.5.42 (8a): bounds for the forwarder auto-retry inside
+/// run_group_member_turn_with_failover — at most 2 attempts total
+/// (1 auto re-dispatch), 15 s backoff between attempts. A Review
+/// re-dispatch must not start when less than 60 s of stage budget
+/// remains (the stage wrapper would abort it mid-flight).
+const FORWARD_AUTO_RETRY_MAX_ATTEMPTS: u8 = 2;
+const FORWARD_AUTO_RETRY_BACKOFF_SECS: u64 = 15;
+const FORWARD_AUTO_RETRY_MIN_REMAINING_MS: u64 = 60_000;
+
+/// Stack v0.5.42 (8a): is this stored turn error a SEND-stage
+/// failure — the prompt never reached the member — so an automatic
+/// re-dispatch of the same turn may help? Enumerated from
+/// run_group_member_turn + run_group_member_turn_with_failover:
+/// transport send errors (Noise / 502 / connection failure, incl.
+/// the API client's call failure), 429-after-A1-retry (the API
+/// member's error text keeps its HTTP 429), baseline failure, and
+/// the Cue/Xiaodou protocol-start sentinels. Pure so the harness
+/// can test the classification. Deliberately NOT matched: stage
+/// timeout (budget gone), poll timeout (reply may have landed —
+/// item 8b's territory), mobile-protocol-unsupported, DeepSeek-web
+/// disabled, token errors, chunked-upload errors (a retry cannot
+/// help — fail fast as today), and anything else (unknown errors
+/// stay manual-only).
+fn is_forward_send_stage_error(error: Option<&str>) -> bool {
+  let Some(e) = error else {
+    return false;
+  };
+  // The named send-stage sentinels: the prompt never reached the
+  // member (baseline fetch failed before the send; the Cue/Xiaodou
+  // protocol never started).
+  if e.starts_with("__STACK_ERR_MUSE_BASELINE_FAILED__")
+    || e.starts_with("__STACK_ERR_CUE_PROTOCOL_START__")
+    || e.starts_with("__STACK_ERR_XIAODOU_PROTOCOL_START__")
+  {
+    return true;
+  }
+  if e.starts_with("__STACK_ERR_STAGE_TIMEOUT__")
+    || e.starts_with("__STACK_ERR_MUSE_SIDECHAT_POLL__")
+    || e.starts_with("__STACK_ERR_MOBILE_PROTOCOL_UNSUPPORTED__")
+    || e.starts_with("__STACK_ERR_DEEPSEEK_WEB_DISABLED__")
+    || is_muse_token_error(e)
+    || is_muse_chunked_upload_error(e)
+  {
+    return false;
+  }
+  let lower = e.to_ascii_lowercase();
+  e.contains("HTTP 429")
+    || e.contains("429")
+    || e.contains("502")
+    || lower.contains("noise")
+    || lower.contains("connection failed")
+    || lower.contains("connection reset")
+    || lower.contains("connection refused")
+    || lower.contains("connection closed")
+    || lower.contains("failed to call the model api")
+    || lower.contains("failed to send")
+    || lower.contains("send failed")
+}
+
+/// Stack v0.5.42 (8a): short kind of a send-stage error for the
+/// auto-retry diag line. Only called for errors the classifier
+/// above already accepted; anything else reports "send-error".
+fn forward_send_stage_error_kind(error: &str) -> &'static str {
+  if error.contains("429") {
+    "http-429"
+  } else if error.contains("502") {
+    "http-502"
+  } else if error.starts_with("__STACK_ERR_MUSE_BASELINE_FAILED__") {
+    "baseline-failed"
+  } else if error.starts_with("__STACK_ERR_CUE_PROTOCOL_START__")
+    || error.starts_with("__STACK_ERR_XIAODOU_PROTOCOL_START__")
+  {
+    "protocol-start"
+  } else if error.to_ascii_lowercase().contains("noise") {
+    "noise-transport"
+  } else {
+    "send-error"
+  }
+}
+
+/// Stack v0.5.42 (8a): may a forwarder auto-retry START a
+/// re-dispatch given the remaining budget? None means no budget
+/// applies (Relay — a send-stage failure is fast by definition, so
+/// only the elapsed time is logged); Some(ms) is the Review stage
+/// window — at least 60 s must remain. Pure so the harness can
+/// test it.
+fn forward_auto_retry_allowed(remaining_ms: Option<u64>) -> bool {
+  match remaining_ms {
+    None => true,
+    Some(ms) => ms >= FORWARD_AUTO_RETRY_MIN_REMAINING_MS,
+  }
+}
+
+/// Stack v0.5.42 (8b): may a failed group turn for a Muse side-chat
+/// member be auto-synced — i.e. is this an error where the prompt
+/// DID reach the side chat but the reply was never collected? Only
+/// the poll-timeout sentinel and the silent-None shape (a turn that
+/// returned None without stamping a terminal state — the stale-reply
+/// watchdog reasons "…selesai tanpa hasil…"). Everything else is
+/// "prompt never sent" (send-stage transport, token, chunked
+/// upload, baseline, protocol-start, DeepSeek disabled,
+/// protocol-unsupported) and must never be auto-synced — there is
+/// no reply to poll for. Non-Muse members never auto-sync either
+/// (sync_group_message_reply rejects them). Pure so the harness
+/// can test the trigger classification.
+fn should_auto_sync_blocked(error: Option<&str>, is_muse: bool) -> bool {
+  if !is_muse {
+    return false;
+  }
+  let Some(e) = error else {
+    return false;
+  };
+  e.starts_with("__STACK_ERR_MUSE_SIDECHAT_POLL__") || e.contains("selesai tanpa hasil")
+}
+
 /// Stack v0.5.20 (B0): approval monitor sweep interval, seconds.
 /// (Was 15 s; 5 s in v0.5.20, 2 s in v0.5.24 (F6) so an approval card
 /// is caught sooner. Pure so the harness can assert it.)
@@ -5654,6 +5802,9 @@ impl SessionManager {
         group_no_summary_noticed: std::collections::HashSet::new(),
         group_relay_generation: HashMap::new(),
         group_relay_superseded_notice: HashMap::new(),
+        relay_chain_state: HashMap::new(),
+        relay_hop_chain: HashMap::new(),
+        auto_sync_seen_msgs: std::collections::HashSet::new(),
         review_last_final_draft: HashMap::new(),
         review_forwarded_staged: HashMap::new(),
         review_round_live: HashMap::new(),
@@ -24560,6 +24711,10 @@ impl SessionManager {
                     None,
                     0,
                     auto_ch.as_ref(),
+                    // Stack v0.5.42 (8a): the initial dispatch is not
+                    // a forwarder turn — no auto-retry.
+                    false,
+                    None,
                   )
                   .await;
                 // Stack v0.5.29 (F1): the turn ended with no result —
@@ -24576,6 +24731,13 @@ impl SessionManager {
                       &msg_id,
                       "turn selesai tanpa hasil — coba Retry",
                     )
+                    .await;
+                  // Stack v0.5.42 (8b): a failed initial turn whose
+                  // reply may already have landed gets one automatic
+                  // re-poll (detached — never blocks the summary
+                  // hook below).
+                  mgr
+                    .maybe_auto_sync_blocked_turn(&app_handle, &gid, &msg_id)
                     .await;
                 }
                 // Stack v0.5.9 (F-2): rotating summarizers — when the round
@@ -25448,6 +25610,7 @@ impl SessionManager {
   }
 
   #[allow(clippy::too_many_arguments)]
+  #[allow(clippy::too_many_arguments)]
   async fn run_group_member_turn_with_failover(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -25461,6 +25624,14 @@ impl SessionManager {
     attachment: Option<&GroupAttachment>,
     hop_depth: u8,
     auto_channel: Option<&ProviderId>,
+    // Stack v0.5.42 (8a): forwarder auto-retry — true ONLY for the
+    // Review stage and Relay hop call sites (the turns that carry
+    // forwarded content). `auto_retry_budget_deadline_ms` is the
+    // Review stage window's end (ms); None means no budget applies
+    // (Relay). Every other call site passes false/None and behaves
+    // exactly as before.
+    auto_retry_send: bool,
+    auto_retry_budget_deadline_ms: Option<u64>,
   ) -> Option<(AccountKey, String)> {
     // Stack v0.5.33 (R2): spawn/return trace — a turn that hung after its
     // reply landed used to leave no line naming the member.
@@ -25468,21 +25639,67 @@ impl SessionManager {
       "[muse-turn] turn start group={group_id} member={} msg_id={msg_id} hop={hop_depth}",
       member_key.uuid
     ));
-    if let Some(reply) = self
-      .run_group_member_turn(
-        app,
-        group_id,
-        member_key,
-        msg_id,
-        user_msg_id,
-        raw_user_content,
-        stage_instruction,
-        fallback_stage_instruction,
-        attachment,
-        hop_depth,
-      )
-      .await
-    {
+    // Stack v0.5.42 (8a): bounded in-place re-dispatch when the turn
+    // fails at the SEND stage (prompt never reached the member).
+    // At most 2 attempts total, 15 s backoff, same prompt + media +
+    // attachment every time. Only the first run_group_member_turn
+    // call is retried — the channel-failover below is unchanged and
+    // still runs when the re-dispatch also fails. NOTE: Review media
+    // forwarded from earlier stages is drained by the failed attempt
+    // (try_protocol_member_turn) and is NOT re-sent by the retry —
+    // the same gap manual Retry has today; the prompt, the user
+    // message's own attachments and the hop/stage attachment ride
+    // along unchanged.
+    let mut attempt: u8 = 0;
+    let mut first_reply: Option<String> = None;
+    let turn_started_ms = now_ms();
+    loop {
+      attempt += 1;
+      if let Some(reply) = self
+        .run_group_member_turn(
+          app,
+          group_id,
+          member_key,
+          msg_id,
+          user_msg_id,
+          raw_user_content,
+          stage_instruction,
+          fallback_stage_instruction,
+          attachment,
+          hop_depth,
+        )
+        .await
+      {
+        first_reply = Some(reply);
+        break;
+      }
+      if !auto_retry_send || attempt >= FORWARD_AUTO_RETRY_MAX_ATTEMPTS {
+        break;
+      }
+      let remaining_ms = auto_retry_budget_deadline_ms.map(|d| d.saturating_sub(now_ms()));
+      if !forward_auto_retry_allowed(remaining_ms) {
+        crate::diag_log::diag_log(&format!(
+          "[muse-turn] forward auto-retry skipped group={group_id} member={} msg_id={msg_id} attempt={attempt} reason=stage-budget-low",
+          member_key.uuid
+        ));
+        break;
+      }
+      let Some(stored_err) = self.stored_group_message_error(group_id, msg_id).await else {
+        break;
+      };
+      if !is_forward_send_stage_error(Some(&stored_err)) {
+        break;
+      }
+      let kind = forward_send_stage_error_kind(&stored_err);
+      crate::diag_log::diag_log(&format!(
+        "[muse-turn] forward auto-retry group={group_id} member={} msg_id={msg_id} attempt={} reason={kind} elapsed_ms={}",
+        member_key.uuid,
+        attempt + 1,
+        now_ms().saturating_sub(turn_started_ms)
+      ));
+      tokio::time::sleep(std::time::Duration::from_secs(FORWARD_AUTO_RETRY_BACKOFF_SECS)).await;
+    }
+    if let Some(reply) = first_reply {
       let mut locked = self.inner.lock().await;
       locked.group_channel_last_account.insert(
         (group_id.to_string(), member_key.provider_id.clone()),
@@ -25850,6 +26067,218 @@ impl SessionManager {
     }
   }
 
+  /// Stack v0.5.42 (item 5): rebuild the turn args for a manual
+  /// Retry of a Relay hop, with the SAME builders the chain uses
+  /// (relay_hop_context / relay_moderator_body +
+  /// relay_hop_identity_line), so the retried hop carries the full
+  /// hop context instead of the bare user question. Returns
+  /// (rebuilt_args, is_relay_hop), where rebuilt_args is
+  /// Some((raw_content, attachment, fallback)) only when the hop
+  /// context was actually rebuilt. When the message is not a
+  /// registered Relay hop — or the hop context cannot be rebuilt
+  /// (opener hop, no previous reply) — rebuilt_args is None and
+  /// the caller falls back to the old args; it logs the degraded
+  /// line for a non-opener hop, and chain resumption is never
+  /// blocked on the prompt rebuild.
+  /// The previous reply is the last stage-labelled Done assistant
+  /// reply in this round before this message (stage-labelled =
+  /// a real hop message; extra bubbles carry stage_label None, so
+  /// they never pose as the previous reply). In a branched chain
+  /// (two targets from one reply) that may be the sibling branch's
+  /// reply rather than this hop's parent — still full hop context,
+  /// never the bare question.
+  async fn build_relay_retry_turn_args(
+    &self,
+    group_id: &str,
+    msg_id: &str,
+    member_key: &AccountKey,
+    raw_user_content: &str,
+    stage_label: Option<&str>,
+    hop_depth: u8,
+  ) -> (Option<(String, Option<GroupAttachment>, Option<String>)>, bool) {
+    // (rebuilt_args, is_relay_hop): rebuilt_args is Some only when
+    // the hop context was actually rebuilt; None + is_relay_hop
+    // means "relay hop, but no rebuild possible" (opener, or no
+    // previous reply) — the caller falls back to the old args.
+    let Some((_, state)) = self.relay_chain_state_for_hop(group_id, msg_id).await else {
+      return (None, false);
+    };
+    // The opener answers the user message directly — there is no
+    // previous reply to rebuild from, and the raw user content IS
+    // its hop prompt.
+    if hop_depth == 0 {
+      return (None, true);
+    }
+    let (prompts, member_alias, provider_short, original_task, prev) = {
+      let locked = self.inner.lock().await;
+      let Some(g) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
+        return (None, true);
+      };
+      let prompts = for_language(&locked.store.settings.app_language);
+      let member_alias = Self::resolve_member_alias_locked(&locked, member_key)
+        .unwrap_or_else(|| member_key.uuid.chars().take(6).collect());
+      let provider_short = resolve_provider(&member_key.provider_id)
+        .map(|p| p.info.short_name.clone())
+        .unwrap_or_else(|| member_key.provider_id.as_str().to_string());
+      let original_task = g
+        .messages
+        .iter()
+        .find(|m| m.id == state.user_msg_id)
+        .map(|m| m.content.clone())
+        .unwrap_or_else(|| raw_user_content.to_string());
+      let msg_pos = g.messages.iter().position(|m| m.id == msg_id);
+      let prev = msg_pos.and_then(|pos| {
+        g.messages[..pos]
+          .iter()
+          .rev()
+          .find(|m| {
+            m.role == "assistant"
+              && m.status == GroupReplyStatus::Done
+              && m.stage_label.is_some()
+              && m.sender_name != "Stack"
+              && !m.content.trim().is_empty()
+          })
+          .map(|m| (m.sender_name.clone(), m.content.clone()))
+      });
+      (
+        prompts,
+        member_alias,
+        provider_short,
+        original_task,
+        prev,
+      )
+    };
+    let Some((speaker_alias, prev_reply)) = prev else {
+      return (None, true);
+    };
+    // Stack v0.5.28 (S11) pattern: a stored stage label is in the
+    // language active when the turn was created, so the moderator
+    // label is accepted in all three languages (ID/EN share
+    // "Moderator").
+    let is_moderator = stage_label.is_some_and(|l| {
+      l == prompts.stage_moderator || l == "Moderator" || l == "主持人"
+    });
+    let (body, att, fallback) = if is_moderator {
+      let member_names = {
+        let locked = self.inner.lock().await;
+        let Some(g_idx) = locked.store.group_chats.iter().position(|g| g.id == group_id) else {
+          return (None, true);
+        };
+        Self::relay_eligible_members_locked(&locked, g_idx)
+          .iter()
+          .map(|(_, alias)| format!("@{alias}"))
+          .collect::<Vec<_>>()
+      };
+      Self::relay_moderator_body(
+        prompts,
+        &member_names,
+        &original_task,
+        &speaker_alias,
+        &prev_reply,
+      )
+    } else {
+      Self::relay_hop_context(
+        prompts,
+        &original_task,
+        &speaker_alias,
+        &prev_reply,
+        "riwayat-hop.md",
+      )
+    };
+    let identity_line =
+      Self::relay_hop_identity_line(prompts.identity_fmt, &member_alias, &provider_short);
+    (
+      Some((
+        format!("{identity_line}\n\n{body}"),
+        att,
+        fallback,
+      )),
+      true,
+    )
+  }
+
+  /// Stack v0.5.42 (item 5): resume a Relay chain after a manual
+  /// Retry's turn succeeded. The chain state is looked up from the
+  /// retried message; the chain continues ONLY when all three
+  /// guards pass (relay_retry_resume_allowed): the chain was not
+  /// superseded by a newer user send, it has not advanced past the
+  /// retried hop (a backstop or a later hop already dispatched),
+  /// and the state still exists. A failed guard is silent (the
+  /// retry's reply stays an ordinary reply) with one diag line
+  /// naming the reason — never a new error.
+  async fn resume_relay_chain_after_retry(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    hop_depth: u8,
+    stage_label: Option<&str>,
+    actual_key: AccountKey,
+    reply_text: String,
+  ) {
+    let (state, current_gen, is_moderator) = {
+      let locked = self.inner.lock().await;
+      let current_gen = locked
+        .group_relay_generation
+        .get(group_id)
+        .copied()
+        .unwrap_or(0);
+      let is_moderator = stage_label.is_some_and(|l| {
+        let prompts = for_language(&locked.store.settings.app_language);
+        l == prompts.stage_moderator || l == "Moderator" || l == "主持人"
+      });
+      let state = locked
+        .relay_hop_chain
+        .get(&(group_id.to_string(), msg_id.to_string()))
+        .and_then(|opener| {
+          locked
+            .relay_chain_state
+            .get(&(group_id.to_string(), opener.clone()))
+            .cloned()
+        });
+      (state, current_gen, is_moderator)
+    };
+    let Some(state) = state else {
+      return;
+    };
+    if !Self::relay_retry_resume_allowed(
+      state.relay_gen,
+      current_gen,
+      state.hop_depth,
+      hop_depth,
+      true,
+    ) {
+      let reason = if state.relay_gen != current_gen {
+        "superseded"
+      } else {
+        "hop-advanced"
+      };
+      crate::diag_log::diag_log(&format!(
+        "[muse-relay] retry resume skipped group={group_id} msg_id={msg_id} reason={reason}"
+      ));
+      return;
+    }
+    Arc::clone(self)
+      .continue_relay_chain_after_turn(
+        app.clone(),
+        group_id.to_string(),
+        state.user_msg_id.clone(),
+        msg_id.to_string(),
+        actual_key,
+        reply_text,
+        hop_depth,
+        state.visited.clone(),
+        state.auto_pick,
+        state.moderator_hops_used,
+        is_moderator,
+        false,
+        state.frozen_leader.clone(),
+        state.frozen_mode,
+        state.relay_gen,
+      )
+      .await;
+  }
+
   pub async fn retry_group_message(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -25992,6 +26421,16 @@ impl SessionManager {
         )
       };
 
+      // Stack v0.5.42 (8b): a manual Retry marks this message as
+      // hand-handled — it is never auto-synced afterwards (same set
+      // the auto-sync one-shot claim uses).
+      {
+        let mut locked = self.inner.lock().await;
+        locked
+          .auto_sync_seen_msgs
+          .insert((group_id.clone(), msg_id.clone()));
+      }
+
       // Stack v0.5.26 (A4/B6): token pre-check BEFORE the resend. The
       // status flip above already serializes double-taps (a second tap
       // sees Queued and is rejected), so this runs exactly once per
@@ -26117,6 +26556,32 @@ impl SessionManager {
       let repoll_has_large_attachment =
         crate::protocol_muse::muse_is_large_attachment_total(user_attachments_total_bytes);
 
+      // Stack v0.5.42 (item 5): a Relay hop retry rebuilds its hop
+      // context with the chain's own builders; any other message
+      // keeps the old args (raw user content, no attachment).
+      // A hop whose context could not be rebuilt still retries
+      // with the old prompt and still resumes the chain on success
+      // — the prompt fix moves to 0.5.43 rather than blocking the
+      // resumption.
+      let (rebuilt, retry_is_relay_hop) = self
+        .build_relay_retry_turn_args(
+          &group_id,
+          &msg_id,
+          &member_key,
+          &raw_content,
+          stage_label.as_deref(),
+          hop_depth,
+        )
+        .await;
+      let retry_degraded = retry_is_relay_hop && rebuilt.is_none() && hop_depth > 0;
+      let (retry_raw_content, retry_attachment, retry_fallback) = rebuilt
+        .unwrap_or_else(|| (raw_content.clone(), None, None));
+      if retry_degraded {
+        crate::diag_log::diag_log(&format!(
+          "[muse-relay] retry hop prompt degraded group={group_id} msg_id={msg_id} (no previous reply to rebuild from)"
+        ));
+      }
+
       let mgr = Arc::clone(self);
       let app_handle = app.clone();
       let gid = group_id.clone();
@@ -26143,22 +26608,60 @@ impl SessionManager {
               &raw_content,
             )
             .await;
-          if !found {
-            let _ = mgr
+          if found {
+            // Stack v0.5.42 (item 5): the re-poll recovered the
+            // reply — resume the chain from it like a successful
+            // turn (the reply text is read back from the store).
+            if let Some(reply) = mgr.group_message_content(&gid, &mid).await {
+              mgr
+                .resume_relay_chain_after_retry(
+                  &app_handle,
+                  &gid,
+                  &mid,
+                  hop_depth,
+                  stage_label.as_deref(),
+                  member_key.clone(),
+                  reply,
+                )
+                .await;
+            }
+          } else {
+            let turn_res = mgr
               .run_group_member_turn_with_failover(
                 &app_handle,
                 &gid,
                 &member_key,
                 &mid,
                 &user_msg_id,
-                &raw_content,
+                &retry_raw_content,
                 stage_label.as_deref(),
-                None,
-                None,
+                retry_fallback.as_deref(),
+                retry_attachment.as_ref(),
                 hop_depth,
                 auto_ch.as_ref(),
+                // Stack v0.5.42 (8a): a manual Retry never
+                // auto-retries — the user is already watching.
+                false,
+                None,
               )
               .await;
+            // Stack v0.5.42 (item 5): a successful retried hop
+            // resumes the chain — the 2026-12-11 ba597421 case
+            // (retry succeeded, chain stayed silent) must not
+            // repeat.
+            if let Some((key, reply)) = turn_res {
+              mgr
+                .resume_relay_chain_after_retry(
+                  &app_handle,
+                  &gid,
+                  &mid,
+                  hop_depth,
+                  stage_label.as_deref(),
+                  key,
+                  reply,
+                )
+                .await;
+            }
           }
           // Stack v0.5.26 (B6/B7): the background Retry must not end
           // silently — if the bubble is still open (no terminal state
@@ -26176,21 +26679,41 @@ impl SessionManager {
         });
       } else {
         tauri::async_runtime::spawn(async move {
-          let _ = mgr
+          let turn_res = mgr
             .run_group_member_turn_with_failover(
               &app_handle,
               &gid,
               &member_key,
               &mid,
               &user_msg_id,
-              &raw_content,
+              &retry_raw_content,
               stage_label.as_deref(),
-              None,
-              None,
+              retry_fallback.as_deref(),
+              retry_attachment.as_ref(),
               hop_depth,
               auto_ch.as_ref(),
+              // Stack v0.5.42 (8a): a manual Retry never auto-retries
+              // — the user is already watching.
+              false,
+              None,
             )
             .await;
+          // Stack v0.5.42 (item 5): a successful retried hop
+          // resumes the chain — the 2026-12-11 ba597421 case
+          // (retry succeeded, chain stayed silent) must not repeat.
+          if let Some((key, reply)) = turn_res {
+            mgr
+              .resume_relay_chain_after_retry(
+                &app_handle,
+                &gid,
+                &mid,
+                hop_depth,
+                stage_label.as_deref(),
+                key,
+                reply,
+              )
+              .await;
+          }
           // Stack v0.5.26 (B6/B7): same watchdog as the re-poll arm —
           // a background Retry that ends without a terminal state must
           // not leave the bubble Queued forever.
@@ -26393,6 +26916,15 @@ impl SessionManager {
     group_id: String,
     msg_id: String,
   ) -> Result<ManagerSnapshot, String> {
+    // Stack v0.5.42 (8b): a manual Sync marks this message as
+    // hand-handled — it is never auto-synced afterwards (same set
+    // the auto-sync one-shot claim uses).
+    {
+      let mut locked = self.inner.lock().await;
+      locked
+        .auto_sync_seen_msgs
+        .insert((group_id.clone(), msg_id.clone()));
+    }
     #[cfg(not(desktop))]
     {
       // Stack v0.5.12 (P1-4): on mobile there is no webview to scrape —
@@ -33799,6 +34331,110 @@ impl SessionManager {
     current != captured
   }
 
+  /// Stack v0.5.42 (item 5): may a manual Retry resume the chain
+  /// after its hop succeeded? All three guards must hold: (a) the
+  /// persisted chain's relay_gen still equals the group's current
+  /// generation (a newer user send supersedes the chain); (b) the
+  /// chain has not advanced past the retried hop (a backstop or a
+  /// later hop already dispatched — the retry's reply stays an
+  /// ordinary reply); (c) the chain state still exists (the chain
+  /// has not ended). Pure so the harness can test the guards.
+  fn relay_retry_resume_allowed(
+    state_relay_gen: u64,
+    current_relay_gen: u64,
+    state_hop_depth: u8,
+    msg_hop_depth: u8,
+    state_present: bool,
+  ) -> bool {
+    state_present && state_relay_gen == current_relay_gen && state_hop_depth == msg_hop_depth
+  }
+
+  /// Stack v0.5.42 (item 6): short kind of a failed hop's stored
+  /// error, for the ordinary-hop backstop diag line. The failure
+  /// branch only sees turn_result: Option — no error string — so
+  /// the kind is read back from the message's stored error. None
+  /// means the turn ended silent (no terminal stamp). Pure so the
+  /// harness can test it.
+  fn relay_failure_kind(error: Option<&str>) -> &'static str {
+    let Some(e) = error else {
+      return "silent-none";
+    };
+    if e.starts_with("__STACK_ERR_MUSE_SIDECHAT_POLL__") {
+      "poll-timeout"
+    } else if e.starts_with("__STACK_ERR_STAGE_TIMEOUT__") {
+      "stage-timeout"
+    } else if e.starts_with("__STACK_ERR_MUSE_BASELINE_FAILED__") {
+      "baseline-failed"
+    } else if e.starts_with("__STACK_ERR_CUE_PROTOCOL_START__")
+      || e.starts_with("__STACK_ERR_XIAODOU_PROTOCOL_START__")
+    {
+      "protocol-start"
+    } else if e.starts_with("__STACK_ERR_DEEPSEEK_WEB_DISABLED__") {
+      "deepseek-disabled"
+    } else if e.starts_with("__STACK_ERR_MOBILE_PROTOCOL_UNSUPPORTED__") {
+      "protocol-unsupported"
+    } else if is_muse_token_error(e) {
+      "token"
+    } else if is_muse_chunked_upload_error(e) {
+      "chunked-upload"
+    } else if e.contains("429") {
+      "http-429"
+    } else if e.contains("502") {
+      "http-502"
+    } else if e.to_ascii_lowercase().contains("noise") {
+      "noise-transport"
+    } else if e.to_ascii_lowercase().contains("connection") {
+      "connection"
+    } else {
+      "unknown"
+    }
+  }
+
+  /// Stack v0.5.42 (item 6): may the ordinary-hop backstop fire?
+  /// Exactly once per chain and only when an unvisited member
+  /// remains. Pure so the harness can test the one-shot gate.
+  fn ordinary_backstop_allowed(backstop_used: bool, has_unvisited: bool) -> bool {
+    !backstop_used && has_unvisited
+  }
+
+  /// Stack v0.5.42 (item 5): the identity line a Relay hop prompt
+  /// carries ("Kamu adalah X (provider)") — shared by the chain's
+  /// hop spawn and the manual-retry hop rebuild, so both build the
+  /// same prompt for the same state. Pure so the harness can test
+  /// it (the fill itself lives on GroupPromptStrings).
+  fn relay_hop_identity_line(identity_fmt: &str, alias: &str, provider_short: &str) -> String {
+    GroupPromptStrings::fill2(identity_fmt, alias, provider_short)
+  }
+
+  /// Stack v0.5.42 (item 5): the moderator hop prompt body — the
+  /// moderator instruction + member list + the same hop context
+  /// relay_hop_context builds for ordinary hops. Shared by the
+  /// chain's moderator branch and the manual-retry hop rebuild, so
+  /// both build the same prompt for the same state. Returns
+  /// (prompt_body, attachment, fallback); the caller adds the
+  /// identity line (relay_hop_identity_line). Pure so the harness
+  /// can test it.
+  fn relay_moderator_body(
+    prompts: &'static GroupPromptStrings,
+    member_names: &[String],
+    original_task: &str,
+    speaker_alias: &str,
+    prev_reply: &str,
+  ) -> (String, Option<GroupAttachment>, Option<String>) {
+    let (hop_body, att, fallback) =
+      Self::relay_hop_context(prompts, original_task, speaker_alias, prev_reply, "riwayat-hop.md");
+    (
+      format!(
+        "{}\n\n{}\n\n{}",
+        prompts.moderator_prompt_fmt,
+        member_names.join(", "),
+        hop_body
+      ),
+      att,
+      fallback,
+    )
+  }
+
   #[cfg_attr(not(desktop), allow(dead_code))]
   /// Stack v0.5.27 (V6): pure closing decision — when the chain ends,
   /// does the leader get ONE closing turn? Stack v0.5.28 (S11): the
@@ -34360,6 +34996,11 @@ impl SessionManager {
     // Two lines per stage (dispatch + outcome) survive now that the
     // approval snapshot flood is throttled.
     let stage_started_ms = now_ms();
+    // Stack v0.5.42 (8a): the stage window's end, for the forwarder
+    // auto-retry budget guard — a re-dispatch must not start when
+    // less than 60 s of stage budget remains.
+    let stage_deadline_ms =
+      stage_started_ms + review_stage_timeout_secs(has_large_attachment) * 1000;
     crate::diag_log::diag_log(&format!(
       "[muse-round] stage dispatch group={group_id} member={} msg_id={msg_id}",
       member_key.uuid
@@ -34386,6 +35027,11 @@ impl SessionManager {
           attachment.as_ref(),
           0,
           auto_ch_task.as_ref(),
+          // Stack v0.5.42 (8a): a Review stage IS a forwarder turn
+          // (it carries the previous stages' content) — auto-retry
+          // a send-stage failure once, inside the stage budget.
+          true,
+          Some(stage_deadline_ms),
         )
         .await
     });
@@ -34416,6 +35062,13 @@ impl SessionManager {
             true,
           )
           .await;
+        // Stack v0.5.42 (8b): see the Ok(Ok(res)) arm — a failed
+        // stage turn whose reply may have landed gets one automatic
+        // re-poll (the classifier decides; an empty reply never
+        // triggers).
+        mgr
+          .maybe_auto_sync_blocked_turn(app, group_id, msg_id)
+          .await;
         None
       }
       Ok(Ok(res)) => {
@@ -34440,6 +35093,13 @@ impl SessionManager {
               msg_id,
               "tahap review selesai tanpa hasil — coba Retry",
             )
+            .await;
+          // Stack v0.5.42 (8b): a failed stage turn whose reply may
+          // already have landed (poll timeout / silent-None) gets
+          // one automatic re-poll — detached, never blocking the
+          // pipeline; the classifier excludes send-stage failures.
+          mgr
+            .maybe_auto_sync_blocked_turn(app, group_id, msg_id)
             .await;
         }
         res
@@ -34467,6 +35127,11 @@ impl SessionManager {
             msg_id,
             "tahap review selesai tanpa hasil — coba Retry",
           )
+          .await;
+        // Stack v0.5.42 (8b): same auto-sync trigger as the Ok arm
+        // (a panicked turn may still have landed its reply).
+        mgr
+          .maybe_auto_sync_blocked_turn(app, group_id, msg_id)
           .await;
         None
       }
@@ -34509,6 +35174,12 @@ impl SessionManager {
             Some(Some("__STACK_ERR_STAGE_TIMEOUT__".to_string())),
             true,
           )
+          .await;
+        // Stack v0.5.42 (8b): a stage timeout never triggers (the
+        // classifier excludes it) — the call is still made so the
+        // gate stays uniform across failure arms.
+        mgr
+          .maybe_auto_sync_blocked_turn(app, group_id, msg_id)
           .await;
         None
       }
@@ -34566,6 +35237,10 @@ impl SessionManager {
           attachment_task.as_ref(),
           0,
           None,
+          // Stack v0.5.42 (8a): a plan subtask already has its own
+          // failure handling — no forwarder auto-retry.
+          false,
+          None,
         )
         .await
     });
@@ -34603,6 +35278,12 @@ impl SessionManager {
             "[muse-round] subtask turn returned no result group={group_id} member={} msg_id={msg_id} (no rescue — a panic would only show in logcat)",
             member_key.uuid
           ));
+          // Stack v0.5.42 (8b): a failed subtask turn whose reply
+          // may already have landed gets one automatic re-poll
+          // (detached; the classifier excludes send-stage failures).
+          mgr
+            .maybe_auto_sync_blocked_turn(app, group_id, msg_id)
+            .await;
         }
         res
       }
@@ -34623,6 +35304,10 @@ impl SessionManager {
             msg_id,
             "subtask selesai tanpa hasil — coba Retry",
           )
+          .await;
+        // Stack v0.5.42 (8b): same auto-sync trigger as the Ok arm.
+        mgr
+          .maybe_auto_sync_blocked_turn(app, group_id, msg_id)
           .await;
         None
       }
@@ -34657,6 +35342,12 @@ impl SessionManager {
             Some(Some("__STACK_ERR_STAGE_TIMEOUT__".to_string())),
             true,
           )
+          .await;
+        // Stack v0.5.42 (8b): a subtask timeout never triggers (the
+        // classifier excludes it) — the call is still made so the
+        // gate stays uniform across failure arms.
+        mgr
+          .maybe_auto_sync_blocked_turn(app, group_id, msg_id)
           .await;
         None
       }
@@ -35603,13 +36294,189 @@ impl SessionManager {
   // snapshot notice, same precedent as the member-lock timeout
   // notice) — the group_id names which group the notice is about
   // for the caller, it is not stored per group.
-  async fn post_group_notice(&self, app: &AppHandle, _group_id: &str, text: &str) {
+  async fn post_group_notice(&self, app: &AppHandle, group_id: &str, text: &str) {
+    // Stack v0.5.42 (item 7): post_group_notice used to leave no
+    // trace at all — a closing turn that could not spawn vanished
+    // silently. One line naming the group + the notice's first 120
+    // chars (notices name member aliases, never secrets).
+    let head: String = text.chars().take(120).collect();
+    crate::diag_log::diag_log(&format!(
+      "[muse-sidechat] post_group_notice group={group_id} text={head}"
+    ));
     let snap = {
       let mut locked = self.inner.lock().await;
       locked.notice = Some(text.to_string());
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);
+  }
+
+  /// Stack v0.5.42 (item 5): register one spawned Relay hop in the
+  /// persisted chain state (caller holds the lock): the hop message
+  /// indexes to its chain's opener, and the chain state records the
+  /// hop currently in flight. Called from the spawn points (chain
+  /// entry, next-hop spawn, start_relay_round).
+  fn register_relay_chain_hop_locked(
+    locked: &mut InnerState,
+    group_id: &str,
+    msg_id: &str,
+    opener_msg_id: &str,
+    state: RelayChainState,
+  ) {
+    locked
+      .relay_hop_chain
+      .insert((group_id.to_string(), msg_id.to_string()), opener_msg_id.to_string());
+    locked
+      .relay_chain_state
+      .insert((group_id.to_string(), opener_msg_id.to_string()), state);
+  }
+
+  /// Stack v0.5.42 (item 5): the persisted chain state for one hop
+  /// message, as (opener_msg_id, state). None when the hop was never
+  /// registered (a chain from before this build, or a closing turn,
+  /// which never registers).
+  async fn relay_chain_state_for_hop(
+    &self,
+    group_id: &str,
+    msg_id: &str,
+  ) -> Option<(String, RelayChainState)> {
+    let locked = self.inner.lock().await;
+    let opener = locked
+      .relay_hop_chain
+      .get(&(group_id.to_string(), msg_id.to_string()))
+      .cloned()?;
+    let state = locked
+      .relay_chain_state
+      .get(&(group_id.to_string(), opener.clone()))
+      .cloned()?;
+    Some((opener, state))
+  }
+
+  /// Stack v0.5.42 (item 5): drop a chain's persisted state + every
+  /// hop index pointing at it (chain ended: closing spawned,
+  /// Stalled, superseded, mode mismatch). A later Retry of one of
+  /// its hops then finds no state and stays an ordinary reply.
+  async fn clear_relay_chain_state(&self, group_id: &str, opener_msg_id: &str) {
+    let mut locked = self.inner.lock().await;
+    locked
+      .relay_chain_state
+      .remove(&(group_id.to_string(), opener_msg_id.to_string()));
+    locked
+      .relay_hop_chain
+      .retain(|(g, _), opener| !(g == group_id && opener == opener_msg_id));
+  }
+
+  /// Stack v0.5.42 (8a/6): the error currently stored on one group
+  /// message (the turn's own stamp), for the send-stage classifier
+  /// and the backstop kind. None when the message has no error.
+  async fn stored_group_message_error(&self, group_id: &str, msg_id: &str) -> Option<String> {
+    let locked = self.inner.lock().await;
+    locked
+      .store
+      .group_chats
+      .iter()
+      .find(|g| g.id == group_id)
+      .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+      .and_then(|m| m.error.clone())
+  }
+
+  /// Stack v0.5.42 (item 5): the current content of one group
+  /// message, for resuming a chain after a re-polled retry reply.
+  async fn group_message_content(&self, group_id: &str, msg_id: &str) -> Option<String> {
+    let locked = self.inner.lock().await;
+    locked
+      .store
+      .group_chats
+      .iter()
+      .find(|g| g.id == group_id)
+      .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+      .map(|m| m.content.clone())
+  }
+
+  /// Stack v0.5.42 (8b): auto-sync a group turn that ended Error
+  /// for a Muse side-chat member when the stored error says the
+  /// reply may already have landed (poll timeout / silent-None).
+  /// One-shot per msg_id and skipped when the user already handled
+  /// the message by hand (manual Sync/Retry mark the same set).
+  /// The poll itself reuses sync_group_message_reply — no duplicated
+  /// poll logic — and runs as a detached task so the caller's turn
+  /// handling never waits on it. Found → bubble Done + found line;
+  /// miss → stays Error + miss line, manual Retry/Sync still
+  /// available. No re-dispatch, ever.
+  async fn maybe_auto_sync_blocked_turn(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+  ) {
+    let (member_key, error) = {
+      let locked = self.inner.lock().await;
+      let Some((member_key, error)) = locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+        .map(|m| (m.sender.clone(), m.error.clone()))
+      else {
+        return;
+      };
+      (member_key, error)
+    };
+    let Some(member_key) = member_key else {
+      return;
+    };
+    if !should_auto_sync_blocked(error.as_deref(), member_key.provider_id.is_muse()) {
+      return;
+    }
+    let claimed = {
+      let mut locked = self.inner.lock().await;
+      locked
+        .auto_sync_seen_msgs
+        .insert((group_id.to_string(), msg_id.to_string()))
+    };
+    if !claimed {
+      return;
+    }
+    crate::diag_log::diag_log(&format!(
+      "[muse-sidechat] auto-sync triggered group={group_id} msg_id={msg_id} member={} reason={}",
+      member_key.uuid,
+      error.as_deref().unwrap_or(""),
+    ));
+    let mgr = Arc::clone(self);
+    let app_h = app.clone();
+    let gid = group_id.to_string();
+    let mid = msg_id.to_string();
+    tauri::async_runtime::spawn(async move {
+      let res = mgr
+        .sync_group_message_reply(&app_h, gid.clone(), mid.clone())
+        .await;
+      if res.is_err() {
+        crate::diag_log::diag_log(&format!(
+          "[muse-sidechat] auto-sync miss group={gid} msg_id={mid} (no reply found)"
+        ));
+        return;
+      }
+      let done = {
+        let locked = mgr.inner.lock().await;
+        locked
+          .store
+          .group_chats
+          .iter()
+          .find(|g| g.id == gid)
+          .and_then(|g| g.messages.iter().find(|m| m.id == mid))
+          .is_some_and(|m| m.status == GroupReplyStatus::Done)
+      };
+      if done {
+        crate::diag_log::diag_log(&format!(
+          "[muse-sidechat] auto-sync found reply group={gid} msg_id={mid}"
+        ));
+      } else {
+        crate::diag_log::diag_log(&format!(
+          "[muse-sidechat] auto-sync miss group={gid} msg_id={mid} (sync ok, bubble not Done)"
+        ));
+      }
+    });
   }
 
   /// Stack v0.5.34 (R3, option B): post ONE "chain superseded" notice per
@@ -35701,6 +36568,13 @@ impl SessionManager {
     frozen_leader: Option<AccountKey>,
     frozen_mode: Option<GroupWorkflowMode>,
     relay_gen: u64,
+    // Stack v0.5.42 (items 5/6): the chain these spawned hops
+    // continue — Some(opener_msg_id) for a backstop (moderator /
+    // ordinary-hop), None for fresh chains (opener fallback: each
+    // spawned chain is its own opener) — and the chain's
+    // one-backstop flag, carried into the persisted chain state.
+    chain_opener_msg_id: Option<String>,
+    ordinary_backstop_used: bool,
   ) {
     if members.is_empty() || prompt.trim().is_empty() {
       return;
@@ -35753,6 +36627,29 @@ impl SessionManager {
       // Stack v0.5.26 (E11): mark the store dirty on a successful
       // group save so WebDAV auto-push picks the change up.
       self.mark_store_dirty();
+      // Stack v0.5.42 (items 5/6): register every spawned chain in
+      // the persisted chain state — each hop indexes to its chain's
+      // opener, and the chain state records the hop in flight.
+      // Backstops carry the existing chain's opener; fresh chains
+      // (opener fallback) are their own opener. Only the first chain
+      // of a round keeps the auto-pick flag.
+      for (offset, (_, reply_msg_id)) in spawned.iter().enumerate() {
+        let opener = chain_opener_msg_id
+          .clone()
+          .unwrap_or_else(|| reply_msg_id.clone());
+        let state = RelayChainState {
+          visited: visited.clone(),
+          hop_depth,
+          moderator_hops_used,
+          frozen_leader: frozen_leader.clone(),
+          frozen_mode,
+          relay_gen,
+          user_msg_id: user_msg_id.to_string(),
+          ordinary_backstop_used,
+          auto_pick: auto_pick_first && offset == 0,
+        };
+        Self::register_relay_chain_hop_locked(&mut locked, group_id, reply_msg_id, &opener, state);
+      }
       (Self::snapshot_from_locked(&locked), spawned)
     };
     self.emit_snapshot(app, &snap);
@@ -35783,6 +36680,552 @@ impl SessionManager {
         relay_gen,
       ));
     }
+  }
+
+  /// Stack v0.5.42 (item 5): shared post-turn continuation for a
+  /// Relay hop — the success tail of run_group_a2a_chain, moved
+  /// here verbatim (same hop-done log, same target selection,
+  /// same closing) so the chain task AND the manual-retry resume
+  /// path continue a chain identically. Normal chain behaviour
+  /// is unchanged; only the call site moved. `msg_id` is the
+  /// hop that just finished (its chain state is resolved from
+  /// the hop index); `visited` is the visited list that hop
+  /// received (excluding its speaker).
+  #[allow(clippy::too_many_arguments)]
+  async fn continue_relay_chain_after_turn(
+    self: Arc<Self>,
+    app: AppHandle,
+    group_id: String,
+    user_msg_id: String,
+    msg_id: String,
+    actual_key: AccountKey,
+    reply_text: String,
+    hop_depth: u8,
+    visited: Vec<AccountKey>,
+    auto_pick: bool,
+    moderator_hops_used: u8,
+    is_moderator: bool,
+    is_closing: bool,
+    frozen_leader: Option<AccountKey>,
+    frozen_mode: Option<GroupWorkflowMode>,
+    relay_gen: u64,
+  ) {
+  crate::diag_log::diag_log(&format!(
+    "[muse-relay] hop done group={group_id} member={} hop={hop_depth} chars={}",
+    actual_key.uuid,
+    reply_text.chars().count()
+  ));
+
+  // Stack v0.5.42 (item 5): supersede is re-checked here (the
+  // retry resume path already guards on generation, but the
+  // generation may have moved since that check).
+  let relay_superseded = {
+    let locked = self.inner.lock().await;
+    Self::relay_generation_superseded(
+      relay_gen,
+      locked
+        .group_relay_generation
+        .get(&group_id)
+        .copied()
+        .unwrap_or(0),
+    )
+  };
+  if relay_superseded {
+    crate::diag_log::diag_log(&format!(
+      "[muse-relay] chain superseded group={group_id} member={} hop={hop_depth} closing={is_closing}",
+      actual_key.uuid
+    ));
+    if !is_closing {
+      self
+        .note_relay_superseded(&app, &group_id, relay_gen)
+        .await;
+    }
+    // Stack v0.5.42 (item 5): the chain is over — drop its
+    // persisted state (a superseded chain never resumes).
+    let opener = self
+      .relay_chain_state_for_hop(&group_id, &msg_id)
+      .await
+      .map(|(o, _)| o)
+      .unwrap_or_else(|| msg_id.clone());
+    self.clear_relay_chain_state(&group_id, &opener).await;
+    return;
+  }
+
+  // Stack v0.5.27 (V6, option b): the closing turn never continues
+  // the chain, even when its reply @mentions someone — it is the
+  // end, not another hop.
+  if is_closing {
+    // Stack v0.5.42 (item 5): the chain ended with its closing
+    // turn — drop its persisted state.
+    let opener = self
+      .relay_chain_state_for_hop(&group_id, &msg_id)
+      .await
+      .map(|(o, _)| o)
+      .unwrap_or_else(|| msg_id.clone());
+    self.clear_relay_chain_state(&group_id, &opener).await;
+    return;
+  }
+
+  // Stack v0.5.28 (B4): an empty reply is a failed turn, not a
+  // quiet end — it falls through to the block below, which closes
+  // the chain (Stalled when members remain unvisited) instead of
+  // returning silently before the closing logic.
+  let empty_reply = reply_text.trim().is_empty();
+
+  let mut active_visited = visited;
+  if !active_visited.contains(&actual_key) {
+    active_visited.push(actual_key.clone());
+  }
+
+  // Stack v0.5.27 (V6, option b): the block yields the next hops
+  // AND, when the chain ends for a known reason, a closing reason —
+  // the leader then gets ONE closing turn (spawned below) instead
+  // of the chain ending silently. (Labeled block: the early exits
+  // below break out of the block with a value; a bare `return`
+  // would exit the whole chain function instead.)
+  let (next_hops, closing) = 'block: {
+    let mut locked = self.inner.lock().await;
+    let Some(g_idx) = locked
+      .store
+      .group_chats
+      .iter()
+      .position(|g| g.id == group_id)
+    else {
+      // Stack v0.5.42 (item 5): the group is gone — the chain
+      // is over; drop its persisted state.
+      let opener = locked
+        .relay_hop_chain
+        .get(&(group_id.clone(), msg_id.clone()))
+        .cloned()
+        .unwrap_or_else(|| msg_id.clone());
+      locked.relay_chain_state.remove(&(group_id.clone(), opener.clone()));
+      locked
+        .relay_hop_chain
+        .retain(|(g, _), o| !(*g == group_id && *o == opener));
+      return;
+    };
+    // Stack v0.5.28 (B1): the chain runs under its FROZEN mode —
+    // a mode change mid-chain no longer kills the chain with a
+    // silent return; the chain closes under its frozen values and
+    // a notice is posted after the closing turn (below).
+    if frozen_mode != Some(GroupWorkflowMode::A2aRelay) {
+      // Stack v0.5.42 (item 5): the chain ran under a frozen
+      // mode that no longer applies — drop its persisted
+      // state (same silent end as before, now without a
+      // stale resume behind it).
+      let opener = locked
+        .relay_hop_chain
+        .get(&(group_id.clone(), msg_id.clone()))
+        .cloned()
+        .unwrap_or_else(|| msg_id.clone());
+      locked.relay_chain_state.remove(&(group_id.clone(), opener.clone()));
+      locked
+        .relay_hop_chain
+        .retain(|(g, _), o| !(*g == group_id && *o == opener));
+      return;
+    }
+    if hop_depth >= locked.store.group_chats[g_idx].max_relay_hops.clamp(1, 100) {
+      // Hop cap reached — close once with the leader.
+      let reason = Self::relay_closing_reason(true, false, moderator_hops_used, is_closing);
+      break 'block (None, reason);
+    }
+    let eligible_members: Vec<(AccountKey, String)> =
+      Self::relay_eligible_members_locked(&locked, g_idx);
+
+    // Stack v0.5.28 (B4): an empty reply closes the chain (the
+    // reason below is Stalled when members remain unvisited), it
+    // never returns silently before the closing logic.
+    if empty_reply {
+      let unvisited_remain = eligible_members
+        .iter()
+        .any(|(k, _)| !active_visited.contains(k));
+      crate::diag_log::diag_log(&format!(
+        "[muse-sidechat] relay chain closing on empty reply group={group_id} (unvisited remain={unvisited_remain})"
+      ));
+      let reason = Self::relay_closing_reason(
+        false,
+        unvisited_remain,
+        moderator_hops_used,
+        is_closing,
+      );
+      break 'block (None, reason);
+    }
+
+    let mut next_targets = Self::select_a2a_relay_targets(
+      &reply_text,
+      &actual_key,
+      &eligible_members,
+      &active_visited,
+      2,
+    );
+    // Stack v0.5.28 (S9): server-side anti-self-pick guard. A
+    // moderator reply that @mentions ONLY itself carries no usable
+    // handoff — it is treated as no-mention (the moderator /
+    // auto-pick fallbacks below decide the next speaker), never a
+    // hop to itself. select_a2a_relay_targets already filters the
+    // speaker out, so this is the log line proving the guard fired;
+    // the prompt itself now also says "Jangan menunjuk dirimu
+    // sendiri."
+    if is_moderator {
+      let speaker_alias = Self::resolve_member_alias_locked(&locked, &actual_key)
+        .unwrap_or_else(|| actual_key.uuid.chars().take(6).collect());
+      let all_aliases: Vec<&str> = eligible_members
+        .iter()
+        .map(|(_, a)| a.as_str())
+        .collect();
+      if Self::moderator_reply_self_only(&reply_text, &speaker_alias, &all_aliases) {
+        crate::diag_log::diag_log(&format!(
+          "[muse-sidechat] moderator reply mentioned only itself group={group_id} member={speaker_alias} — treated as no-mention"
+        ));
+      }
+    }
+    // Stack v0.5.12 (P1-7 §8.3.4): moderator — after the @mention
+    // selection comes up empty and BEFORE the auto-pick backstop.
+    // When the discussion stalls (no @mention) and unvisited members
+    // remain, the leader is called back as moderator (max 2x/chain,
+    // bypassing the visited filter for the leader only, never when
+    // the leader itself just spoke). The moderator hop counts toward
+    // max_relay_hops like any other hop.
+    let prompts = for_language(&locked.store.settings.app_language);
+    // Stack v0.5.28 (S10): the original user task, read once per
+    // hop from the round's user message — every hop prompt carries
+    // it, so a hop never has to ask what the discussion is about.
+    let original_task: String = locked
+      .store
+      .group_chats[g_idx]
+      .messages
+      .iter()
+      .find(|m| m.id == user_msg_id)
+      .map(|m| m.content.clone())
+      .unwrap_or_default();
+    let mut is_moderator_hop = false;
+    let mut moderator_prompt: Option<String> = None;
+    // The moderator context (full previous reply + original task)
+    // is built once and shared by the moderator prompt and the
+    // ordinary hop prompt; the attachment/fallback ride with
+    // whichever prompt is used.
+    let mut hop_attachment: Option<GroupAttachment> = None;
+    let mut hop_fallback: Option<String> = None;
+    if next_targets.is_empty() && moderator_hops_used < 2 {
+      // Stack v0.5.28 (B1): the moderator is the FROZEN leader —
+      // a leader change mid-chain does not swap the moderator.
+      let leader_key = frozen_leader.clone();
+      if let Some(leader_key) = leader_key {
+        let leader_eligible = eligible_members
+          .iter()
+          .any(|(k, _)| *k == leader_key);
+        let unvisited_remain = eligible_members
+          .iter()
+          .any(|(k, _)| !active_visited.contains(k));
+        if leader_eligible && unvisited_remain && leader_key != actual_key {
+          let member_names: Vec<String> = eligible_members
+            .iter()
+            .map(|(_, alias)| format!("@{alias}"))
+            .collect();
+          let speaker_alias = Self::resolve_member_alias_locked(&locked, &actual_key)
+            .unwrap_or_else(|| actual_key.uuid.chars().take(6).collect());
+          // Stack v0.5.42 (item 5): the moderator body is built by
+          // the shared relay_moderator_body — the manual-retry hop
+          // rebuild uses the same fn, so both build the same
+          // prompt for the same state.
+          let (moderator_body, att, fallback) = Self::relay_moderator_body(
+            prompts,
+            &member_names,
+            &original_task,
+            &speaker_alias,
+            &reply_text,
+          );
+          hop_attachment = att;
+          hop_fallback = fallback;
+          moderator_prompt = Some(moderator_body);
+          next_targets = vec![leader_key];
+          is_moderator_hop = true;
+        }
+      }
+    }
+    if next_targets.is_empty() && auto_pick {
+      // Stack v0.5.10 (R-3): auto-chain backstop — the reply named
+      // nobody (the model forgot the @), so pick the next unvisited
+      // eligible member in group order instead of ending the discussion.
+      // Exactly one target: a single continuing thread, not a branching
+      // tree. The chain still ends when nobody is left unvisited or
+      // max_relay_hops is reached (checked above).
+      if let Some((next_key, _)) = eligible_members
+        .iter()
+        .find(|(k, _)| *k != actual_key && !active_visited.contains(k))
+      {
+        next_targets = vec![next_key.clone()];
+      }
+    }
+    if next_targets.is_empty() {
+      // Stack v0.5.28 (S11): no next speaker — close once with the
+      // leader. relay_closing_reason now ALWAYS returns a reason
+      // (HopCap / AllVisited / Stalled): a stall with unvisited
+      // members left gets a closing turn or at least a notice,
+      // never silence.
+      let unvisited_remain = eligible_members
+        .iter()
+        .any(|(k, _)| !active_visited.contains(k));
+      let reason = Self::relay_closing_reason(
+        false,
+        unvisited_remain,
+        moderator_hops_used,
+        is_closing,
+      );
+      break 'block (None, reason);
+    }
+
+    let speaker_alias = Self::resolve_member_alias_locked(&locked, &actual_key)
+      .unwrap_or_else(|| actual_key.uuid.chars().take(6).collect());
+    let next_hop = hop_depth + 1;
+    // The moderator hop carries the "Moderator" label; ordinary hops
+    // keep the numbered relay label.
+    let stage_label = if is_moderator_hop {
+      let prompts = for_language(&locked.store.settings.app_language);
+      prompts.stage_moderator.to_string()
+    } else {
+      crate::ui_strings::tr_fmt("A2A 接力 #{next_hop}", &[&(next_hop).to_string()])
+    };
+    let next_moderator_hops_used = if is_moderator_hop {
+      moderator_hops_used + 1
+    } else {
+      moderator_hops_used
+    };
+    let mut next_visited = active_visited.clone();
+    for k in &next_targets {
+      if !next_visited.contains(k) {
+        next_visited.push(k.clone());
+      }
+    }
+
+    let ts = now_ms();
+    // Stack v0.5.28 (S10): the ordinary hop prompt carries the
+    // ORIGINAL task + the previous reply in FULL (inline <= 1200
+    // chars, rest as the "riwayat-hop.md" attachment with a 4500
+    // fallback) — the 600-char snippet is gone. The moderator
+    // prompt above already carries the same context; here we only
+    // build it for non-moderator hops.
+    let (hop_prompt, hop_attachment, hop_fallback) = match moderator_prompt {
+      Some(mp) => (mp, hop_attachment, hop_fallback),
+      None => {
+        let (body, att, fallback) = Self::relay_hop_context(
+          prompts,
+          &original_task,
+          &speaker_alias,
+          &reply_text,
+          "riwayat-hop.md",
+        );
+        (body, att, fallback)
+      }
+    };
+    let mut spawned = Vec::with_capacity(next_targets.len());
+    for (offset, target_key) in next_targets.into_iter().enumerate() {
+      let alias = Self::resolve_member_alias_locked(&locked, &target_key)
+        .unwrap_or_else(|| target_key.uuid.chars().take(6).collect());
+      // Stack v0.5.28 (S9): the hop prompt names the target member
+      // ("Kamu adalah X (provider)") right in the content, so the
+      // identity holds even on the bare refresh path where the
+      // system-section identity is skipped.
+      let provider_short = resolve_provider(&target_key.provider_id)
+        .map(|p| p.info.short_name.clone())
+        .unwrap_or_else(|| target_key.provider_id.as_str().to_string());
+      // Stack v0.5.42 (item 5): the identity line is built by the
+      // shared relay_hop_identity_line — the manual-retry hop
+      // rebuild uses the same fn, so both build the same prompt
+      // for the same state.
+      let identity_line =
+        Self::relay_hop_identity_line(prompts.identity_fmt, &alias, &provider_short);
+      let hop_prompt = format!("{identity_line}\n\n{hop_prompt}");
+      let reply_msg_id = Uuid::new_v4().hyphenated().to_string();
+      locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
+        id: reply_msg_id.clone(),
+        role: "assistant".to_string(),
+        sender: Some(target_key.clone()),
+        sender_name: alias.clone(),
+        content: String::new(),
+        created_at_ms: ts + (offset as u64) + 1,
+        status: GroupReplyStatus::Queued,
+        targets: Vec::new(),
+        error: None,
+        stage_label: Some(stage_label.clone()),
+        hop_depth: next_hop,
+        auto_routed_channel: None,
+        media: Vec::new(),
+        attachments: Vec::new(),
+        pending_approval: None,
+        remote_id: None,
+        reply_to_msg_id: None,
+        reply_to_sender_name: String::new(),
+        reply_to_snippet: String::new(),
+});
+      spawned.push((
+        target_key,
+        reply_msg_id,
+        hop_prompt,
+        next_visited.clone(),
+        is_moderator_hop,
+        next_moderator_hops_used,
+        hop_attachment.clone(),
+        hop_fallback.clone(),
+      ));
+    }
+    if save_store_atomic(&locked.store_path, &locked.store).is_err() {
+      return;
+    }
+    // Stack v0.5.26 (E11): mark the store dirty on a successful
+    // group save so WebDAV auto-push picks the change up.
+    self.mark_store_dirty();
+    // Stack v0.5.42 (item 5): register the spawned hops in the
+    // persisted chain state — each indexes to this chain's
+    // opener and the chain state advances to the hop in flight
+    // (the one-backstop flag carries over untouched).
+    let chain_opener = locked
+      .relay_hop_chain
+      .get(&(group_id.clone(), msg_id.clone()))
+      .cloned()
+      .unwrap_or_else(|| msg_id.clone());
+    let backstop_used = locked
+      .relay_chain_state
+      .get(&(group_id.clone(), chain_opener.clone()))
+      .map(|s| s.ordinary_backstop_used)
+      .unwrap_or(false);
+    for (_, new_msg_id, _, next_visited_spawn, _, next_mod_used_spawn, _, _) in spawned.iter() {
+      let state = RelayChainState {
+        visited: next_visited_spawn.clone(),
+        hop_depth: next_hop,
+        moderator_hops_used: *next_mod_used_spawn,
+        frozen_leader: frozen_leader.clone(),
+        frozen_mode,
+        relay_gen,
+        user_msg_id: user_msg_id.clone(),
+        ordinary_backstop_used: backstop_used,
+        auto_pick,
+      };
+      Self::register_relay_chain_hop_locked(
+        &mut locked,
+        &group_id,
+        new_msg_id,
+        &chain_opener,
+        state,
+      );
+    }
+    let snap = Self::snapshot_from_locked(&locked);
+    (Some((snap, spawned, next_hop)), None)
+  };
+
+  if let Some((snap, spawned, next_hop)) = next_hops {
+    self.emit_snapshot(&app, &snap);
+    for (target_key, new_msg_id, hop_prompt, next_visited, hop_is_moderator, hop_mod_used, hop_attachment, hop_fallback) in spawned {
+      let mgr = Arc::clone(&self);
+      let app_h = app.clone();
+      let gid = group_id.clone();
+      let uid = user_msg_id.clone();
+      tauri::async_runtime::spawn(mgr.run_group_a2a_chain(
+        app_h,
+        gid,
+        target_key,
+        new_msg_id,
+        uid,
+        hop_prompt,
+        next_hop,
+        next_visited,
+        auto_pick,
+        hop_mod_used,
+        hop_is_moderator,
+        false,
+        false,
+        hop_attachment,
+        hop_fallback,
+        frozen_leader.clone(),
+        frozen_mode,
+        relay_gen,
+      ));
+    }
+  }
+  // Stack v0.5.27 (V6, option b): the chain ended for a known reason
+  // — the leader closes it once with a summary + next steps. The
+  // closing message's stage label carries the reason, so the UI
+  // shows why the relay ended instead of going quiet.
+  // Stack v0.5.28 (S11): closing runs for EVERY chain end (the
+  // reason is now never None), and when the closing turn cannot be
+  // spawned (leader is the last speaker, leader ineligible, no
+  // leader) a notice says why instead of silence.
+  if let Some(reason) = closing {
+    let closed = self
+      .try_spawn_relay_closing_turn(
+        &app,
+        &group_id,
+        &user_msg_id,
+        &actual_key,
+        &reply_text,
+        &active_visited,
+        hop_depth,
+        moderator_hops_used,
+        reason,
+        frozen_leader.clone(),
+        frozen_mode,
+        relay_gen,
+      )
+      .await;
+    if !closed {
+      let prompts = {
+        let locked = self.inner.lock().await;
+        *for_language(&locked.store.settings.app_language)
+      };
+      let reason_text = match reason {
+        RelayEndReason::AllVisited => prompts.stage_relay_closed_all.to_string(),
+        RelayEndReason::HopCap => prompts.stage_relay_closed_hop.to_string(),
+        RelayEndReason::Stalled => prompts.stage_relay_closed_stalled.to_string(),
+      };
+      // Stack v0.5.29 (F4a): no closing turn to name them, so the
+      // notice does — who never got a turn before the budget ran out.
+      let unvisited = self
+        .relay_unvisited_aliases_for_group(&group_id, &active_visited)
+        .await;
+      let mut text =
+        format!("Relay selesai ({reason_text}) — penutup tidak bisa dijalankan.");
+      if !unvisited.is_empty() {
+        text.push_str(&format!(
+          " Belum sempat bicara: {}.",
+          unvisited.join(", ")
+        ));
+      }
+      self.post_group_notice(&app, &group_id, &text).await;
+    }
+  }
+  // Stack v0.5.42 (item 5): the chain ended with its closing turn
+  // (or the notice when the closing could not spawn) — drop its
+  // persisted state.
+  if closing.is_some() {
+    let opener = self
+      .relay_chain_state_for_hop(&group_id, &msg_id)
+      .await
+      .map(|(o, _)| o)
+      .unwrap_or_else(|| msg_id.clone());
+    self.clear_relay_chain_state(&group_id, &opener).await;
+  }
+  // Stack v0.5.28 (B1): the chain ran under its FROZEN mode/leader.
+  // If the live mode changed while the chain was running, say so —
+  // the next round follows the new mode, this chain followed the old.
+  {
+    let locked = self.inner.lock().await;
+    let live_mode = locked
+      .store
+      .group_chats
+      .iter()
+      .find(|g| g.id == group_id)
+      .map(|g| g.workflow_mode);
+    if live_mode != frozen_mode {
+      drop(locked);
+      self
+        .post_group_notice(
+          &app,
+          &group_id,
+          "Mode grup berubah saat relay berjalan — ronde ini selesai dengan mode lama, ronde berikutnya pakai mode baru.",
+        )
+        .await;
+    }
+  }
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -35846,6 +37289,26 @@ impl SessionManager {
         frozen_leader.or_else(|| g.and_then(|g| g.leader.clone())),
       )
     };
+    // Stack v0.5.42 (item 5): register a fresh chain (hop_depth 0)
+    // in the persisted chain state — its own message is the opener.
+    // Later hops are registered by their parent's spawn code /
+    // start_relay_round, so this never overwrites a live chain's
+    // advanced state (hop_depth 0 is only ever a chain start).
+    if hop_depth == 0 {
+      let mut locked = self.inner.lock().await;
+      let state = RelayChainState {
+        visited: visited.clone(),
+        hop_depth,
+        moderator_hops_used,
+        frozen_leader: frozen_leader.clone(),
+        frozen_mode,
+        relay_gen,
+        user_msg_id: user_msg_id.clone(),
+        ordinary_backstop_used: false,
+        auto_pick,
+      };
+      Self::register_relay_chain_hop_locked(&mut locked, &group_id, &msg_id, &msg_id, state);
+    }
     let stage_hint = if hop_depth > 0 {
       Some(crate::ui_strings::tr_fmt("A2A 接力第 {hop_depth} 跳", &[&(hop_depth).to_string()]))
     } else {
@@ -35877,6 +37340,11 @@ impl SessionManager {
         hop_attachment.as_ref(),
         hop_depth,
         auto_ch.as_ref(),
+        // Stack v0.5.42 (8a): a Relay hop IS a forwarder turn (it
+        // carries the hop context) — auto-retry a send-stage
+        // failure once; Relay has no stage budget, so no deadline.
+        true,
+        None,
       )
       .await;
     // Stack v0.5.34 (R3, option B): supersede decision. A newer user send
@@ -35904,12 +37372,35 @@ impl SessionManager {
             .note_relay_superseded(&app, &group_id, relay_gen)
             .await;
         }
+        // Stack v0.5.42 (item 5): the chain is over — drop its
+        // persisted state (a superseded chain never resumes).
+        let opener = self
+          .relay_chain_state_for_hop(&group_id, &msg_id)
+          .await
+          .map(|(o, _)| o)
+          .unwrap_or_else(|| msg_id.clone());
+        self.clear_relay_chain_state(&group_id, &opener).await;
         return;
       }
+      // Stack v0.5.42 (8b): a failed hop whose reply may already
+      // have landed (poll timeout / silent-None) gets one automatic
+      // re-poll — detached, never blocking the backstop / closing
+      // below. Send-stage failures are excluded by the classifier.
+      self
+        .maybe_auto_sync_blocked_turn(&app, &group_id, &msg_id)
+        .await;
       // Stack v0.5.27 (V6, option b): a failed closing turn still ends
       // the chain — no opener/moderator backstop, no second closing
       // attempt. The bubble already shows the reason.
       if is_closing {
+        // Stack v0.5.42 (item 5): the chain ended with its closing
+        // turn — drop its persisted state.
+        let opener = self
+          .relay_chain_state_for_hop(&group_id, &msg_id)
+          .await
+          .map(|(o, _)| o)
+          .unwrap_or_else(|| msg_id.clone());
+        self.clear_relay_chain_state(&group_id, &opener).await;
         return;
       }
       // The turn failed (timeout / suspended / poll error). The
@@ -35955,8 +37446,17 @@ impl SessionManager {
             frozen_leader.clone(),
             frozen_mode,
             relay_gen,
+            // Stack v0.5.42 (item 5): fresh chains — each spawned
+            // chain is its own opener, no backstop spent.
+            None,
+            false,
           )
           .await;
+        // Stack v0.5.42 (item 5): the failed opener's chain is over
+        // (the standard round replaces it) — drop its persisted
+        // state so a later Retry of the opener stays an ordinary
+        // reply instead of resuming a dead chain.
+        self.clear_relay_chain_state(&group_id, &msg_id).await;
       } else if is_moderator {
         // §8.3.6: the moderator turn failed — one auto-pick backstop
         // (the next unvisited member answers the original question),
@@ -35985,6 +37485,15 @@ impl SessionManager {
         };
         let next_hop = hop_depth + 1;
         let stage_label = crate::ui_strings::tr_fmt("A2A 接力 #{next_hop}", &[&(next_hop).to_string()]);
+        // Stack v0.5.42 (item 5): the backstop continues THIS chain
+        // — resolve its opener + one-backstop flag from the
+        // persisted state (a missing state means a pre-0.5.42 chain:
+        // fall back to this hop as the opener, flag unset).
+        let (backstop_opener, backstop_used) = self
+          .relay_chain_state_for_hop(&group_id, &msg_id)
+          .await
+          .map(|(o, s)| (o, s.ordinary_backstop_used))
+          .unwrap_or_else(|| (msg_id.clone(), false));
         self
           .start_relay_round(
             &app,
@@ -36000,9 +37509,92 @@ impl SessionManager {
             frozen_leader.clone(),
             frozen_mode,
             relay_gen,
+            Some(backstop_opener),
+            backstop_used,
           )
           .await;
       } else {
+        // Stack v0.5.42 (item 6, L4): BEFORE closing Stalled, one
+        // auto-pick backstop to the next unvisited member — mirroring
+        // the moderator backstop, with three differences: the
+        // moderator budget is untouched, hop_depth advances with the
+        // failed speaker counted as visited, and the prompt is the
+        // original user content. One backstop per chain (flag in the
+        // persisted chain state); when it fires, the hop_depth guard
+        // in item 5 is what stops a later Retry of this hop from
+        // resuming the chain a second time. Applies to every failure
+        // kind in this version — every observed kind is
+        // member-attributed — and the kind is logged so a later
+        // version can split round-level from member-level failures.
+        let stored_err = self.stored_group_message_error(&group_id, &msg_id).await;
+        let fail_kind = Self::relay_failure_kind(stored_err.as_deref());
+        let (backstop_opener, backstop_used) = self
+          .relay_chain_state_for_hop(&group_id, &msg_id)
+          .await
+          .map(|(o, s)| (o, s.ordinary_backstop_used))
+          .unwrap_or_else(|| (msg_id.clone(), false));
+        let mut backstop_visited = visited.clone();
+        if !backstop_visited.contains(&member_key) {
+          backstop_visited.push(member_key.clone());
+        }
+        let (user_content, next_member, next_alias) = {
+          let locked = self.inner.lock().await;
+          let Some(g) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
+            return;
+          };
+          let user_content = g
+            .messages
+            .iter()
+            .find(|m| m.id == user_msg_id)
+            .map(|m| m.content.clone())
+            .unwrap_or_default();
+          let g_idx = locked.store.group_chats.iter().position(|x| x.id == group_id).unwrap_or(0);
+          let eligible = Self::relay_eligible_members_locked(&locked, g_idx);
+          let next = eligible
+            .iter()
+            .find(|(k, _)| !backstop_visited.contains(k))
+            .map(|(k, a)| (k.clone(), a.clone()));
+          match next {
+            Some((k, a)) => (user_content, Some(k), a),
+            None => (user_content, None, String::new()),
+          }
+        };
+        if Self::ordinary_backstop_allowed(backstop_used, next_member.is_some())
+          && !user_content.trim().is_empty()
+        {
+          let next_key = next_member.unwrap();
+          let next_hop = hop_depth + 1;
+          let stage_label =
+            crate::ui_strings::tr_fmt("A2A 接力 #{next_hop}", &[&(next_hop).to_string()]);
+          let failed_alias = {
+            let locked = self.inner.lock().await;
+            Self::resolve_member_alias_locked(&locked, &member_key)
+              .unwrap_or_else(|| member_key.uuid.chars().take(6).collect())
+          };
+          crate::diag_log::diag_log(&format!(
+            "[muse-relay] ordinary-hop backstop group={group_id} failed_member={failed_alias} reason={fail_kind} next={next_alias}"
+          ));
+          self
+            .start_relay_round(
+              &app,
+              &group_id,
+              &user_msg_id,
+              vec![next_key],
+              user_content,
+              next_hop,
+              backstop_visited,
+              false,
+              moderator_hops_used,
+              Some(stage_label),
+              frozen_leader.clone(),
+              frozen_mode,
+              relay_gen,
+              Some(backstop_opener),
+              true,
+            )
+            .await;
+          return;
+        }
         // Stack v0.5.28 (S11): a failed ordinary hop still ends the
         // chain — close it (closing turn, or at least a notice) with
         // the Stalled reason instead of going silent. The opener /
@@ -36047,427 +37639,32 @@ impl SessionManager {
           }
           self.post_group_notice(&app, &group_id, &text).await;
         }
+        // Stack v0.5.42 (item 5): the chain ended Stalled — drop its
+        // persisted state.
+        self.clear_relay_chain_state(&group_id, &backstop_opener).await;
       }
       return;
     };
 
-    crate::diag_log::diag_log(&format!(
-      "[muse-relay] hop done group={group_id} member={} hop={hop_depth} chars={}",
-      actual_key.uuid,
-      reply_text.chars().count()
-    ));
-
-    if relay_superseded {
-      crate::diag_log::diag_log(&format!(
-        "[muse-relay] chain superseded group={group_id} member={} hop={hop_depth} closing={is_closing}",
-        actual_key.uuid
-      ));
-      if !is_closing {
-        self
-          .note_relay_superseded(&app, &group_id, relay_gen)
-          .await;
-      }
-      return;
-    }
-
-    // Stack v0.5.27 (V6, option b): the closing turn never continues
-    // the chain, even when its reply @mentions someone — it is the
-    // end, not another hop.
-    if is_closing {
-      return;
-    }
-
-    // Stack v0.5.28 (B4): an empty reply is a failed turn, not a
-    // quiet end — it falls through to the block below, which closes
-    // the chain (Stalled when members remain unvisited) instead of
-    // returning silently before the closing logic.
-    let empty_reply = reply_text.trim().is_empty();
-
-    let mut active_visited = visited;
-    if !active_visited.contains(&actual_key) {
-      active_visited.push(actual_key.clone());
-    }
-
-    // Stack v0.5.27 (V6, option b): the block yields the next hops
-    // AND, when the chain ends for a known reason, a closing reason —
-    // the leader then gets ONE closing turn (spawned below) instead
-    // of the chain ending silently. (Labeled block: the early exits
-    // below break out of the block with a value; a bare `return`
-    // would exit the whole chain function instead.)
-    let (next_hops, closing) = 'block: {
-      let mut locked = self.inner.lock().await;
-      let Some(g_idx) = locked
-        .store
-        .group_chats
-        .iter()
-        .position(|g| g.id == group_id)
-      else {
-        return;
-      };
-      // Stack v0.5.28 (B1): the chain runs under its FROZEN mode —
-      // a mode change mid-chain no longer kills the chain with a
-      // silent return; the chain closes under its frozen values and
-      // a notice is posted after the closing turn (below).
-      if frozen_mode != Some(GroupWorkflowMode::A2aRelay) {
-        return;
-      }
-      if hop_depth >= locked.store.group_chats[g_idx].max_relay_hops.clamp(1, 100) {
-        // Hop cap reached — close once with the leader.
-        let reason = Self::relay_closing_reason(true, false, moderator_hops_used, is_closing);
-        break 'block (None, reason);
-      }
-      let eligible_members: Vec<(AccountKey, String)> =
-        Self::relay_eligible_members_locked(&locked, g_idx);
-
-      // Stack v0.5.28 (B4): an empty reply closes the chain (the
-      // reason below is Stalled when members remain unvisited), it
-      // never returns silently before the closing logic.
-      if empty_reply {
-        let unvisited_remain = eligible_members
-          .iter()
-          .any(|(k, _)| !active_visited.contains(k));
-        crate::diag_log::diag_log(&format!(
-          "[muse-sidechat] relay chain closing on empty reply group={group_id} (unvisited remain={unvisited_remain})"
-        ));
-        let reason = Self::relay_closing_reason(
-          false,
-          unvisited_remain,
-          moderator_hops_used,
-          is_closing,
-        );
-        break 'block (None, reason);
-      }
-
-      let mut next_targets = Self::select_a2a_relay_targets(
-        &reply_text,
-        &actual_key,
-        &eligible_members,
-        &active_visited,
-        2,
-      );
-      // Stack v0.5.28 (S9): server-side anti-self-pick guard. A
-      // moderator reply that @mentions ONLY itself carries no usable
-      // handoff — it is treated as no-mention (the moderator /
-      // auto-pick fallbacks below decide the next speaker), never a
-      // hop to itself. select_a2a_relay_targets already filters the
-      // speaker out, so this is the log line proving the guard fired;
-      // the prompt itself now also says "Jangan menunjuk dirimu
-      // sendiri."
-      if is_moderator {
-        let speaker_alias = Self::resolve_member_alias_locked(&locked, &actual_key)
-          .unwrap_or_else(|| actual_key.uuid.chars().take(6).collect());
-        let all_aliases: Vec<&str> = eligible_members
-          .iter()
-          .map(|(_, a)| a.as_str())
-          .collect();
-        if Self::moderator_reply_self_only(&reply_text, &speaker_alias, &all_aliases) {
-          crate::diag_log::diag_log(&format!(
-            "[muse-sidechat] moderator reply mentioned only itself group={group_id} member={speaker_alias} — treated as no-mention"
-          ));
-        }
-      }
-      // Stack v0.5.12 (P1-7 §8.3.4): moderator — after the @mention
-      // selection comes up empty and BEFORE the auto-pick backstop.
-      // When the discussion stalls (no @mention) and unvisited members
-      // remain, the leader is called back as moderator (max 2x/chain,
-      // bypassing the visited filter for the leader only, never when
-      // the leader itself just spoke). The moderator hop counts toward
-      // max_relay_hops like any other hop.
-      let prompts = for_language(&locked.store.settings.app_language);
-      // Stack v0.5.28 (S10): the original user task, read once per
-      // hop from the round's user message — every hop prompt carries
-      // it, so a hop never has to ask what the discussion is about.
-      let original_task: String = locked
-        .store
-        .group_chats[g_idx]
-        .messages
-        .iter()
-        .find(|m| m.id == user_msg_id)
-        .map(|m| m.content.clone())
-        .unwrap_or_default();
-      let mut is_moderator_hop = false;
-      let mut moderator_prompt: Option<String> = None;
-      // The moderator context (full previous reply + original task)
-      // is built once and shared by the moderator prompt and the
-      // ordinary hop prompt; the attachment/fallback ride with
-      // whichever prompt is used.
-      let mut hop_attachment: Option<GroupAttachment> = None;
-      let mut hop_fallback: Option<String> = None;
-      if next_targets.is_empty() && moderator_hops_used < 2 {
-        // Stack v0.5.28 (B1): the moderator is the FROZEN leader —
-        // a leader change mid-chain does not swap the moderator.
-        let leader_key = frozen_leader.clone();
-        if let Some(leader_key) = leader_key {
-          let leader_eligible = eligible_members
-            .iter()
-            .any(|(k, _)| *k == leader_key);
-          let unvisited_remain = eligible_members
-            .iter()
-            .any(|(k, _)| !active_visited.contains(k));
-          if leader_eligible && unvisited_remain && leader_key != actual_key {
-            let member_names: Vec<String> = eligible_members
-              .iter()
-              .map(|(_, alias)| format!("@{alias}"))
-              .collect();
-            let speaker_alias = Self::resolve_member_alias_locked(&locked, &actual_key)
-              .unwrap_or_else(|| actual_key.uuid.chars().take(6).collect());
-            let (hop_body, att, fallback) = Self::relay_hop_context(
-              prompts,
-              &original_task,
-              &speaker_alias,
-              &reply_text,
-              "riwayat-hop.md",
-            );
-            hop_attachment = att;
-            hop_fallback = fallback;
-            moderator_prompt = Some(format!(
-              "{}\n\n{}\n\n{}",
-              prompts.moderator_prompt_fmt,
-              member_names.join(", "),
-              hop_body
-            ));
-            next_targets = vec![leader_key];
-            is_moderator_hop = true;
-          }
-        }
-      }
-      if next_targets.is_empty() && auto_pick {
-        // Stack v0.5.10 (R-3): auto-chain backstop — the reply named
-        // nobody (the model forgot the @), so pick the next unvisited
-        // eligible member in group order instead of ending the discussion.
-        // Exactly one target: a single continuing thread, not a branching
-        // tree. The chain still ends when nobody is left unvisited or
-        // max_relay_hops is reached (checked above).
-        if let Some((next_key, _)) = eligible_members
-          .iter()
-          .find(|(k, _)| *k != actual_key && !active_visited.contains(k))
-        {
-          next_targets = vec![next_key.clone()];
-        }
-      }
-      if next_targets.is_empty() {
-        // Stack v0.5.28 (S11): no next speaker — close once with the
-        // leader. relay_closing_reason now ALWAYS returns a reason
-        // (HopCap / AllVisited / Stalled): a stall with unvisited
-        // members left gets a closing turn or at least a notice,
-        // never silence.
-        let unvisited_remain = eligible_members
-          .iter()
-          .any(|(k, _)| !active_visited.contains(k));
-        let reason = Self::relay_closing_reason(
-          false,
-          unvisited_remain,
-          moderator_hops_used,
-          is_closing,
-        );
-        break 'block (None, reason);
-      }
-
-      let speaker_alias = Self::resolve_member_alias_locked(&locked, &actual_key)
-        .unwrap_or_else(|| actual_key.uuid.chars().take(6).collect());
-      let next_hop = hop_depth + 1;
-      // The moderator hop carries the "Moderator" label; ordinary hops
-      // keep the numbered relay label.
-      let stage_label = if is_moderator_hop {
-        let prompts = for_language(&locked.store.settings.app_language);
-        prompts.stage_moderator.to_string()
-      } else {
-        crate::ui_strings::tr_fmt("A2A 接力 #{next_hop}", &[&(next_hop).to_string()])
-      };
-      let next_moderator_hops_used = if is_moderator_hop {
-        moderator_hops_used + 1
-      } else {
-        moderator_hops_used
-      };
-      let mut next_visited = active_visited.clone();
-      for k in &next_targets {
-        if !next_visited.contains(k) {
-          next_visited.push(k.clone());
-        }
-      }
-
-      let ts = now_ms();
-      // Stack v0.5.28 (S10): the ordinary hop prompt carries the
-      // ORIGINAL task + the previous reply in FULL (inline <= 1200
-      // chars, rest as the "riwayat-hop.md" attachment with a 4500
-      // fallback) — the 600-char snippet is gone. The moderator
-      // prompt above already carries the same context; here we only
-      // build it for non-moderator hops.
-      let (hop_prompt, hop_attachment, hop_fallback) = match moderator_prompt {
-        Some(mp) => (mp, hop_attachment, hop_fallback),
-        None => {
-          let (body, att, fallback) = Self::relay_hop_context(
-            prompts,
-            &original_task,
-            &speaker_alias,
-            &reply_text,
-            "riwayat-hop.md",
-          );
-          (body, att, fallback)
-        }
-      };
-      let mut spawned = Vec::with_capacity(next_targets.len());
-      for (offset, target_key) in next_targets.into_iter().enumerate() {
-        let alias = Self::resolve_member_alias_locked(&locked, &target_key)
-          .unwrap_or_else(|| target_key.uuid.chars().take(6).collect());
-        // Stack v0.5.28 (S9): the hop prompt names the target member
-        // ("Kamu adalah X (provider)") right in the content, so the
-        // identity holds even on the bare refresh path where the
-        // system-section identity is skipped.
-        let provider_short = resolve_provider(&target_key.provider_id)
-          .map(|p| p.info.short_name.clone())
-          .unwrap_or_else(|| target_key.provider_id.as_str().to_string());
-        let identity_line = GroupPromptStrings::fill2(
-          prompts.identity_fmt,
-          &alias,
-          &provider_short,
-        );
-        let hop_prompt = format!("{identity_line}\n\n{hop_prompt}");
-        let reply_msg_id = Uuid::new_v4().hyphenated().to_string();
-        locked.store.group_chats[g_idx].messages.push(GroupChatMessage {
-          id: reply_msg_id.clone(),
-          role: "assistant".to_string(),
-          sender: Some(target_key.clone()),
-          sender_name: alias.clone(),
-          content: String::new(),
-          created_at_ms: ts + (offset as u64) + 1,
-          status: GroupReplyStatus::Queued,
-          targets: Vec::new(),
-          error: None,
-          stage_label: Some(stage_label.clone()),
-          hop_depth: next_hop,
-          auto_routed_channel: None,
-          media: Vec::new(),
-          attachments: Vec::new(),
-          pending_approval: None,
-          remote_id: None,
-          reply_to_msg_id: None,
-          reply_to_sender_name: String::new(),
-          reply_to_snippet: String::new(),
-});
-        spawned.push((
-          target_key,
-          reply_msg_id,
-          hop_prompt,
-          next_visited.clone(),
-          is_moderator_hop,
-          next_moderator_hops_used,
-          hop_attachment.clone(),
-          hop_fallback.clone(),
-        ));
-      }
-      if save_store_atomic(&locked.store_path, &locked.store).is_err() {
-        return;
-      }
-      // Stack v0.5.26 (E11): mark the store dirty on a successful
-      // group save so WebDAV auto-push picks the change up.
-      self.mark_store_dirty();
-      let snap = Self::snapshot_from_locked(&locked);
-      (Some((snap, spawned, next_hop)), None)
-    };
-
-    if let Some((snap, spawned, next_hop)) = next_hops {
-      self.emit_snapshot(&app, &snap);
-      for (target_key, new_msg_id, hop_prompt, next_visited, hop_is_moderator, hop_mod_used, hop_attachment, hop_fallback) in spawned {
-        let mgr = Arc::clone(&self);
-        let app_h = app.clone();
-        let gid = group_id.clone();
-        let uid = user_msg_id.clone();
-        tauri::async_runtime::spawn(mgr.run_group_a2a_chain(
-          app_h,
-          gid,
-          target_key,
-          new_msg_id,
-          uid,
-          hop_prompt,
-          next_hop,
-          next_visited,
-          auto_pick,
-          hop_mod_used,
-          hop_is_moderator,
-          false,
-          false,
-          hop_attachment,
-          hop_fallback,
-          frozen_leader.clone(),
-          frozen_mode,
-          relay_gen,
-        ));
-      }
-    }
-    // Stack v0.5.27 (V6, option b): the chain ended for a known reason
-    // — the leader closes it once with a summary + next steps. The
-    // closing message's stage label carries the reason, so the UI
-    // shows why the relay ended instead of going quiet.
-    // Stack v0.5.28 (S11): closing runs for EVERY chain end (the
-    // reason is now never None), and when the closing turn cannot be
-    // spawned (leader is the last speaker, leader ineligible, no
-    // leader) a notice says why instead of silence.
-    if let Some(reason) = closing {
-      let closed = self
-        .try_spawn_relay_closing_turn(
-          &app,
-          &group_id,
-          &user_msg_id,
-          &actual_key,
-          &reply_text,
-          &active_visited,
-          hop_depth,
-          moderator_hops_used,
-          reason,
-          frozen_leader.clone(),
-          frozen_mode,
-          relay_gen,
-        )
-        .await;
-      if !closed {
-        let prompts = {
-          let locked = self.inner.lock().await;
-          *for_language(&locked.store.settings.app_language)
-        };
-        let reason_text = match reason {
-          RelayEndReason::AllVisited => prompts.stage_relay_closed_all.to_string(),
-          RelayEndReason::HopCap => prompts.stage_relay_closed_hop.to_string(),
-          RelayEndReason::Stalled => prompts.stage_relay_closed_stalled.to_string(),
-        };
-        // Stack v0.5.29 (F4a): no closing turn to name them, so the
-        // notice does — who never got a turn before the budget ran out.
-        let unvisited = self
-          .relay_unvisited_aliases_for_group(&group_id, &active_visited)
-          .await;
-        let mut text =
-          format!("Relay selesai ({reason_text}) — penutup tidak bisa dijalankan.");
-        if !unvisited.is_empty() {
-          text.push_str(&format!(
-            " Belum sempat bicara: {}.",
-            unvisited.join(", ")
-          ));
-        }
-        self.post_group_notice(&app, &group_id, &text).await;
-      }
-    }
-    // Stack v0.5.28 (B1): the chain ran under its FROZEN mode/leader.
-    // If the live mode changed while the chain was running, say so —
-    // the next round follows the new mode, this chain followed the old.
-    {
-      let locked = self.inner.lock().await;
-      let live_mode = locked
-        .store
-        .group_chats
-        .iter()
-        .find(|g| g.id == group_id)
-        .map(|g| g.workflow_mode);
-      if live_mode != frozen_mode {
-        drop(locked);
-        self
-          .post_group_notice(
-            &app,
-            &group_id,
-            "Mode grup berubah saat relay berjalan — ronde ini selesai dengan mode lama, ronde berikutnya pakai mode baru.",
-          )
-          .await;
-      }
-    }
+    self
+      .continue_relay_chain_after_turn(
+        app,
+        group_id,
+        user_msg_id,
+        msg_id,
+        actual_key,
+        reply_text,
+        hop_depth,
+        visited,
+        auto_pick,
+        moderator_hops_used,
+        is_moderator,
+        is_closing,
+        frozen_leader,
+        frozen_mode,
+        relay_gen,
+      )
+      .await;
     })
   }
 

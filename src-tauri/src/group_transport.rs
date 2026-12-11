@@ -370,6 +370,14 @@ where
         tokio::time::sleep(delay).await;
       }
       None => {
+        // Stack v0.5.42 (A1-logging): the 3rd attempt's 429 used to
+        // return silently — the log showed only 2 [api-429] lines,
+        // so a failed turn looked like a single retry instead of the
+        // full 3 attempts. One line, no behaviour change.
+        crate::diag_log::diag_log(&format!(
+          "[api-429] {} attempt {attempt} got HTTP 429 — no retry left (max 3 attempts)",
+          agent.name
+        ));
         let wait_hint = retry_after
           .as_deref()
           .and_then(parse_retry_after_secs)
