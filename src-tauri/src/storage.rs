@@ -515,6 +515,21 @@ pub struct ExternalAgentRecord {
   pub workdir: Option<String>,
   #[serde(default)]
   pub created_at_ms: u64,
+  // Stack v0.5.43 (B2/B5): per-member image capability toggle (user
+  // opt-in, default off — models differ, never guess) + last known
+  // health from test connection / real turns. Parser is manual
+  // field-per-field: absent = default, never dirty, no forced
+  // migration (same pattern stage 2 must reuse).
+  #[serde(default)]
+  pub supports_images: bool,
+  /// "ok" | "auth_failed" | "failed"; None = never checked / expired
+  /// is decided by health_checked_at_ms age, not by clearing here.
+  #[serde(default)]
+  pub health_status: Option<String>,
+  #[serde(default)]
+  pub health_checked_at_ms: u64,
+  #[serde(default)]
+  pub health_detail: String,
 }
 
 impl ExternalAgentRecord {
@@ -2125,12 +2140,12 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .and_then(|v| v.as_str())
         .map(|s| s.trim().to_string())
         .unwrap_or_default();
-      let model = ext_obj
+      let model: String = ext_obj
         .get("model")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().chars().take(120).collect())
         .unwrap_or_default();
-      let command = ext_obj
+      let command: String = ext_obj
         .get("command")
         .and_then(|v| v.as_str())
         .map(|s| s.trim().chars().take(260).collect())
@@ -2158,6 +2173,58 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .or_else(|| ext_obj.get("created_at_ms"))
         .and_then(|v| v.as_u64())
         .unwrap_or_else(now_ms);
+      // Stack v0.5.43 (B2/B5): new fields, absent = default, never
+      // dirty. An invalid healthStatus value is dropped to None
+      // (the record itself is kept — parser load never discards a
+      // legacy record for a bad new field).
+      let supports_images = ext_obj
+        .get("supportsImages")
+        .or_else(|| ext_obj.get("supports_images"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+      let health_status = ext_obj
+        .get("healthStatus")
+        .or_else(|| ext_obj.get("health_status"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| matches!(s.as_str(), "ok" | "auth_failed" | "failed"));
+      let health_checked_at_ms = ext_obj
+        .get("healthCheckedAtMs")
+        .or_else(|| ext_obj.get("health_checked_at_ms"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+      let health_detail: String = ext_obj
+        .get("healthDetail")
+        .or_else(|| ext_obj.get("health_detail"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().chars().take(240).collect())
+        .unwrap_or_default();
+      // Stack v0.5.43 (B5): a legacy record that would fail strict
+      // upsert validation (non-https URL, empty model/command) is
+      // KEPT and marked health=failed — dropping it on upgrade
+      // would lose the member + its group references. Import is
+      // the strict path; load is not.
+      let legacy_invalid = match kind {
+        ExternalAgentKind::OpenaiApi => {
+          let u = base_url.trim();
+          let host_ok = u.starts_with("https://")
+            || u.starts_with("http://localhost")
+            || u.starts_with("http://127.0.0.1")
+            || u.starts_with("http://[::1]");
+          !host_ok || model.trim().is_empty()
+        }
+        ExternalAgentKind::LocalCli => command.trim().is_empty(),
+      };
+      let (health_status, health_checked_at_ms, health_detail) =
+        if legacy_invalid && health_status.is_none() {
+          (
+            Some("failed".to_string()),
+            now_ms(),
+            "invalid legacy configuration — check Configure".to_string(),
+          )
+        } else {
+          (health_status, health_checked_at_ms, health_detail)
+        };
       external_agents.push(ExternalAgentRecord {
         id: ext_id,
         kind,
@@ -2169,6 +2236,10 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         args,
         workdir,
         created_at_ms: ext_created,
+        supports_images,
+        health_status,
+        health_checked_at_ms,
+        health_detail,
       });
     }
   }

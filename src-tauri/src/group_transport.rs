@@ -29,6 +29,7 @@ pub fn normalize_external_agent_input(
   args: Vec<String>,
   workdir: Option<&str>,
   created_at_ms: Option<u64>,
+  supports_images: bool,
 ) -> Result<ExternalAgentRecord, String> {
   let clean_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
     Some(raw) => normalize_uuid(raw).ok_or_else(|| "Invalid external member ID format".to_string())?,
@@ -37,6 +38,12 @@ pub fn normalize_external_agent_input(
   let clean_name: String = name.trim().chars().take(40).collect();
   if clean_name.is_empty() {
     return Err("Member name cannot be empty".to_string());
+  }
+  // Stack v0.5.43 (B5): the name IS the @tag token in Relay — an @
+  // or newline inside it breaks routing silently, so the backend
+  // refuses it (frontend validation is only a courtesy).
+  if clean_name.contains('@') || clean_name.contains('\n') || clean_name.contains('\r') {
+    return Err(crate::ui_strings::tr("成员名称不能包含 @ 或换行"));
   }
 
   match kind {
@@ -75,6 +82,10 @@ pub fn normalize_external_agent_input(
         args: Vec::new(),
         workdir: None,
         created_at_ms: created_at_ms.unwrap_or_else(now_ms),
+        supports_images,
+        health_status: None,
+        health_checked_at_ms: 0,
+        health_detail: String::new(),
       })
     }
     ExternalAgentKind::LocalCli => {
@@ -109,6 +120,11 @@ pub fn normalize_external_agent_input(
         args: clean_args,
         workdir: clean_workdir,
         created_at_ms: created_at_ms.unwrap_or_else(now_ms),
+        // CLI members have no image_url channel; the toggle is API-only.
+        supports_images: false,
+        health_status: None,
+        health_checked_at_ms: 0,
+        health_detail: String::new(),
       })
     }
   }
@@ -124,6 +140,7 @@ pub fn build_openai_endpoint(base_url: &str) -> String {
   }
 }
 
+#[allow(dead_code)] // kept for unit tests; apply_openai_sse_line is the live path
 pub fn extract_openai_sse_delta(line: &str) -> Option<String> {
   let trimmed = line.trim();
   let payload = trimmed.strip_prefix("data:")?.trim();
@@ -156,6 +173,396 @@ pub fn extract_openai_sse_delta(line: &str) -> Option<String> {
     }
   }
   None
+}
+
+/// Stack v0.5.43 (B4): structured API error kind. Classification is
+/// by HTTP status / transport shape, NEVER by substring-matching the
+/// provider text (the old classifier matched "429" anywhere, so a
+/// reply mentioning 429 could be retried as rate-limit).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApiErrorKind {
+  Auth,
+  Forbidden,
+  ModelNotFound,
+  BadRequest,
+  RateLimited,
+  Server,
+  OtherHttp,
+  Network,
+  Timeout,
+  HtmlResponse,
+  ProviderErrorInBody,
+  StreamInterrupted,
+  ReasoningOnly,
+  Filtered,
+  EmptyReply,
+}
+
+/// Stack v0.5.43 (B4): one structured turn error. `message` is the
+/// localized main text (ui_strings); `detail` is the provider raw
+/// text, shown only as a small suffix + diag log, never as the main
+/// text. `partial` keeps streamed text that arrived before the
+/// failure so the bubble never silently loses it. `transport_retried`
+/// marks a 429 that already exhausted the A1 in-turn retries — the
+/// forwarder auto-retry (8a) must NOT re-dispatch it (total POST per
+/// stage stays at most 3 for a pure 429).
+#[derive(Debug, Clone)]
+pub struct ApiTurnError {
+  pub kind: ApiErrorKind,
+  #[allow(dead_code)] // structured status for diag/health callers
+  pub status: Option<u16>,
+  pub message: String,
+  pub detail: String,
+  pub partial: String,
+  pub transport_retried: bool,
+}
+
+impl ApiTurnError {
+  pub fn new(kind: ApiErrorKind, status: Option<u16>, message: String) -> Self {
+    Self {
+      kind,
+      status,
+      message,
+      detail: String::new(),
+      partial: String::new(),
+      transport_retried: false,
+    }
+  }
+  /// Main localized text + provider detail as a small suffix.
+  pub fn display_message(&self) -> String {
+    let detail: String = self.detail.trim().chars().take(160).collect();
+    if detail.is_empty() || self.message.contains(detail.trim()) {
+      self.message.clone()
+    } else {
+      format!("{} — {}", self.message, detail)
+    }
+  }
+  /// Health mapping (B5): only a real 401 is auth_failed; 429/5xx/
+  /// network/timeout are transient and never exclude the member.
+  pub fn health_status(&self) -> &'static str {
+    match self.kind {
+      ApiErrorKind::Auth => "auth_failed",
+      _ => "failed",
+    }
+  }
+  /// Partial text safe to leave in the bubble: streamed content
+  /// stays, 429 wait progress never does.
+  pub fn clean_partial(&self) -> String {
+    if is_api_wait_progress_text(&self.partial) {
+      String::new()
+    } else {
+      self.partial.clone()
+    }
+  }
+  pub fn is_transient(&self) -> bool {
+    matches!(
+      self.kind,
+      ApiErrorKind::RateLimited
+        | ApiErrorKind::Server
+        | ApiErrorKind::Network
+        | ApiErrorKind::Timeout
+    )
+  }
+}
+
+#[derive(Debug, Clone)]
+pub struct ApiTurnOk {
+  pub text: String,
+  /// True when the provider rejected the image parts (HTTP 400) and
+  /// the turn was resent once without images (B2).
+  pub image_dropped: bool,
+}
+
+/// Stack v0.5.43 (B4): localized main message for an HTTP status.
+/// 401 is auth (NeedsAuth at the caller); 403 stays neutral (WAF /
+/// region / quota are not always auth); 404 names the model; the
+/// 429 wait number is the ACTUAL capped wait, never the raw header.
+pub fn api_error_message(status: u16, wait_secs: u64) -> String {
+  match status {
+    401 => crate::ui_strings::tr("API 密钥被拒绝 — 请检查 Configure (HTTP 401)"),
+    403 => crate::ui_strings::tr(
+      "服务商拒绝了请求 (HTTP 403) — 可能是 WAF/地区/额度，请检查 Configure",
+    ),
+    404 => crate::ui_strings::tr("模型不存在 (HTTP 404) — 请检查 Configure 中的模型名"),
+    400 => crate::ui_strings::tr(
+      "服务商拒绝了请求 (HTTP 400) — 请检查 Configure 中的模型/参数",
+    ),
+    429 => crate::ui_strings::tr_fmt(
+      "被服务商限流 (HTTP 429) — 已重试3次，请在 {} 秒后再试",
+      &[&wait_secs.to_string()],
+    ),
+    500..=599 => crate::ui_strings::tr_fmt(
+      "服务商暂时故障 (HTTP {}) — 请稍后再试",
+      &[&status.to_string()],
+    ),
+    _ => crate::ui_strings::tr_fmt(
+      "服务商返回错误 (HTTP {}) — 请检查 Configure 后重试",
+      &[&status.to_string()],
+    ),
+  }
+}
+
+pub fn api_error_kind_for_status(status: u16) -> ApiErrorKind {
+  match status {
+    401 => ApiErrorKind::Auth,
+    403 => ApiErrorKind::Forbidden,
+    404 => ApiErrorKind::ModelNotFound,
+    400 => ApiErrorKind::BadRequest,
+    429 => ApiErrorKind::RateLimited,
+    500..=599 => ApiErrorKind::Server,
+    _ => ApiErrorKind::OtherHttp,
+  }
+}
+
+/// Stack v0.5.43 (B4): provider raw detail from an error body — the
+/// OpenAI shape (error.message), the flat shape (message), or the
+/// raw body truncated. Detail only; never the main text.
+pub fn provider_error_detail(raw: &str) -> String {
+  let trimmed = raw.trim();
+  if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+    if let Some(m) = v
+      .get("error")
+      .and_then(|e| e.get("message"))
+      .and_then(|m| m.as_str())
+    {
+      return m.trim().chars().take(240).collect();
+    }
+    if let Some(m) = v.get("error").and_then(|e| e.as_str()) {
+      return m.trim().chars().take(240).collect();
+    }
+    if let Some(m) = v.get("message").and_then(|m| m.as_str()) {
+      return m.trim().chars().take(240).collect();
+    }
+  }
+  trimmed.chars().take(240).collect()
+}
+
+/// Stack v0.5.43 (B4): true for the 429 wait progress text in any UI
+/// language — on a terminal error this text must be cleared from
+/// the bubble instead of staying as if it were the reply.
+pub fn is_api_wait_progress_text(text: &str) -> bool {
+  let t = text.trim();
+  t.contains("(429)")
+    && (t.contains("menunggu") || t.contains("waiting") || t.contains("等待"))
+}
+
+/// Stack v0.5.43 (B4): accumulated state of one streamed reply.
+/// reasoning_content is tracked SEPARATELY and never merged into
+/// content (it would pollute history + Review/Relay synthesis).
+#[derive(Debug, Clone, Default)]
+pub struct SseReplyState {
+  pub content: String,
+  pub reasoning: String,
+  pub finish_reason: Option<String>,
+  pub error_detail: Option<String>,
+  pub saw_tool_calls: bool,
+}
+
+/// Text of a message content value: plain string, or the text parts
+/// of a content-parts array (some providers answer that way).
+pub fn openai_content_text(value: Option<&Value>) -> String {
+  match value {
+    Some(Value::String(s)) => s.clone(),
+    Some(Value::Array(parts)) => parts
+      .iter()
+      .filter_map(|p| {
+        p.get("text")
+          .and_then(|t| t.as_str())
+          .map(|s| s.to_string())
+      })
+      .collect::<Vec<_>>()
+      .join(""),
+    _ => String::new(),
+  }
+}
+
+/// Stack v0.5.43 (B4): fold one SSE line into the reply state.
+/// Handles delta.content, delta.reasoning_content, message shapes,
+/// finish_reason, and an error event mid-stream. Pure for harness.
+pub fn apply_openai_sse_line(state: &mut SseReplyState, line: &str) {
+  let trimmed = line.trim();
+  let Some(payload) = trimmed.strip_prefix("data:") else {
+    return;
+  };
+  let payload = payload.trim();
+  if payload.is_empty() || payload == "[DONE]" {
+    return;
+  }
+  let Ok(parsed) = serde_json::from_str::<Value>(payload) else {
+    return;
+  };
+  if let Some(err) = parsed.get("error") {
+    let detail = err
+      .get("message")
+      .and_then(|m| m.as_str())
+      .map(|s| s.to_string())
+      .or_else(|| err.as_str().map(|s| s.to_string()))
+      .unwrap_or_else(|| "provider error event".to_string());
+    if state.error_detail.is_none() {
+      state.error_detail = Some(detail);
+    }
+    return;
+  }
+  let Some(choice) = parsed.get("choices").and_then(|c| c.get(0)) else {
+    return;
+  };
+  if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+    if !fr.is_empty() {
+      state.finish_reason = Some(fr.to_string());
+    }
+  }
+  for holder_key in ["delta", "message"] {
+    let Some(holder) = choice.get(holder_key) else {
+      continue;
+    };
+    let text = openai_content_text(holder.get("content"));
+    if !text.is_empty() {
+      state.content.push_str(&text);
+    }
+    if let Some(r) = holder.get("reasoning_content").and_then(|v| v.as_str()) {
+      state.reasoning.push_str(r);
+    }
+    if holder.get("tool_calls").is_some() {
+      state.saw_tool_calls = true;
+    }
+  }
+  if let Some(text) = choice.get("text").and_then(|v| v.as_str()) {
+    state.content.push_str(text);
+  }
+}
+
+/// Stack v0.5.43 (B4): fold a whole non-streamed JSON body into the
+/// reply state (200 + JSON error and 200 + HTML are handled by the
+/// caller before this). Returns false when the body is an error
+/// object with no choices.
+pub fn apply_openai_json_body(state: &mut SseReplyState, parsed: &Value) -> bool {
+  if parsed.get("choices").is_none() {
+    if let Some(err) = parsed.get("error") {
+      let detail = err
+        .get("message")
+        .and_then(|m| m.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| err.as_str().map(|s| s.to_string()))
+        .unwrap_or_else(|| "provider error".to_string());
+      state.error_detail = Some(detail);
+      return false;
+    }
+    return false;
+  }
+  let Some(choice) = parsed.get("choices").and_then(|c| c.get(0)) else {
+    return false;
+  };
+  if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
+    if !fr.is_empty() {
+      state.finish_reason = Some(fr.to_string());
+    }
+  }
+  if let Some(msg) = choice.get("message") {
+    state.content = openai_content_text(msg.get("content"));
+    if let Some(r) = msg.get("reasoning_content").and_then(|v| v.as_str()) {
+      state.reasoning = r.to_string();
+    }
+    if msg.get("tool_calls").is_some() {
+      state.saw_tool_calls = true;
+    }
+  } else if let Some(text) = choice.get("text").and_then(|v| v.as_str()) {
+    state.content = text.to_string();
+  }
+  true
+}
+
+/// Stack v0.5.43 (B4): terminal decision for a finished reply state.
+/// Partial text is never declared Done without a label: length /
+/// filter finishes append the label; an error event or empty
+/// content is an Error that still carries the partial text.
+pub fn finish_openai_reply(state: &SseReplyState) -> Result<String, ApiTurnError> {
+  let content = state.content.trim().to_string();
+  if let Some(detail) = &state.error_detail {
+    let mut err = ApiTurnError::new(
+      ApiErrorKind::ProviderErrorInBody,
+      None,
+      crate::ui_strings::tr("服务商在响应中返回了错误"),
+    );
+    err.detail = detail.clone();
+    err.partial = content;
+    return Err(err);
+  }
+  match state.finish_reason.as_deref() {
+    Some("content_filter") => {
+      if content.is_empty() {
+        return Err(ApiTurnError::new(
+          ApiErrorKind::Filtered,
+          None,
+          crate::ui_strings::tr("回复被服务商过滤器拦截"),
+        ));
+      }
+      return Ok(format!(
+        "{}\n{}",
+        content,
+        crate::ui_strings::tr("[被服务商过滤器停止]")
+      ));
+    }
+    Some("length") if !content.is_empty() => {
+      return Ok(format!(
+        "{}\n{}",
+        content,
+        crate::ui_strings::tr("…[已截断：达到服务商 token 上限]")
+      ));
+    }
+    _ => {}
+  }
+  if content.is_empty() {
+    if !state.reasoning.trim().is_empty() || state.saw_tool_calls {
+      return Err(ApiTurnError::new(
+        ApiErrorKind::ReasoningOnly,
+        None,
+        crate::ui_strings::tr("模型只返回了思考过程，没有正式回答 — 请重试或换模型"),
+      ));
+    }
+    return Err(ApiTurnError::new(
+      ApiErrorKind::EmptyReply,
+      None,
+      crate::ui_strings::tr("服务商未返回有效回复文本"),
+    ));
+  }
+  Ok(content)
+}
+
+/// Stack v0.5.43 (B2): copy of the messages with every image_url
+/// part removed (text parts kept) — the resend-without-image body.
+pub fn strip_image_parts(messages: &[Value]) -> Vec<Value> {
+  messages
+    .iter()
+    .map(|m| {
+      let mut m = m.clone();
+      if let Some(parts) = m.get("content").and_then(|c| c.as_array()).cloned() {
+        let kept: Vec<Value> = parts
+          .into_iter()
+          .filter(|p| p.get("type").and_then(|t| t.as_str()) != Some("image_url"))
+          .collect();
+        if kept.len() == 1 {
+          if let Some(text) = kept[0].get("text").and_then(|t| t.as_str()) {
+            m["content"] = Value::String(text.to_string());
+            return m;
+          }
+        }
+        m["content"] = Value::Array(kept);
+      }
+      m
+    })
+    .collect()
+}
+
+pub fn messages_have_images(messages: &[Value]) -> bool {
+  messages.iter().any(|m| {
+    m.get("content")
+      .and_then(|c| c.as_array())
+      .is_some_and(|parts| {
+        parts
+          .iter()
+          .any(|p| p.get("type").and_then(|t| t.as_str()) == Some("image_url"))
+      })
+  })
 }
 
 #[cfg_attr(not(desktop), allow(dead_code))]
@@ -191,7 +598,10 @@ pub fn api_429_retry_delay(
   }
   if let Some(raw) = retry_after {
     if let Some(secs) = parse_retry_after_secs(raw) {
-      return Some(Duration::from_secs(secs.min(120)));
+      // Stack v0.5.43 (B4): floor of 2 s — Retry-After: 0 (or a past
+      // HTTP-date) must not become an instant hammer retry; cap
+      // stays 120 s. HTTP-date parsing above is unchanged.
+      return Some(Duration::from_secs(secs.clamp(2, 120)));
     }
   }
   Some(Duration::from_secs(if attempt == 1 { 5 } else { 15 }))
@@ -277,216 +687,530 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
   era * 146_097 + doe - 719_468
 }
 
+/// Stack v0.5.43 (B4) streaming-aware timeouts: connect 15 s, first
+/// response 180 s (reasoning models think before headers), idle
+/// between chunks 120 s (a flowing stream is NEVER killed by a
+/// total-request clock — the old flat 120 s did exactly that),
+/// absolute turn cap 600 s (aligns with the 600 s poll / 630 s
+/// Review stage window so one API turn cannot outlive its stage).
+pub const API_CONNECT_TIMEOUT_SECS: u64 = 15;
+pub const API_FIRST_RESPONSE_TIMEOUT_SECS: u64 = 180;
+pub const API_STREAM_IDLE_TIMEOUT_SECS: u64 = 120;
+pub const API_TURN_TOTAL_TIMEOUT_SECS: u64 = 600;
+
 pub async fn execute_openai_api_turn<F>(
   agent: &ExternalAgentRecord,
-  system_prompt: &str,
-  user_prompt: &str,
+  messages: Vec<Value>,
   mut on_progress: F,
-) -> Result<String, String>
+) -> Result<ApiTurnOk, ApiTurnError>
 where
   F: FnMut(String),
 {
   let endpoint = build_openai_endpoint(&agent.base_url);
   let client = crate::platform::new_reqwest_client_builder()
-    .connect_timeout(Duration::from_secs(15))
-    .timeout(Duration::from_secs(120))
+    .connect_timeout(Duration::from_secs(API_CONNECT_TIMEOUT_SECS))
     .build()
-    .map_err(|e| format!("Failed to initialize the API HTTP client: {e}"))?;
+    .map_err(|e| {
+      let mut err = ApiTurnError::new(
+        ApiErrorKind::Network,
+        None,
+        crate::ui_strings::tr("无法连接服务商 (网络) — 请检查连接后重试"),
+      );
+      err.detail = e.to_string();
+      err
+    })?;
 
-  let mut messages = Vec::new();
-  if !system_prompt.trim().is_empty() {
-    messages.push(serde_json::json!({
-      "role": "system",
-      "content": system_prompt.trim()
-    }));
-  }
-  messages.push(serde_json::json!({
-    "role": "user",
-    "content": user_prompt
-  }));
-
-  let body = serde_json::json!({
-    "model": agent.model,
-    "stream": true,
-    "messages": messages,
-  });
-
-  let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("Failed to serialize the API request: {e}"))?;
-  // Stack v0.5.41 (A1): retry ONLY HTTP 429 (and only on the initial
-  // POST, before streaming starts — a 429 cannot appear mid-stream).
-  // Any other status, and any transport error, still fail exactly
-  // once, as before. Max 3 attempts total; the wait is Retry-After
-  // when the provider sends one, else backoff 5 s -> 15 s (see
-  // api_429_retry_delay). The sleep is async and the total backoff
-  // (~20 s) fits the Review stage budget (270/630 s); the 1-on-1
-  // path has no turn timeout around this call, only the 120 s
-  // per-request client timeout.
-  let mut resp: reqwest::Response;
+  let turn_deadline = Instant::now() + Duration::from_secs(API_TURN_TOTAL_TIMEOUT_SECS);
+  let mut current_messages = messages;
+  let mut image_dropped = false;
+  // A1: attempt counts 429 retries only (max 3 POSTs for a pure
+  // 429). The image resend is a separate one-shot flag.
   let mut attempt: u32 = 0;
   let mut last_wait_secs: u64 = 0;
   loop {
     attempt += 1;
+    let body = serde_json::json!({
+      "model": agent.model,
+      "stream": true,
+      "messages": current_messages,
+    });
+    let body_bytes = serde_json::to_vec(&body).map_err(|e| {
+      let mut err = ApiTurnError::new(
+        ApiErrorKind::OtherHttp,
+        None,
+        crate::ui_strings::tr("服务商未返回有效回复文本"),
+      );
+      err.detail = e.to_string();
+      err
+    })?;
     let mut req = client
       .post(&endpoint)
       .header(reqwest::header::CONTENT_TYPE, "application/json")
-      .body(body_bytes.clone());
+      .body(body_bytes);
     if !agent.api_key.trim().is_empty() {
       req = req.bearer_auth(agent.api_key.trim());
     }
-    resp = req
-      .send()
-      .await
-      .map_err(|e| format!("Failed to call the model API: {e}"))?;
-    if resp.status().as_u16() != 429 {
-      break;
-    }
-    let retry_after = resp
-      .headers()
-      .get(reqwest::header::RETRY_AFTER)
-      .and_then(|v| v.to_str().ok())
-      .map(|s| s.to_string());
-    let raw_err = resp.text().await.unwrap_or_default();
-    let msg = serde_json::from_str::<Value>(&raw_err)
-      .ok()
-      .and_then(|v| {
-        v.get("error")
-          .and_then(|e| e.get("message"))
-          .and_then(|m| m.as_str())
-          .map(|s| s.to_string())
-      })
-      .unwrap_or_else(|| raw_err.chars().take(240).collect());
-    match api_429_retry_delay(429, attempt, retry_after.as_deref()) {
-      Some(delay) => {
-        last_wait_secs = delay.as_secs();
-        crate::diag_log::diag_log(&format!(
-          "[api-429] {} attempt {attempt} got HTTP 429 — waiting {}s before retry",
-          agent.name,
-          delay.as_secs()
-        ));
-        on_progress(format!(
-          "Dibatasi provider (429) — menunggu {} detik lalu mencoba lagi…",
-          delay.as_secs()
-        ));
-        tokio::time::sleep(delay).await;
-      }
-      None => {
-        // Stack v0.5.42 (A1-logging): the 3rd attempt's 429 used to
-        // return silently — the log showed only 2 [api-429] lines,
-        // so a failed turn looked like a single retry instead of the
-        // full 3 attempts. One line, no behaviour change.
-        crate::diag_log::diag_log(&format!(
-          "[api-429] {} attempt {attempt} got HTTP 429 — no retry left (max 3 attempts)",
-          agent.name
-        ));
-        let wait_hint = retry_after
-          .as_deref()
-          .and_then(parse_retry_after_secs)
-          .unwrap_or_else(|| last_wait_secs.max(15));
-        return Err(format!(
-          "HTTP 429: {} (sudah retry 3x, masih dibatasi — coba lagi dalam {} detik)",
-          msg.trim(),
-          wait_hint
-        ));
-      }
-    }
-  }
-
-  let status = resp.status();
-  if !status.is_success() {
-    let raw_err = resp.text().await.unwrap_or_default();
-    let msg = serde_json::from_str::<Value>(&raw_err)
-      .ok()
-      .and_then(|v| {
-        v.get("error")
-          .and_then(|e| e.get("message"))
-          .and_then(|m| m.as_str())
-          .map(|s| s.to_string())
-      })
-      .unwrap_or_else(|| raw_err.chars().take(240).collect());
-    return Err(format!("HTTP {}: {}", status.as_u16(), msg.trim()));
-  }
-
-  let content_type = resp
-    .headers()
-    .get(reqwest::header::CONTENT_TYPE)
-    .and_then(|v| v.to_str().ok())
-    .unwrap_or("")
-    .to_ascii_lowercase();
-
-  if !content_type.contains("text/event-stream") && content_type.contains("json") {
-    let raw_json = resp
-      .text()
-      .await
-      .map_err(|e| format!("Failed to read the model response: {e}"))?;
-    let parsed: Value =
-      serde_json::from_str(&raw_json).map_err(|e| format!("Failed to parse the model JSON: {e}"))?;
-    let reply = parsed
-      .get("choices")
-      .and_then(|c| c.get(0))
-      .and_then(|c0| c0.get("message"))
-      .and_then(|m| m.get("content"))
-      .and_then(|v| v.as_str())
-      .map(|s| s.trim().to_string())
-      .filter(|s| !s.is_empty())
-      .ok_or_else(|| "The API JSON response is missing reply content".to_string())?;
-    return Ok(reply);
-  }
-
-  let mut accumulated = String::new();
-  let mut line_buf: Vec<u8> = Vec::new();
-  let mut raw_fallback: Vec<u8> = Vec::new();
-  let mut last_emit = Instant::now() - Duration::from_secs(1);
-
-  while let Some(chunk) = resp
-    .chunk()
+    let send_fut = req.send();
+    let resp = match tokio::time::timeout(
+      Duration::from_secs(API_FIRST_RESPONSE_TIMEOUT_SECS),
+      send_fut,
+    )
     .await
-    .map_err(|e| format!("Streaming the API response was interrupted: {e}"))?
-  {
-    if raw_fallback.len() < 16384 {
-      let take = (16384 - raw_fallback.len()).min(chunk.len());
-      raw_fallback.extend_from_slice(&chunk[..take]);
-    }
-    line_buf.extend_from_slice(&chunk);
-    while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
-      let line_bytes: Vec<u8> = line_buf.drain(..=pos).collect();
-      let line = String::from_utf8_lossy(&line_bytes);
-      if let Some(delta) = extract_openai_sse_delta(&line) {
-        accumulated.push_str(&delta);
+    {
+      Ok(Ok(r)) => r,
+      Ok(Err(e)) => {
+        let kind = if e.is_timeout() {
+          ApiErrorKind::Timeout
+        } else {
+          ApiErrorKind::Network
+        };
+        let mut err = ApiTurnError::new(
+          kind,
+          None,
+          if kind == ApiErrorKind::Timeout {
+            crate::ui_strings::tr("服务商无响应 (超时) — 请重试")
+          } else {
+            crate::ui_strings::tr("无法连接服务商 (网络) — 请检查连接后重试")
+          },
+        );
+        err.detail = e.to_string();
+        crate::diag_log::diag_log(&format!(
+          "[api-error] {} kind={kind:?} detail={}",
+          agent.name, err.detail
+        ));
+        return Err(err);
+      }
+      Err(_) => {
+        return Err(ApiTurnError::new(
+          ApiErrorKind::Timeout,
+          None,
+          crate::ui_strings::tr("服务商无响应 (超时) — 请重试"),
+        ));
+      }
+    };
+
+    let status = resp.status().as_u16();
+    if status == 429 {
+      let retry_after = resp
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_string());
+      let raw_err = resp.text().await.unwrap_or_default();
+      match api_429_retry_delay(429, attempt, retry_after.as_deref()) {
+        Some(delay) => {
+          last_wait_secs = delay.as_secs();
+          crate::diag_log::diag_log(&format!(
+            "[api-429] {} attempt {attempt} got HTTP 429 — waiting {}s before retry",
+            agent.name,
+            delay.as_secs()
+          ));
+          on_progress(crate::ui_strings::tr_fmt(
+            "被服务商限流 (429) — 等待 {} 秒后重试…",
+            &[&delay.as_secs().to_string()],
+          ));
+          tokio::time::sleep(delay).await;
+          continue;
+        }
+        None => {
+          crate::diag_log::diag_log(&format!(
+            "[api-429] {} attempt {attempt} got HTTP 429 — no retry left (max 3 attempts)",
+            agent.name
+          ));
+          // Wait hint = actual capped wait (floor 2, cap 120),
+          // never the raw header value.
+          let wait_hint = retry_after
+            .as_deref()
+            .and_then(parse_retry_after_secs)
+            .map(|secs| secs.clamp(2, 120))
+            .unwrap_or_else(|| last_wait_secs.max(15));
+          let mut err = ApiTurnError::new(
+            ApiErrorKind::RateLimited,
+            Some(429),
+            api_error_message(429, wait_hint),
+          );
+          err.detail = provider_error_detail(&raw_err);
+          err.transport_retried = true;
+          return Err(err);
+        }
       }
     }
-    if !accumulated.is_empty() && last_emit.elapsed() >= Duration::from_millis(180) {
-      last_emit = Instant::now();
-      on_progress(accumulated.trim().to_string());
-    }
-  }
 
-  if !line_buf.is_empty() {
-    let line = String::from_utf8_lossy(&line_buf);
-    if let Some(delta) = extract_openai_sse_delta(&line) {
-      accumulated.push_str(&delta);
+    if !(200..300).contains(&status) {
+      let raw_err = resp.text().await.unwrap_or_default();
+      // B2: provider rejected the request while images were attached
+      // (400) — resend ONCE without images instead of failing every
+      // manual Retry the same way. Caller marks the member so later
+      // turns skip images until the record is edited.
+      if status == 400 && !image_dropped && messages_have_images(&current_messages) {
+        crate::diag_log::diag_log(&format!(
+          "[api-image] {} HTTP 400 with images — resending once without images detail={}",
+          agent.name,
+          provider_error_detail(&raw_err)
+        ));
+        current_messages = strip_image_parts(&current_messages);
+        image_dropped = true;
+        attempt = attempt.saturating_sub(1);
+        continue;
+      }
+      let mut err = ApiTurnError::new(
+        api_error_kind_for_status(status),
+        Some(status),
+        api_error_message(status, 0),
+      );
+      err.detail = provider_error_detail(&raw_err);
+      crate::diag_log::diag_log(&format!(
+        "[api-error] {} status={status} detail={}",
+        agent.name, err.detail
+      ));
+      return Err(err);
     }
-  }
 
-  if accumulated.trim().is_empty() && !raw_fallback.is_empty() {
-    let text_fallback = String::from_utf8_lossy(&raw_fallback);
-    if let Ok(parsed) = serde_json::from_str::<Value>(text_fallback.trim()) {
-      if let Some(content) = parsed
-        .get("choices")
-        .and_then(|c| c.get(0))
-        .and_then(|c0| c0.get("message"))
-        .and_then(|m| m.get("content"))
-        .and_then(|v| v.as_str())
+    // 2xx: SSE stream, plain JSON, or a non-OpenAI shape (HTML page,
+    // JSON error object). All fold into SseReplyState.
+    let content_type = resp
+      .headers()
+      .get(reqwest::header::CONTENT_TYPE)
+      .and_then(|v| v.to_str().ok())
+      .unwrap_or("")
+      .to_ascii_lowercase();
+    let mut resp = resp;
+    let mut state = SseReplyState::default();
+    if !content_type.contains("text/event-stream") {
+      // Read the whole body with the idle bound per chunk.
+      let mut raw: Vec<u8> = Vec::new();
+      loop {
+        match tokio::time::timeout(
+          Duration::from_secs(API_STREAM_IDLE_TIMEOUT_SECS),
+          resp.chunk(),
+        )
+        .await
+        {
+          Ok(Ok(Some(chunk))) => {
+            raw.extend_from_slice(&chunk);
+            if Instant::now() > turn_deadline {
+              break;
+            }
+          }
+          Ok(Ok(None)) => break,
+          Ok(Err(e)) => {
+            let mut err = ApiTurnError::new(
+              ApiErrorKind::StreamInterrupted,
+              None,
+              crate::ui_strings::tr("回复在流式传输中中断 — 上面是不完整内容，请重试"),
+            );
+            err.detail = e.to_string();
+            return Err(err);
+          }
+          Err(_) => {
+            return Err(ApiTurnError::new(
+              ApiErrorKind::Timeout,
+              None,
+              crate::ui_strings::tr("服务商无响应 (超时) — 请重试"),
+            ));
+          }
+        }
+      }
+      let text = String::from_utf8_lossy(&raw);
+      let trimmed = text.trim();
+      if trimmed.starts_with('<') || content_type.contains("text/html") {
+        let mut err = ApiTurnError::new(
+          ApiErrorKind::HtmlResponse,
+          Some(status),
+          crate::ui_strings::tr(
+            "服务商返回了 HTML 页面而非 API 响应 — 请检查 Configure 中的 base URL",
+          ),
+        );
+        err.detail = trimmed.chars().take(160).collect();
+        return Err(err);
+      }
+      // Some providers ignore stream:true and answer SSE anyway
+      // without the event-stream content type.
+      if trimmed.starts_with("data:") {
+        for line in trimmed.lines() {
+          apply_openai_sse_line(&mut state, line);
+        }
+      } else {
+        match serde_json::from_str::<Value>(trimmed) {
+          Ok(parsed) => {
+            apply_openai_json_body(&mut state, &parsed);
+          }
+          Err(e) => {
+            let mut err = ApiTurnError::new(
+              ApiErrorKind::ProviderErrorInBody,
+              Some(status),
+              crate::ui_strings::tr("服务商在响应中返回了错误"),
+            );
+            err.detail = format!("{e}: {}", trimmed.chars().take(160).collect::<String>());
+            return Err(err);
+          }
+        }
+      }
+      let text = finish_openai_reply(&state)?;
+      return Ok(ApiTurnOk {
+        text,
+        image_dropped,
+      });
+    }
+
+    // SSE streaming with idle + total bounds. Partial text streams
+    // to the bubble; reasoning never does.
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    loop {
+      if Instant::now() > turn_deadline {
+        let mut err = ApiTurnError::new(
+          ApiErrorKind::Timeout,
+          None,
+          crate::ui_strings::tr("服务商无响应 (超时) — 请重试"),
+        );
+        err.partial = state.content.trim().to_string();
+        return Err(err);
+      }
+      let chunk = match tokio::time::timeout(
+        Duration::from_secs(API_STREAM_IDLE_TIMEOUT_SECS),
+        resp.chunk(),
+      )
+      .await
       {
-        accumulated = content.to_string();
+        Ok(Ok(Some(c))) => c,
+        Ok(Ok(None)) => break,
+        Ok(Err(e)) => {
+          let mut err = ApiTurnError::new(
+            ApiErrorKind::StreamInterrupted,
+            None,
+            crate::ui_strings::tr("回复在流式传输中中断 — 上面是不完整内容，请重试"),
+          );
+          err.detail = e.to_string();
+          err.partial = state.content.trim().to_string();
+          return Err(err);
+        }
+        Err(_) => {
+          let mut err = ApiTurnError::new(
+            ApiErrorKind::Timeout,
+            None,
+            crate::ui_strings::tr("服务商无响应 (超时) — 请重试"),
+          );
+          err.partial = state.content.trim().to_string();
+          return Err(err);
+        }
+      };
+      line_buf.extend_from_slice(&chunk);
+      while let Some(pos) = line_buf.iter().position(|&b| b == b'\n') {
+        let line_bytes: Vec<u8> = line_buf.drain(..=pos).collect();
+        let line = String::from_utf8_lossy(&line_bytes);
+        apply_openai_sse_line(&mut state, &line);
+      }
+      if !state.content.trim().is_empty()
+        && last_emit.elapsed() >= Duration::from_millis(180)
+      {
+        last_emit = Instant::now();
+        on_progress(state.content.trim().to_string());
+      }
+    }
+    if !line_buf.is_empty() {
+      let line = String::from_utf8_lossy(&line_buf);
+      apply_openai_sse_line(&mut state, &line);
+    }
+    let text = finish_openai_reply(&state)?;
+    return Ok(ApiTurnOk {
+      text,
+      image_dropped,
+    });
+  }
+}
+
+/// Stack v0.5.43 (B5): test-connection result. `status` is one of
+/// ok / auth_failed / failed / inconclusive. Inconclusive means the
+/// cheap probe cannot judge (provider has no /models endpoint, CLI
+/// on mobile) — it must never mark the member unhealthy.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalTestResult {
+  pub ok: bool,
+  pub status: String,
+  pub detail: String,
+  pub checked_at_ms: u64,
+}
+
+/// Pure status decision for a GET /models probe (B5). Exactly one
+/// request is made by the caller; there is no A1 retry here, so a
+/// test never burns 3 requests of a rate-limited provider.
+pub fn classify_models_probe(
+  status: u16,
+  model_listed: Option<bool>,
+) -> (bool, &'static str) {
+  match status {
+    200..=299 => match model_listed {
+      Some(true) => (true, "ok"),
+      Some(false) => (false, "failed"),
+      None => (true, "ok"),
+    },
+    401 => (false, "auth_failed"),
+    404 | 405 | 501 => (false, "inconclusive"),
+    _ => (false, "failed"),
+  }
+}
+
+pub fn build_models_endpoint(base_url: &str) -> String {
+  let clean = base_url.trim().trim_end_matches('/');
+  let base = clean.strip_suffix("/chat/completions").unwrap_or(clean);
+  format!("{base}/models")
+}
+
+/// Stack v0.5.43 (B5): ONE GET /models request, short timeout, no
+/// retry. Passing /models proves the key + endpoint, NOT that the
+/// model can chat — the detail label says so honestly.
+pub async fn test_openai_connection(agent: &ExternalAgentRecord) -> ExternalTestResult {
+  let checked_at_ms = now_ms();
+  let endpoint = build_models_endpoint(&agent.base_url);
+  let client = match crate::platform::new_reqwest_client_builder()
+    .connect_timeout(Duration::from_secs(10))
+    .timeout(Duration::from_secs(15))
+    .build()
+  {
+    Ok(c) => c,
+    Err(e) => {
+      return ExternalTestResult {
+        ok: false,
+        status: "failed".to_string(),
+        detail: e.to_string(),
+        checked_at_ms,
+      }
+    }
+  };
+  let mut req = client.get(&endpoint);
+  if !agent.api_key.trim().is_empty() {
+    req = req.bearer_auth(agent.api_key.trim());
+  }
+  match req.send().await {
+    Ok(resp) => {
+      let status = resp.status().as_u16();
+      let raw = resp.text().await.unwrap_or_default();
+      let model_listed = serde_json::from_str::<Value>(&raw).ok().and_then(|v| {
+        let data = v.get("data")?.as_array()?;
+        Some(
+          data
+            .iter()
+            .any(|m| m.get("id").and_then(|i| i.as_str()) == Some(agent.model.trim())),
+        )
+      });
+      let (ok, st) = classify_models_probe(status, model_listed);
+      let detail = match (st, model_listed) {
+        ("ok", Some(true)) => crate::ui_strings::tr(
+          "连接正常：模型已在服务商列表中（未验证能否对话）",
+        ),
+        ("failed", Some(false)) => {
+          crate::ui_strings::tr("已连接，但模型不在服务商列表中 — 请检查模型名")
+        }
+        ("inconclusive", _) => crate::ui_strings::tr(
+          "服务商不支持模型列表接口，无法判定 — 保存后发一条消息验证",
+        ),
+        _ => {
+          let main = api_error_message(status, 0);
+          let det = provider_error_detail(&raw);
+          if det.is_empty() {
+            main
+          } else {
+            format!("{main} — {}", det.chars().take(160).collect::<String>())
+          }
+        }
+      };
+      ExternalTestResult {
+        ok,
+        status: st.to_string(),
+        detail,
+        checked_at_ms,
+      }
+    }
+    Err(e) => ExternalTestResult {
+      ok: false,
+      status: "failed".to_string(),
+      detail: format!(
+        "{} — {e}",
+        crate::ui_strings::tr("无法连接服务商 (网络) — 请检查连接后重试")
+      ),
+      checked_at_ms,
+    },
+  }
+}
+
+/// Stack v0.5.43 (B5): CLI probe — binary exists + --version, desktop
+/// only, 5 s bound. Never runs the member's configured args.
+#[cfg(desktop)]
+pub fn test_cli_connection(agent: &ExternalAgentRecord) -> ExternalTestResult {
+  let checked_at_ms = now_ms();
+  let cmd_name = agent.command.trim().to_string();
+  let mut cmd = Command::new(&cmd_name);
+  cmd.arg("--version");
+  if let Some(path_val) = build_augmented_path() {
+    cmd.env("PATH", path_val);
+  }
+  cmd.stdin(Stdio::null());
+  cmd.stdout(Stdio::piped());
+  cmd.stderr(Stdio::piped());
+  #[cfg(windows)]
+  {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x08000000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+  }
+  match cmd.spawn() {
+    Err(_) => ExternalTestResult {
+      ok: false,
+      status: "failed".to_string(),
+      detail: crate::ui_strings::tr_fmt("找不到 CLI 程序「{}」", &[&cmd_name]),
+      checked_at_ms,
+    },
+    Ok(mut child) => {
+      let deadline = Instant::now() + Duration::from_secs(5);
+      loop {
+        match child.try_wait() {
+          Ok(Some(_status)) => {
+            let mut out = String::new();
+            if let Some(mut so) = child.stdout.take() {
+              let _ = so.read_to_string(&mut out);
+            }
+            let version: String = out.trim().lines().next().unwrap_or("").chars().take(80).collect();
+            return ExternalTestResult {
+              ok: true,
+              status: "ok".to_string(),
+              detail: crate::ui_strings::tr_fmt(
+                "CLI 程序可运行：{}",
+                &[&if version.is_empty() {
+                  cmd_name.clone()
+                } else {
+                  version
+                }],
+              ),
+              checked_at_ms,
+            };
+          }
+          Ok(None) => {
+            if Instant::now() > deadline {
+              let _ = child.kill();
+              let _ = child.wait();
+              return ExternalTestResult {
+                ok: false,
+                status: "inconclusive".to_string(),
+                detail: crate::ui_strings::tr("服务商无响应 (超时) — 请重试"),
+                checked_at_ms,
+              };
+            }
+            std::thread::sleep(Duration::from_millis(60));
+          }
+          Err(e) => {
+            return ExternalTestResult {
+              ok: false,
+              status: "failed".to_string(),
+              detail: e.to_string(),
+              checked_at_ms,
+            }
+          }
+        }
       }
     }
   }
-
-  let final_text = accumulated.trim().to_string();
-  if final_text.is_empty() {
-    return Err("The model API did not return valid reply text".to_string());
-  }
-  Ok(final_text)
 }
 
 #[cfg(desktop)]
@@ -756,6 +1480,7 @@ mod tests {
       vec![],
       None,
       None,
+      false,
     );
     assert!(bad_url.is_err());
 
@@ -770,6 +1495,7 @@ mod tests {
       vec![],
       None,
       None,
+      true,
     )
     .expect("localhost http should succeed");
     assert_eq!(local_ok.base_url, "http://127.0.0.1:11434/v1");
@@ -785,6 +1511,7 @@ mod tests {
       vec!["-p".into()],
       Some("/tmp"),
       None,
+      false,
     )
     .expect("cli agent should succeed");
     assert_eq!(cli_ok.command, "claude");

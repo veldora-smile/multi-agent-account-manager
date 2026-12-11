@@ -20,7 +20,8 @@ mod updater;
 
 use platform::ProxyTestResult;
 use session_manager::{
-  ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult, SessionManager, APP_TITLE,
+  ImportSyncBundleResponse, ManagerSnapshot, ScanQrResult, SessionManager,
+  UpsertExternalAgentResult, APP_TITLE,
 };
 use site_adapters::SiteAdaptersSnapshot;
 use storage::{
@@ -1266,6 +1267,24 @@ async fn delete_direct_chat_topic(
 }
 
 #[tauri::command]
+async fn rename_direct_chat_topic(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  uuid: String,
+  topic_id: String,
+  title: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("This action is only available from the account manager page".to_string());
+  }
+  mgr
+    .rename_direct_chat_topic(&app, &provider_id, &uuid, &topic_id, &title)
+    .await
+}
+
+#[tauri::command]
 async fn save_prompt_template(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -1858,12 +1877,49 @@ async fn upsert_external_agent(
   command: String,
   args: Vec<String>,
   workdir: Option<String>,
-) -> Result<ManagerSnapshot, String> {
+  supports_images: bool,
+) -> Result<UpsertExternalAgentResult, String> {
   if webview.label() != "manager" {
     return Err("This action is only available from the account manager page".to_string());
   }
   mgr
-    .upsert_external_agent(id, kind, name, base_url, api_key, model, command, args, workdir)
+    .upsert_external_agent(
+      id,
+      kind,
+      name,
+      base_url,
+      api_key,
+      model,
+      command,
+      args,
+      workdir,
+      supports_images,
+    )
+    .await
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn test_external_agent(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: Option<String>,
+  kind: ExternalAgentKind,
+  name: String,
+  base_url: String,
+  api_key: String,
+  model: String,
+  command: String,
+  args: Vec<String>,
+  workdir: Option<String>,
+) -> Result<group_transport::ExternalTestResult, String> {
+  if webview.label() != "manager" {
+    return Err("This action is only available from the account manager page".to_string());
+  }
+  mgr
+    .test_external_agent(
+      id, kind, name, base_url, api_key, model, command, args, workdir,
+    )
     .await
 }
 
@@ -2746,6 +2802,7 @@ pub fn run() {
       test_reply_notification,
       switch_direct_chat_topic,
       delete_direct_chat_topic,
+      rename_direct_chat_topic,
       save_prompt_template,
       delete_prompt_template,
       add_custom_provider,
@@ -2766,6 +2823,7 @@ pub fn run() {
       append_group_shared_context,
       upsert_external_agent,
       delete_external_agent,
+      test_external_agent,
       update_group_workflow,
       set_group_muted,
       set_group_member_muted,

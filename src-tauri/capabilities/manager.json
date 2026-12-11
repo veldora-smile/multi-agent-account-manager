@@ -140,6 +140,8 @@
     "allow-begin-upload",
     "allow-append-upload-chunk",
     "allow-finish-upload",
-    "allow-cancel-upload"
+    "allow-cancel-upload",
+    "allow-rename-direct-chat-topic",
+    "allow-test-external-agent"
   ]
 }

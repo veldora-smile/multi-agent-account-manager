@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-rename-direct-chat-topic"
+description = "Enables the rename_direct_chat_topic command without any pre-configured scope."
+commands.allow = ["rename_direct_chat_topic"]
+
+[[permission]]
+identifier = "deny-rename-direct-chat-topic"
+description = "Denies the rename_direct_chat_topic command without any pre-configured scope."
+commands.deny = ["rename_direct_chat_topic"]

@@ -4410,6 +4410,16 @@ pub struct ManagerSnapshot {
   pub prompt_templates: Vec<PromptTemplate>,
 }
 
+/// Stack v0.5.43 (B7): upsert returns the snapshot AND the member
+/// id, so the wizard can open the new member chat without guessing
+/// from a snapshot diff.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpsertExternalAgentResult {
+  pub snapshot: ManagerSnapshot,
+  pub id: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProxyPoolNodeTestResult {
@@ -4820,6 +4830,11 @@ struct InnerState {
   active_relay_drop: Option<crate::sync_bundle::ActiveRelayDrop>,
   pending_open_urls: HashMap<AccountKey, String>,
   protocol_capture_enabled: bool,
+  /// Stack v0.5.43 (B2): external members whose provider rejected
+  /// image parts (HTTP 400) this session — later turns skip images
+  /// instead of paying a failed request every turn. Cleared when
+  /// the record is edited (toggle/model/key change).
+  ext_image_rejected: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -5346,11 +5361,32 @@ fn is_forward_send_stage_error(error: Option<&str>) -> bool {
   {
     return false;
   }
+  // Stack v0.5.43 (B4): structured code first. A 429 that already
+  // exhausted the A1 transport retries (3 POSTs) is NEVER
+  // re-dispatched by 8a — total POST per stage/hop stays at most
+  // 3 for a pure 429 (Review and Relay alike). Other structured
+  // codes: only 429 (not yet retried) and 502/503/504 are
+  // send-stage; 400/401/403/404 and friends fail deterministically.
+  if let Some(code) = parse_structured_http_code(e) {
+    if is_transport_retried_429(e) {
+      return false;
+    }
+    return matches!(code, 429 | 502 | 503 | 504);
+  }
   let lower = e.to_ascii_lowercase();
-  e.contains("HTTP 429")
-    || e.contains("429")
-    || e.contains("502")
-    || lower.contains("noise")
+  // Localized network marker from B4 (id/en/zh) + legacy transport
+  // phrases. Timeout is excluded: the prompt may have arrived.
+  if lower.contains("(jaringan)")
+    || lower.contains("(network)")
+    || e.contains("(网络)")
+  {
+    return true;
+  }
+  if lower.contains("(timeout)") || e.contains("(超时)") {
+    return false;
+  }
+  (lower.contains("noise")
+    && (lower.contains("failed") || lower.contains("502") || lower.contains("closed")))
     || lower.contains("connection failed")
     || lower.contains("connection reset")
     || lower.contains("connection refused")
@@ -5358,22 +5394,30 @@ fn is_forward_send_stage_error(error: Option<&str>) -> bool {
     || lower.contains("failed to call the model api")
     || lower.contains("failed to send")
     || lower.contains("send failed")
+    || lower.contains("http error: 502")
 }
 
 /// Stack v0.5.42 (8a): short kind of a send-stage error for the
 /// auto-retry diag line. Only called for errors the classifier
 /// above already accepted; anything else reports "send-error".
 fn forward_send_stage_error_kind(error: &str) -> &'static str {
-  if error.contains("429") {
-    "http-429"
-  } else if error.contains("502") {
-    "http-502"
-  } else if error.starts_with("__STACK_ERR_MUSE_BASELINE_FAILED__") {
+  if let Some(code) = parse_structured_http_code(error) {
+    return match code {
+      429 => "http-429",
+      502 => "http-502",
+      503 => "http-503",
+      504 => "http-504",
+      _ => "send-error",
+    };
+  }
+  if error.starts_with("__STACK_ERR_MUSE_BASELINE_FAILED__") {
     "baseline-failed"
   } else if error.starts_with("__STACK_ERR_CUE_PROTOCOL_START__")
     || error.starts_with("__STACK_ERR_XIAODOU_PROTOCOL_START__")
   {
     "protocol-start"
+  } else if error.to_ascii_lowercase().contains("http error: 502") {
+    "http-502"
   } else if error.to_ascii_lowercase().contains("noise") {
     "noise-transport"
   } else {
@@ -5392,6 +5436,437 @@ fn forward_auto_retry_allowed(remaining_ms: Option<u64>) -> bool {
     None => true,
     Some(ms) => ms >= FORWARD_AUTO_RETRY_MIN_REMAINING_MS,
   }
+}
+
+/// Stack v0.5.43 (B1/B2/B5) bounds, with reasons:
+/// - direct history: 8000 chars/message, 48000 total (about 12k
+///   tokens; the old flattening sent 12 x 600 = 7200 chars and the
+///   model forgot everything older — 48000 is 6.7x that while a
+///   stateless provider still pays a bounded amount per turn).
+/// - direct attachment text: 60000 chars total per turn, one number
+///   for picker (60 KB file) and backend; truncation is marked.
+/// - group staged files: 6000/file (existing read_staged cap),
+///   24000 total across files (a Final stage can receive up to 10
+///   forwarded files; 6000 x 10 unbounded is not allowed).
+/// - stage/hop/subtask attachment inline for external members:
+///   60000 chars, same ceiling as direct attachments.
+/// - health expiry: 24 h — older than that the badge is stale and
+///   auto-exclusion lifts until the next test/turn.
+/// - direct limits stay 80 messages / 30 archived topics (snapshot
+///   size), but are now VISIBLE: warn at 72, log + notice on trim.
+const DIRECT_HISTORY_PER_MESSAGE_CAP: usize = 8_000;
+const DIRECT_HISTORY_TOTAL_CAP: usize = 48_000;
+const DIRECT_ATTACHMENT_TOTAL_CAP: usize = 60_000;
+const GROUP_STAGED_TOTAL_CAP: usize = 24_000;
+const EXTERNAL_ATTACHMENT_INLINE_CAP: usize = 60_000;
+const HEALTH_EXPIRY_MS: u64 = 24 * 60 * 60 * 1000;
+const DIRECT_MESSAGE_LIMIT: usize = 80;
+const DIRECT_TOPIC_LIMIT: usize = 30;
+const DIRECT_MESSAGE_WARN_AT: usize = 72;
+
+/// Stack v0.5.43 (B4): structured HTTP code from a stored error —
+/// only the "(HTTP NNN)" marker our localized messages carry, or a
+/// legacy leading "HTTP NNN:" prefix. A bare "429" inside provider
+/// text or a reply is NOT a code any more.
+fn parse_structured_http_code(error: &str) -> Option<u16> {
+  if let Some(pos) = error.find("(HTTP ") {
+    let rest = &error[pos + 6..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 3 && rest[digits.len()..].starts_with(')') {
+      return digits.parse().ok();
+    }
+  }
+  let trimmed = error.trim_start();
+  if let Some(rest) = trimmed.strip_prefix("HTTP ") {
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.len() == 3 && rest[digits.len()..].starts_with(':') {
+      return digits.parse().ok();
+    }
+  }
+  None
+}
+
+/// Stack v0.5.43 (B4): a 429 whose A1 in-turn retries are already
+/// exhausted (3 POSTs). The forwarder auto-retry must not add a
+/// 4th-6th POST for the same stage/hop.
+fn is_transport_retried_429(error: &str) -> bool {
+  parse_structured_http_code(error) == Some(429)
+    && (error.contains("sudah dicoba 3x")
+      || error.contains("already retried 3 times")
+      || error.contains("已重试3次")
+      || error.contains("sudah retry 3x"))
+}
+
+/// Stack v0.5.43 (B2): attachment display name sanitized for prompt
+/// fences — no newline/bracket/backtick can break out of the
+/// section header (prompt injection between stages).
+fn sanitize_attachment_name(name: &str) -> String {
+  let clean: String = name
+    .chars()
+    .map(|c| {
+      if c == '\n' || c == '\r' || c == '[' || c == ']' || c == '`' {
+        ' '
+      } else {
+        c
+      }
+    })
+    .collect();
+  let clean = clean.trim().to_string();
+  if clean.is_empty() {
+    "file".to_string()
+  } else {
+    clean.chars().take(80).collect()
+  }
+}
+
+/// Fence longer than any backtick run inside the content, so file
+/// content cannot close its own code fence early.
+fn fence_for_content(content: &str) -> String {
+  let mut longest = 0usize;
+  let mut run = 0usize;
+  for c in content.chars() {
+    if c == '`' {
+      run += 1;
+      longest = longest.max(run);
+    } else {
+      run = 0;
+    }
+  }
+  "`".repeat((longest + 1).max(3))
+}
+
+/// Stack v0.5.43 (B2): honest attachment section for an external
+/// member. Text files are inlined (per-file cap is the caller's
+/// read cap; total cap enforced here) with an explicit truncation
+/// marker; binary files are NAMED with an honest cannot-attach
+/// line — never a bare "file attached" note without content.
+fn build_external_attachment_section(
+  files: &[(String, Option<String>)],
+  total_cap: usize,
+) -> String {
+  let mut out = String::new();
+  let mut used = 0usize;
+  for (name, text) in files {
+    let safe_name = sanitize_attachment_name(name);
+    match text {
+      Some(content) => {
+        let remaining = total_cap.saturating_sub(used);
+        if remaining == 0 {
+          out.push_str(&format!(
+            "\n\n{}",
+            crate::ui_strings::tr_fmt(
+              "文件「{}」无法附加给 API/CLI 成员，内容未发送",
+              &[&safe_name]
+            )
+          ));
+          continue;
+        }
+        let total_chars = content.chars().count();
+        let clipped: String = content.chars().take(remaining).collect();
+        used += clipped.chars().count();
+        let fence = fence_for_content(&clipped);
+        out.push_str(&format!("\n\n[{safe_name}]\n{fence}\n{clipped}\n{fence}"));
+        if total_chars > remaining {
+          out.push_str(&format!(
+            "\n{}",
+            crate::ui_strings::tr_fmt(
+              "…[文件内容已截断，超过 {} 字符上限]",
+              &[&total_cap.to_string()]
+            )
+          ));
+        }
+      }
+      None => {
+        out.push_str(&format!(
+          "\n\n{}",
+          crate::ui_strings::tr_fmt(
+            "文件「{}」无法附加给 API/CLI 成员，内容未发送",
+            &[&safe_name]
+          )
+        ));
+      }
+    }
+  }
+  out
+}
+
+/// One direct-history input row (B1). `done` is false for
+/// error/partial/sending rows, which never enter provider history.
+#[derive(Debug, Clone)]
+struct DirectHistoryInput {
+  role: String,
+  content: String,
+  done: bool,
+  attachment_names: Vec<String>,
+}
+
+/// Stack v0.5.43 (B1): shared context-budget engine (stage 2 group
+/// budget reuses this). Normalizes to alternating user/assistant
+/// pairs: drops non-Done rows, replaces old inline file blocks with
+/// an attachment marker, caps each message, merges consecutive
+/// same-role rows, then trims OLDEST WHOLE PAIRS until the total
+/// fits. Returns (entries, kept, dropped) for the diag log line.
+fn normalize_direct_history(
+  inputs: &[DirectHistoryInput],
+  per_message_cap: usize,
+  total_cap: usize,
+) -> (Vec<(String, String)>, usize, usize) {
+  let mut dropped = 0usize;
+  let mut entries: Vec<(String, String)> = Vec::new();
+  for input in inputs {
+    if !input.done || (input.role != "user" && input.role != "assistant") {
+      dropped += 1;
+      continue;
+    }
+    let mut content = input.content.trim().to_string();
+    // Old inline file blocks (picker used to inline file text into
+    // the stored user content) become a marker after the first
+    // turn — the file body is not resent every turn forever.
+    for marker in ["[File terlampir]", "[Attached files]", "[附件文件]"] {
+      if let Some(pos) = content.find(marker) {
+        content = content[..pos].trim().to_string();
+        break;
+      }
+    }
+    for name in &input.attachment_names {
+      let line = crate::ui_strings::tr_fmt(
+        "[附件：{}]",
+        &[&sanitize_attachment_name(name)],
+      );
+      if content.is_empty() {
+        content = line;
+      } else if !content.contains(&line) {
+        content = format!("{content}\n{line}");
+      }
+    }
+    if content.is_empty() {
+      dropped += 1;
+      continue;
+    }
+    if content.chars().count() > per_message_cap {
+      content = content.chars().take(per_message_cap).collect::<String>() + "…";
+    }
+    if let Some(last) = entries.last_mut() {
+      if last.0 == input.role {
+        last.1 = format!("{}\n\n{}", last.1, content);
+        if last.1.chars().count() > per_message_cap {
+          last.1 = last.1.chars().take(per_message_cap).collect::<String>() + "…";
+        }
+        continue;
+      }
+    }
+    entries.push((input.role.clone(), content));
+  }
+  // Providers can reject a leading assistant row.
+  while entries.first().is_some_and(|(r, _)| r == "assistant") {
+    entries.remove(0);
+    dropped += 1;
+  }
+  let total_chars = |es: &[(String, String)]| -> usize {
+    es.iter().map(|(_, c)| c.chars().count()).sum()
+  };
+  while total_chars(&entries) > total_cap && entries.len() > 2 {
+    // Drop the oldest whole pair (user + its assistant).
+    entries.remove(0);
+    dropped += 1;
+    if entries.first().is_some_and(|(r, _)| r == "assistant") {
+      entries.remove(0);
+      dropped += 1;
+    }
+  }
+  while entries.first().is_some_and(|(r, _)| r == "assistant") {
+    entries.remove(0);
+    dropped += 1;
+  }
+  let kept = entries.len();
+  (entries, kept, dropped)
+}
+
+/// CLI transcript of the same normalized history (B1): the CLI is
+/// stateless per process, so it gets the same entries as text.
+fn direct_history_transcript(entries: &[(String, String)]) -> String {
+  entries
+    .iter()
+    .map(|(role, content)| {
+      let label = if role == "user" {
+        crate::ui_strings::tr_static("用户")
+      } else {
+        crate::ui_strings::tr_static("助手")
+      };
+      format!("{label}: {content}")
+    })
+    .collect::<Vec<_>>()
+    .join("\n\n")
+}
+
+/// Stack v0.5.43 (B5): health freshness + auto-exclusion. Only a
+/// FRESH auth_failed excludes a member from auto-channel/leader
+/// auto-pick; manual eligibility is untouched. 429/5xx transient
+/// results never exclude (they are not auth_failed).
+fn health_is_fresh(checked_at_ms: u64, now_ms: u64) -> bool {
+  checked_at_ms > 0 && now_ms.saturating_sub(checked_at_ms) <= HEALTH_EXPIRY_MS
+}
+
+fn health_excludes_auto(status: Option<&str>, checked_at_ms: u64, now_ms: u64) -> bool {
+  status == Some("auth_failed") && health_is_fresh(checked_at_ms, now_ms)
+}
+
+/// Health after a real turn/test outcome. `outcome` is ok /
+/// auth_failed / failed / transient / inconclusive. Transient and
+/// inconclusive never overwrite a fresh ok/auth_failed verdict;
+/// they only fill an empty/stale slot with "failed" (transient) or
+/// leave it alone (inconclusive). None = keep previous.
+fn health_after_outcome(
+  prev_status: Option<&str>,
+  prev_checked_at_ms: u64,
+  outcome: &str,
+  now_ms: u64,
+) -> Option<(String, u64)> {
+  match outcome {
+    "ok" | "auth_failed" | "failed" => Some((outcome.to_string(), now_ms)),
+    "transient" => {
+      if prev_status.is_some() && health_is_fresh(prev_checked_at_ms, now_ms) {
+        None
+      } else {
+        Some(("failed".to_string(), now_ms))
+      }
+    }
+    _ => None,
+  }
+}
+
+/// Stack v0.5.43 (B5): does editing this record invalidate its
+/// health? Model/key/URL/kind/command changes do; a rename or
+/// image-toggle flip does not.
+fn external_health_invalidated(
+  old: &ExternalAgentRecord,
+  new: &ExternalAgentRecord,
+) -> bool {
+  old.kind != new.kind
+    || old.base_url != new.base_url
+    || old.api_key != new.api_key
+    || old.model != new.model
+    || old.command != new.command
+    || old.args != new.args
+    || old.workdir != new.workdir
+}
+
+/// Duplicate @tag token check (B5): same kind + same name
+/// (case-insensitive) as another member. Warning, not a hard block
+/// — the user may keep it, routing picks the first match.
+fn external_name_is_duplicate(
+  agents: &[ExternalAgentRecord],
+  self_id: Option<&str>,
+  kind: ExternalAgentKind,
+  name: &str,
+) -> bool {
+  let needle = name.trim().to_ascii_lowercase();
+  agents.iter().any(|a| {
+    Some(a.id.as_str()) != self_id
+      && a.kind == kind
+      && a.name.trim().to_ascii_lowercase() == needle
+  })
+}
+
+/// Stack v0.5.43 (B5): remove/replace every group reference to a
+/// member key — members, leader, muted, summarizers (+index clamp),
+/// member roles, thread bindings. Replacement is the kind-change
+/// path (api key becomes cli key); None is delete. Pure over the
+/// group record fields so the harness can prove no reference
+/// survives.
+#[allow(clippy::too_many_arguments)]
+fn cleanup_member_references(
+  members: &mut Vec<AccountKey>,
+  leader: &mut Option<AccountKey>,
+  muted_members: &mut Vec<AccountKey>,
+  summarizers: &mut Vec<AccountKey>,
+  summarizer_index: &mut usize,
+  role_members: &mut Vec<AccountKey>,
+  binding_members: &mut Vec<AccountKey>,
+  removed: &AccountKey,
+  replacement: Option<&AccountKey>,
+) {
+  let map_key = |k: &AccountKey| -> Option<AccountKey> {
+    if k == removed {
+      replacement.cloned()
+    } else {
+      Some(k.clone())
+    }
+  };
+  let remap_vec = |v: &mut Vec<AccountKey>| {
+    let mut out: Vec<AccountKey> = Vec::new();
+    for k in v.iter() {
+      if let Some(nk) = map_key(k) {
+        if !out.contains(&nk) {
+          out.push(nk);
+        }
+      }
+    }
+    *v = out;
+  };
+  remap_vec(members);
+  remap_vec(muted_members);
+  remap_vec(summarizers);
+  remap_vec(role_members);
+  remap_vec(binding_members);
+  *leader = leader.as_ref().and_then(|k| map_key(k));
+  if summarizers.is_empty() {
+    *summarizer_index = 0;
+  } else if *summarizer_index >= summarizers.len() {
+    *summarizer_index %= summarizers.len();
+  }
+}
+
+/// Stack v0.5.43 (B2): plain-URL images in an external reply become
+/// media cards like Muse replies — limited to image extensions,
+/// markdown targets skipped (extract_markdown_media owns those),
+/// deduped against existing media and within the text. Ordinary
+/// links stay text (the old user complaint).
+fn extract_plain_url_image_media(
+  text: &str,
+  existing_urls: &[String],
+) -> Vec<GroupMediaAttachment> {
+  const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "webp", "gif"];
+  let mut out: Vec<GroupMediaAttachment> = Vec::new();
+  let mut seen: HashSet<String> = existing_urls.iter().cloned().collect();
+  for token in text.split(|c: char| c.is_whitespace() || c == '<' || c == '>') {
+    let token = token.trim_matches(|c| matches!(c, '"' | '\'' | '(' | ')' | '[' | ']'));
+    if !(token.starts_with("https://") || token.starts_with("http://")) {
+      continue;
+    }
+    // Markdown target: the token was preceded by the link syntax
+    // in the raw text — extract_markdown_media already handled it.
+    if text.contains(&format!("]({token})")) || text.contains(&format!("]({token} ")) {
+      continue;
+    }
+    let url = token.trim_end_matches(|c| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let ext = path
+      .rsplit('.')
+      .next()
+      .unwrap_or("")
+      .to_ascii_lowercase();
+    if !IMAGE_EXTS.contains(&ext.as_str()) {
+      continue;
+    }
+    if !seen.insert(url.to_string()) {
+      continue;
+    }
+    let name = path
+      .rsplit('/')
+      .next()
+      .filter(|s| !s.is_empty())
+      .map(|s| s.to_string());
+    out.push(GroupMediaAttachment {
+      kind: "image".to_string(),
+      url: url.to_string(),
+      mime_type: None,
+      name,
+      cache_file: None,
+      origin_url: None,
+    });
+  }
+  out
 }
 
 /// Stack v0.5.42 (8b): may a failed group turn for a Muse side-chat
@@ -5835,6 +6310,7 @@ impl SessionManager {
         active_relay_drop: None,
         pending_open_urls: HashMap::new(),
         protocol_capture_enabled: false,
+        ext_image_rejected: HashSet::new(),
       }),
     }
   }
@@ -11111,7 +11587,7 @@ impl SessionManager {
       let target_topic_id = format!("cue-agent-{}", target_agent.agent_uid);
       let chat = &mut locked.store.cue_direct_chats[chat_pos];
       if chat.active_topic_id.as_deref() != Some(target_topic_id.as_str()) {
-        Self::archive_current_direct_topic(chat);
+        let _ = Self::archive_current_direct_topic(chat);
         if let Some(pos) = chat.archived_topics.iter().position(|t| t.id == target_topic_id) {
           let restored = chat.archived_topics.remove(pos);
           chat.active_topic_id = Some(restored.id);
@@ -12348,6 +12824,156 @@ impl SessionManager {
     }
   }
 
+  /// Stack v0.5.43 (B1/B2): everything an external direct turn
+  /// sends — structured role array for API, same history as a text
+  /// transcript for CLI.
+  fn build_direct_external_prompt(
+    history_messages: &[GroupChatMessage],
+    current_text: &str,
+    attachment_section: &str,
+    image_data_urls: &[String],
+  ) -> (Vec<serde_json::Value>, String) {
+    let inputs: Vec<DirectHistoryInput> = history_messages
+      .iter()
+      .map(|m| DirectHistoryInput {
+        role: m.role.clone(),
+        content: m.content.clone(),
+        // Partial-after-restart rows that flipped to Done with an
+        // error stamp must not enter history either.
+        done: m.status == GroupReplyStatus::Done && m.error.is_none(),
+        attachment_names: m
+          .media
+          .iter()
+          .filter_map(|a| a.name.clone())
+          .collect(),
+      })
+      .collect();
+    let (entries, kept, dropped) = normalize_direct_history(
+      &inputs,
+      DIRECT_HISTORY_PER_MESSAGE_CAP,
+      DIRECT_HISTORY_TOTAL_CAP,
+    );
+    crate::diag_log::diag_log(&format!(
+      "[direct-history] kept={kept} dropped={dropped}"
+    ));
+    let system = match crate::ui_strings::lang() {
+      "id" => "Kamu asisten chat langsung di Stack. Jawab langsung dengan bahasa pengguna, struktur jelas bila membantu.",
+      "zh" => "你是 Stack 中的直连单聊助手，请使用清晰结构化的用户语言直接回复。",
+      _ => "You are the direct-chat assistant in Stack. Reply directly in the user's language, with clear structure when it helps.",
+    };
+    let current_full = format!("{current_text}{attachment_section}");
+    let mut messages: Vec<serde_json::Value> = vec![serde_json::json!({
+      "role": "system",
+      "content": system,
+    })];
+    // Merge the current turn into a trailing user entry (history
+    // whose assistant reply errored) so roles stay alternating.
+    let mut entries = entries;
+    let mut current_text_owned = current_full;
+    if entries.last().is_some_and(|(r, _)| r == "user") {
+      let (_, prev) = entries.pop().unwrap();
+      current_text_owned = format!("{prev}\n\n{current_text_owned}");
+    }
+    for (role, content) in &entries {
+      messages.push(serde_json::json!({ "role": role, "content": content }));
+    }
+    if image_data_urls.is_empty() {
+      messages.push(serde_json::json!({
+        "role": "user",
+        "content": current_text_owned,
+      }));
+    } else {
+      let mut parts: Vec<serde_json::Value> = vec![serde_json::json!({
+        "type": "text",
+        "text": current_text_owned,
+      })];
+      for url in image_data_urls {
+        parts.push(serde_json::json!({
+          "type": "image_url",
+          "image_url": { "url": url },
+        }));
+      }
+      messages.push(serde_json::json!({ "role": "user", "content": parts }));
+    }
+    let transcript = {
+      let hist = direct_history_transcript(&entries);
+      let user_label = crate::ui_strings::tr_static("用户");
+      if hist.is_empty() {
+        current_text_owned.clone()
+      } else {
+        format!("{hist}\n\n{user_label}: {current_text_owned}")
+      }
+    };
+    (messages, transcript)
+  }
+
+  /// Stack v0.5.43 (B2): direct attachments for an external member.
+  /// Text/code inlines under the 60000-char total cap with a
+  /// truncation marker; binary files are named honestly; images
+  /// become image_url data URLs ONLY when the member toggle is on
+  /// (downscaled + re-encoded, which strips EXIF/GPS), otherwise
+  /// the send is refused with a clear message before anything is
+  /// stored. Returns (attachment_section, image_data_urls).
+  fn process_direct_external_attachments(
+    agent: &ExternalAgentRecord,
+    atts: &[crate::protocol_client::DirectUploadAttachment],
+    image_rejected: bool,
+  ) -> Result<(String, Vec<String>), String> {
+    const TEXT_EXTS: &[&str] = &[
+      "txt", "md", "markdown", "json", "csv", "xml", "html", "htm", "css", "js", "ts",
+      "tsx", "jsx", "rs", "py", "java", "kt", "kts", "go", "rb", "sh", "yaml", "yml",
+      "toml", "ini", "cfg", "log", "sql", "c", "h", "cpp", "hpp", "swift", "php", "env",
+    ];
+    let mut files: Vec<(String, Option<String>)> = Vec::new();
+    let mut image_urls: Vec<String> = Vec::new();
+    for att in atts {
+      let mime = att.mime_type.trim().to_ascii_lowercase();
+      let bytes = base64::engine::general_purpose::STANDARD
+        .decode(att.data_base64.trim())
+        .unwrap_or_default();
+      if mime.starts_with("image/") {
+        if !agent.supports_images {
+          return Err(crate::ui_strings::tr(
+            "该成员未开启「模型支持图片」— 请在 Configure 中开启后再发送图片",
+          ));
+        }
+        if image_rejected {
+          files.push((att.name.clone(), None));
+          continue;
+        }
+        // Re-encode (downscale, long edge 1600, JPEG/PNG) strips
+        // EXIF/GPS; 1.5 MB bytes is about a 2M-char data URL cap.
+        match crate::protocol_client::downscale_image_to_data_url(&bytes, 1_500_000) {
+          Some(url) => image_urls.push(url),
+          None => {
+            return Err(crate::ui_strings::tr("图片处理失败，无法发送"));
+          }
+        }
+        continue;
+      }
+      let ext = att
+        .name
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
+      let looks_text = mime.starts_with("text/") || TEXT_EXTS.contains(&ext.as_str());
+      let text = if looks_text && !bytes.contains(&0) {
+        let t = String::from_utf8_lossy(&bytes).trim().to_string();
+        if t.is_empty() {
+          None
+        } else {
+          Some(t)
+        }
+      } else {
+        None
+      };
+      files.push((att.name.clone(), text));
+    }
+    let section = build_external_attachment_section(&files, DIRECT_ATTACHMENT_TOTAL_CAP);
+    Ok((section, image_urls))
+  }
+
   pub async fn refresh_lightweight_account_status(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -12913,7 +13539,15 @@ impl SessionManager {
       provider_id: provider_id.clone(),
       uuid: uuid.clone(),
     };
-    let (proxy_url, timezone, external_agent, bound_thread_url, last_remote_event_id, context_prompt, user_msg_id, assistant_msg_id, snap) = {
+    // Stack v0.5.43 (B1): one direct turn per member — a second
+    // send while a reply is in flight is refused clearly instead
+    // of racing the first turn's bubble.
+    if self.direct_turn_in_flight(&provider_id, &uuid) {
+      return Err(crate::ui_strings::tr(
+        "该成员已有进行中的回复，请等待完成",
+      ));
+    }
+    let (proxy_url, timezone, external_agent, bound_thread_url, last_remote_event_id, context_prompt, external_prompt, user_msg_id, assistant_msg_id, snap) = {
       let mut locked = self.inner.lock().await;
       let (alias, proxy_url, timezone, external_agent, active_cue_agent) = if provider_id.is_external() {
         let ext = locked
@@ -12958,6 +13592,25 @@ impl SessionManager {
           None
         };
         (acc.alias, proxy_url, timezone, None, cue_prof)
+      };
+
+      // Stack v0.5.43 (B1/B2): external attachments are processed
+      // BEFORE anything is stored — an image without the toggle is
+      // refused cleanly, text inlines under the shared cap.
+      let external_attachment = if let Some(ext) = &external_agent {
+        if Self::member_group_turn_in_flight_locked(&locked, &key) {
+          return Err(crate::ui_strings::tr(
+            "该成员已有进行中的回复，请等待完成",
+          ));
+        }
+        let image_rejected = locked.ext_image_rejected.contains(&ext.id);
+        Some(Self::process_direct_external_attachments(
+          ext,
+          &atts,
+          image_rejected,
+        )?)
+      } else {
+        None
       };
 
       let now = now_ms();
@@ -13045,7 +13698,7 @@ impl SessionManager {
       }
       let bound_thread = locked.store.cue_direct_chats[pos].thread_url.clone();
       let last_remote_event_id = locked.store.cue_direct_chats[pos].last_remote_event_id.clone();
-      let ctx_prompt = if key.provider_id.is_muse() || key.provider_id.is_external() {
+      let ctx_prompt = if key.provider_id.is_muse() {
         let base_p = if content.is_empty() && !atts.is_empty() {
           crate::ui_strings::tr_static("请查看并处理我上传的附件。")
         } else {
@@ -13059,16 +13712,44 @@ impl SessionManager {
       } else {
         None
       };
+      // B1: structured history for external members, built from
+      // the messages BEFORE this turn is pushed.
+      let external_prompt = external_attachment.map(|(section, image_urls)| {
+        let base_p = if content.is_empty() && !atts.is_empty() {
+          crate::ui_strings::tr("请查看并处理我上传的附件。")
+        } else {
+          content.clone()
+        };
+        Self::build_direct_external_prompt(
+          &locked.store.cue_direct_chats[pos].messages,
+          &base_p,
+          &section,
+          &image_urls,
+        )
+      });
       let msgs = &mut locked.store.cue_direct_chats[pos].messages;
       msgs.push(user_msg);
       msgs.push(assistant_msg);
-      if msgs.len() > 80 {
-        let excess = msgs.len() - 80;
+      // B1: the 80-message limit is visible — warn near it, log +
+      // notice when trimming actually drops messages.
+      if msgs.len() > DIRECT_MESSAGE_LIMIT {
+        let excess = msgs.len() - DIRECT_MESSAGE_LIMIT;
         msgs.drain(..excess);
+        crate::diag_log::diag_log(&format!(
+          "[direct-history] trimmed {excess} oldest messages (limit {DIRECT_MESSAGE_LIMIT})"
+        ));
+        locked.notice = Some(crate::ui_strings::tr_fmt(
+          "已移除 {} 条最旧消息（上限 80 条）",
+          &[&excess.to_string()],
+        ));
+      } else if msgs.len() >= DIRECT_MESSAGE_WARN_AT {
+        locked.notice = Some(crate::ui_strings::tr(
+          "当前会话接近 80 条消息上限，最旧消息将被移除",
+        ));
       }
       save_store_atomic(&locked.store_path, &locked.store)?;
       let snap = Self::snapshot_from_locked(&locked);
-      (proxy_url, timezone, external_agent, bound_thread, last_remote_event_id, ctx_prompt, user_msg_id, assistant_id, snap)
+      (proxy_url, timezone, external_agent, bound_thread, last_remote_event_id, ctx_prompt, external_prompt, user_msg_id, assistant_id, snap)
     };
     self.emit_snapshot(app, &snap);
     self.dispatch_direct_turn(
@@ -13082,6 +13763,7 @@ impl SessionManager {
       bound_thread_url,
       last_remote_event_id,
       context_prompt,
+      external_prompt,
       Some(user_msg_id),
       assistant_msg_id,
     );
@@ -13102,6 +13784,7 @@ impl SessionManager {
     bound_thread_url: Option<String>,
     last_remote_event_id: Option<String>,
     context_prompt: Option<String>,
+    external_prompt: Option<(Vec<serde_json::Value>, String)>,
     user_msg_id: Option<String>,
     assistant_msg_id: String,
   ) {
@@ -13143,7 +13826,18 @@ impl SessionManager {
           }
         });
 
-        let prompt_to_send = context_prompt.unwrap_or(content);
+        // B1/B2: structured messages (API) / transcript (CLI).
+        // Fallback keeps any legacy caller working.
+        let (api_messages, cli_transcript) = external_prompt.unwrap_or_else(|| {
+          let text = context_prompt.unwrap_or_else(|| content.clone());
+          (
+            vec![serde_json::json!({ "role": "user", "content": text.clone() })],
+            text,
+          )
+        });
+        let ext_id = ext.id.clone();
+        #[cfg(not(desktop))]
+        let _ = &cli_transcript;
         let ext_res = tokio::select! {
           _ = &mut cancel_rx => None,
           res = async {
@@ -13151,26 +13845,45 @@ impl SessionManager {
               ExternalAgentKind::OpenaiApi => {
                 crate::group_transport::execute_openai_api_turn(
                   &ext,
-                  "你是运行在多智能体管理台中的直连单聊助手，请使用清晰结构化的用户语言直接回复。",
-                  &prompt_to_send,
+                  api_messages,
                   |partial| {
                     let _ = prog_tx.send(partial);
                   },
                 )
                 .await
+                .map(|ok| (ok.text, ok.image_dropped))
+                .map_err(|e| {
+                  (
+                    e.display_message(),
+                    e.clean_partial(),
+                    e.kind == crate::group_transport::ApiErrorKind::Auth,
+                    if e.is_transient() {
+                      "transient"
+                    } else {
+                      e.health_status()
+                    },
+                  )
+                })
               }
               ExternalAgentKind::LocalCli => {
                 #[cfg(desktop)]
                 {
-                  crate::group_transport::execute_local_cli_turn(&ext, &prompt_to_send, |partial| {
+                  crate::group_transport::execute_local_cli_turn(&ext, &cli_transcript, |partial| {
                     let _ = prog_tx.send(partial);
                   })
                   .await
+                  .map(|text| (text, false))
+                  .map_err(|e| (e, String::new(), false, "failed"))
                 }
                 #[cfg(not(desktop))]
                 {
                   let _ = &prog_tx;
-                  Err(crate::ui_strings::tr("移动端暂不支持执行本地 CLI 成员"))
+                  Err((
+                    crate::ui_strings::tr("移动端暂不支持执行本地 CLI 成员"),
+                    String::new(),
+                    false,
+                    "failed",
+                  ))
                 }
               }
             }
@@ -13187,8 +13900,24 @@ impl SessionManager {
         }
         let _ = fwd_handle.await;
         match ext_res.unwrap() {
-          Ok(final_text) => {
-            let media = crate::protocol_client::extract_markdown_media(&final_text);
+          Ok((final_text, image_dropped)) => {
+            let final_text = if image_dropped {
+              {
+                let mut locked = mgr.inner.lock().await;
+                locked.ext_image_rejected.insert(ext_id.clone());
+              }
+              format!(
+                "{}\n\n[{}]",
+                final_text,
+                crate::ui_strings::tr("图片被服务商拒绝，已在不带图片的情况下重发")
+              )
+            } else {
+              final_text
+            };
+            let mut media = crate::protocol_client::extract_markdown_media(&final_text);
+            let existing: Vec<String> = media.iter().map(|m| m.url.clone()).collect();
+            media.extend(extract_plain_url_image_media(&final_text, &existing));
+            mgr.apply_external_health(&ext_id, "ok", "").await;
             mgr
               .update_direct_reply(
                 &app_handle,
@@ -13205,15 +13934,24 @@ impl SessionManager {
               )
               .await;
           }
-          Err(err_msg) => {
+          Err((err_msg, partial, is_auth, health_outcome)) => {
+            mgr
+              .apply_external_health(&ext_id, health_outcome, &err_msg)
+              .await;
+            // B4: partial streamed text stays visible; the 429
+            // wait progress text is cleared (partial is empty then).
             mgr
               .update_direct_reply(
                 &app_handle,
                 &key.provider_id,
                 &key.uuid,
                 &assistant_msg_id,
-                GroupReplyStatus::Error,
-                None,
+                if is_auth {
+                  GroupReplyStatus::NeedsAuth
+                } else {
+                  GroupReplyStatus::Error
+                },
+                Some(partial),
                 Some(Some(err_msg)),
                 None,
                 None,
@@ -13225,6 +13963,7 @@ impl SessionManager {
         }
         return;
       }
+
 
       let dot_profile_dir = {
         let locked = mgr.inner.lock().await;
@@ -13740,7 +14479,12 @@ impl SessionManager {
       provider_id: provider_id.clone(),
       uuid: uuid.clone(),
     };
-    let (proxy_url, timezone, external_agent, content, bound_thread_url, last_remote_event_id, context_prompt, retry_user_id, snap) = {
+    if self.direct_turn_in_flight(&provider_id, &uuid) {
+      return Err(crate::ui_strings::tr(
+        "该成员已有进行中的回复，请等待完成",
+      ));
+    }
+    let (proxy_url, timezone, external_agent, content, bound_thread_url, last_remote_event_id, context_prompt, external_prompt, retry_user_id, snap) = {
       let mut locked = self.inner.lock().await;
       let (proxy_url, timezone, external_agent) = if provider_id.is_external() {
         let ext = locked
@@ -13820,16 +14564,52 @@ impl SessionManager {
         .find(|m| m.role == "user")
         .ok_or_else(|| crate::ui_strings::tr("找不到该回复对应的用户消息"))?;
       let retry_user_id = user_msg.id.clone();
+      let user_media_names: Vec<String> =
+        user_msg.media.iter().filter_map(|a| a.name.clone()).collect();
       let prompt = user_msg.content.trim().chars().take(20000).collect::<String>();
-      if prompt.is_empty() {
+      if prompt.is_empty() && user_media_names.is_empty() {
         return Err(crate::ui_strings::tr("纯附件消息请重新选择附件发送"));
       }
-      let ctx_prompt = if key.provider_id.is_muse() || key.provider_id.is_external() {
+      // B2: retry never resends image/file bytes (they are not
+      // stored) — the prompt names them as markers, honestly.
+      let prompt = if prompt.is_empty() {
+        crate::ui_strings::tr("请查看并处理我上传的附件。")
+      } else {
+        prompt
+      };
+      let ctx_prompt = if key.provider_id.is_muse() {
         Self::build_muse_direct_prompt(&locked.store.cue_direct_chats[pos].messages[..msg_idx], &prompt)
       } else if key.provider_id.is_cue() {
         cue_role_prof
           .as_ref()
           .and_then(|prof| Self::format_cue_role_prompt(prof, &prompt))
+      } else {
+        None
+      };
+      let external_prompt = if key.provider_id.is_external() {
+        let section = if user_media_names.is_empty() {
+          String::new()
+        } else {
+          build_external_attachment_section(
+            &user_media_names
+              .iter()
+              .map(|n| (n.clone(), None))
+              .collect::<Vec<_>>(),
+            DIRECT_ATTACHMENT_TOTAL_CAP,
+          )
+        };
+        // History excludes the retried user turn itself (it is the
+        // current turn again) and everything after it.
+        let user_pos = locked.store.cue_direct_chats[pos].messages[..msg_idx]
+          .iter()
+          .rposition(|m| m.id == retry_user_id)
+          .unwrap_or(msg_idx);
+        Some(Self::build_direct_external_prompt(
+          &locked.store.cue_direct_chats[pos].messages[..user_pos],
+          &prompt,
+          &section,
+          &[],
+        ))
       } else {
         None
       };
@@ -13844,7 +14624,7 @@ impl SessionManager {
       target_msg.pending_approval = None;
       save_store_atomic(&locked.store_path, &locked.store)?;
       let snap = Self::snapshot_from_locked(&locked);
-      (proxy_url, timezone, external_agent, prompt, bound_thread, last_remote_event_id, ctx_prompt, retry_user_id, snap)
+      (proxy_url, timezone, external_agent, prompt, bound_thread, last_remote_event_id, ctx_prompt, external_prompt, retry_user_id, snap)
     };
     self.emit_snapshot(app, &snap);
     self.dispatch_direct_turn(
@@ -13858,6 +14638,7 @@ impl SessionManager {
       bound_thread_url,
       last_remote_event_id,
       context_prompt,
+      external_prompt,
       Some(retry_user_id),
       msg_id.to_string(),
     );
@@ -14511,9 +15292,11 @@ impl SessionManager {
     }
   }
 
-  fn archive_current_direct_topic(chat: &mut CueDirectChatRecord) {
+  /// Returns how many oldest archived topics the 30-topic limit
+  /// dropped (B1: never silent — callers notice + log).
+  fn archive_current_direct_topic(chat: &mut CueDirectChatRecord) -> usize {
     if chat.messages.is_empty() {
-      return;
+      return 0;
     }
     let topic_id = chat
       .active_topic_id
@@ -14535,8 +15318,15 @@ impl SessionManager {
     };
     chat.archived_topics.retain(|t| t.id != topic_id);
     chat.archived_topics.insert(0, archived);
-    if chat.archived_topics.len() > 30 {
-      chat.archived_topics.truncate(30);
+    if chat.archived_topics.len() > DIRECT_TOPIC_LIMIT {
+      let dropped = chat.archived_topics.len() - DIRECT_TOPIC_LIMIT;
+      chat.archived_topics.truncate(DIRECT_TOPIC_LIMIT);
+      crate::diag_log::diag_log(&format!(
+        "[direct-history] archive trimmed {dropped} oldest topics (limit {DIRECT_TOPIC_LIMIT})"
+      ));
+      dropped
+    } else {
+      0
     }
   }
 
@@ -14548,6 +15338,13 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| crate::ui_strings::tr("无效的服务标识"))?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| crate::ui_strings::tr("无效的账号 UUID"))?;
+    // B1 race guard: never archive under an in-flight turn — its
+    // reply would land in the new topic or vanish.
+    if self.direct_turn_in_flight(&provider_id, &uuid) {
+      return Err(crate::ui_strings::tr(
+        "该成员正在回复，请等待完成后再开启新话题",
+      ));
+    }
     if provider_id.is_cue() {
       self.stop_cue_realtime_listener(&uuid);
     }
@@ -14567,11 +15364,12 @@ impl SessionManager {
           .info
           .short_name
       };
+      let mut archive_dropped = 0usize;
       if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
         c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &provider_id
           && c.account_uuid == uuid
       }) {
-        Self::archive_current_direct_topic(chat);
+        archive_dropped = Self::archive_current_direct_topic(chat);
         chat.active_topic_id = Some(format!("topic-{}", Uuid::new_v4().simple()));
         chat.active_topic_title = None;
         chat.thread_url = None;
@@ -14586,7 +15384,14 @@ impl SessionManager {
       }
       save_store_atomic(&locked.store_path, &locked.store)?;
       self.mark_store_dirty();
-      locked.notice = Some(crate::ui_strings::tr_fmt("已归档并开启新的 {} 对话", &[&(display_label).to_string()]));
+      locked.notice = Some(if archive_dropped > 0 {
+        crate::ui_strings::tr_fmt(
+          "归档已满 30 个话题，最旧的 {} 个已被删除",
+          &[&archive_dropped.to_string()],
+        )
+      } else {
+        crate::ui_strings::tr_fmt("已归档并开启新的 {} 对话", &[&(display_label).to_string()])
+      });
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);
@@ -14602,6 +15407,15 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| crate::ui_strings::tr("无效的服务标识"))?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| crate::ui_strings::tr("无效的账号 UUID"))?;
+    if self.direct_turn_in_flight(&provider_id, &uuid) {
+      return Err(crate::ui_strings::tr(
+        "该成员正在回复，请等待完成后再切换话题",
+      ));
+    }
+    crate::diag_log::diag_log(&format!(
+      "[direct-topics] switch provider={} topic={topic_id}",
+      provider_id.as_str()
+    ));
     if provider_id.is_cue() {
       self.stop_cue_realtime_listener(&uuid);
     }
@@ -14622,7 +15436,7 @@ impl SessionManager {
         .position(|t| t.id == topic_id)
         .ok_or_else(|| crate::ui_strings::tr("未找到目标历史话题"))?;
       let target = chat.archived_topics.remove(pos);
-      Self::archive_current_direct_topic(chat);
+      let archive_dropped = Self::archive_current_direct_topic(chat);
       chat.active_topic_id = Some(target.id);
       chat.active_topic_title = Some(target.title.clone());
       chat.thread_url = target.thread_url;
@@ -14630,7 +15444,14 @@ impl SessionManager {
       chat.messages = target.messages;
       save_store_atomic(&locked.store_path, &locked.store)?;
       self.mark_store_dirty();
-      locked.notice = Some(crate::ui_strings::tr_fmt("已切换到话题：{}", &[&(target.title).to_string()]));
+      locked.notice = Some(if archive_dropped > 0 {
+        crate::ui_strings::tr_fmt(
+          "归档已满 30 个话题，最旧的 {} 个已被删除",
+          &[&archive_dropped.to_string()],
+        )
+      } else {
+        crate::ui_strings::tr_fmt("已切换到话题：{}", &[&(target.title).to_string()])
+      });
       Self::snapshot_from_locked(&locked)
     };
     if provider_id.is_cue() {
@@ -14649,6 +15470,15 @@ impl SessionManager {
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| crate::ui_strings::tr("无效的服务标识"))?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| crate::ui_strings::tr("无效的账号 UUID"))?;
+    if self.direct_turn_in_flight(&provider_id, &uuid) {
+      return Err(crate::ui_strings::tr(
+        "该成员正在回复，请等待完成后再删除话题",
+      ));
+    }
+    crate::diag_log::diag_log(&format!(
+      "[direct-topics] delete provider={} topic={topic_id}",
+      provider_id.as_str()
+    ));
     let snap = {
       let mut locked = self.inner.lock().await;
       if let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
@@ -14667,6 +15497,71 @@ impl SessionManager {
         save_store_atomic(&locked.store_path, &locked.store)?;
         self.mark_store_dirty();
       }
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+
+  /// Stack v0.5.43 (B1): rename a direct topic. topic_id
+  /// "__current__" renames the active session; any other id
+  /// renames an archived topic. Guarded against in-flight turns
+  /// like switch/clear/delete.
+  pub async fn rename_direct_chat_topic(
+    &self,
+    app: &AppHandle,
+    raw_provider: &str,
+    raw_uuid: &str,
+    topic_id: &str,
+    title: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| crate::ui_strings::tr("无效的服务标识"))?;
+    let uuid = normalize_uuid(raw_uuid).ok_or_else(|| crate::ui_strings::tr("无效的账号 UUID"))?;
+    let clean_title: String = title.trim().chars().take(80).collect();
+    if clean_title.is_empty() {
+      return Err(crate::ui_strings::tr("话题标题不能为空"));
+    }
+    if self.direct_turn_in_flight(&provider_id, &uuid) {
+      return Err(crate::ui_strings::tr(
+        "该成员正在回复，请等待完成后再重命名话题",
+      ));
+    }
+    crate::diag_log::diag_log(&format!(
+      "[direct-topics] rename provider={} topic={topic_id}",
+      provider_id.as_str()
+    ));
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let chat = locked
+        .store
+        .cue_direct_chats
+        .iter_mut()
+        .find(|c| {
+          c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == &provider_id
+            && c.account_uuid == uuid
+        })
+        .ok_or_else(|| crate::ui_strings::tr("未找到对应的直聊记录"))?;
+      if topic_id == "__current__" {
+        if chat.active_topic_id.is_none() {
+          chat.active_topic_id = Some(format!("topic-{}", Uuid::new_v4().simple()));
+        }
+        chat.active_topic_title = Some(clean_title.clone());
+      } else {
+        let topic = chat
+          .archived_topics
+          .iter_mut()
+          .find(|t| t.id == topic_id)
+          .ok_or_else(|| crate::ui_strings::tr("未找到目标历史话题"))?;
+        topic.title = clean_title.clone();
+        topic.updated_at_ms = now_ms();
+      }
+      save_store_atomic(&locked.store_path, &locked.store)?;
+      self.mark_store_dirty();
+      locked.notice = Some(crate::ui_strings::tr_fmt(
+        "已重命名话题：{}",
+        &[&clean_title.clone()],
+      ));
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);
@@ -15996,14 +16891,67 @@ impl SessionManager {
         }
       }
 
+      // Stack v0.5.43 (B5): import validation is STRICT, identical
+      // to upsert (https/localhost URL, name rules, model/command)
+      // — a bundle is untrusted input. Invalid records are skipped
+      // with a notice, never silently merged. (The load parser is
+      // the opposite: legacy invalid records are kept + marked by
+      // health, never dropped on upgrade.) Imported CLI commands
+      // are arbitrary desktop execution, so they are named in a
+      // warning notice before the user ever runs them.
+      let mut import_warnings: Vec<String> = Vec::new();
       for ext in payload.external_agents {
-        if ext.id.trim().is_empty() || ext.name.trim().is_empty() {
+        if locked.store.external_agents.iter().any(|e| e.id == ext.id) {
           continue;
         }
-        if !locked.store.external_agents.iter().any(|e| e.id == ext.id) {
-          locked.store.external_agents.push(ext);
-          merged_external_agents += 1;
+        match group_transport::normalize_external_agent_input(
+          Some(&ext.id),
+          ext.kind,
+          &ext.name,
+          &ext.base_url,
+          &ext.api_key,
+          &ext.model,
+          &ext.command,
+          ext.args.clone(),
+          ext.workdir.as_deref(),
+          Some(ext.created_at_ms),
+          ext.supports_images,
+        ) {
+          Ok(record) => {
+            if record.kind == ExternalAgentKind::LocalCli {
+              import_warnings.push(crate::ui_strings::tr_fmt(
+                "导入的 CLI 成员会在桌面端执行任意命令：{}",
+                &[&record.command.clone()],
+              ));
+            }
+            if external_name_is_duplicate(
+              &locked.store.external_agents,
+              None,
+              record.kind,
+              &record.name,
+            ) {
+              import_warnings.push(crate::ui_strings::tr_fmt(
+                "已有同名成员「{}」— @标签可能路由到错误成员",
+                &[&record.name.clone()],
+              ));
+            }
+            locked.store.external_agents.push(record);
+            merged_external_agents += 1;
+          }
+          Err(reason) => {
+            crate::diag_log::diag_log(&format!(
+              "[import] external member skipped name={} reason={reason}",
+              ext.name
+            ));
+            import_warnings.push(crate::ui_strings::tr_fmt(
+              "导入的外部成员配置无效，已跳过：{}",
+              &[&ext.name.clone()],
+            ));
+          }
         }
+      }
+      if !import_warnings.is_empty() {
+        locked.notice = Some(import_warnings.join("\n"));
       }
 
       for mut grp in payload.group_chats {
@@ -22916,6 +23864,117 @@ impl SessionManager {
     Ok(snap)
   }
 
+  /// Stack v0.5.43 (B5/B7): is this member mid-turn in any group?
+  /// Message status is the ground truth the UI shows (Queued /
+  /// Sending / Streaming / ConnDown / WaitingApproval).
+  fn member_group_turn_in_flight_locked(locked: &InnerState, key: &AccountKey) -> bool {
+    locked.store.group_chats.iter().any(|g| {
+      g.messages.iter().any(|m| {
+        m.sender.as_ref() == Some(key)
+          && matches!(
+            m.status,
+            GroupReplyStatus::Queued
+              | GroupReplyStatus::Sending
+              | GroupReplyStatus::Streaming
+              | GroupReplyStatus::ConnDown
+              | GroupReplyStatus::WaitingApproval
+          )
+      })
+    })
+  }
+
+  fn direct_turn_in_flight(&self, provider_id: &ProviderId, uuid: &str) -> bool {
+    self
+      .direct_inflight_cancels
+      .lock()
+      .map(|map| {
+        map
+          .keys()
+          .any(|(pid, u, _)| pid == provider_id && u == uuid)
+      })
+      .unwrap_or(false)
+  }
+
+  /// Apply cleanup_member_references to one group record (roles and
+  /// bindings carry the key inside a struct; extract, clean, write
+  /// back, dropping rows whose member was deleted).
+  fn cleanup_group_member_references(
+    group: &mut GroupChatRecord,
+    removed: &AccountKey,
+    replacement: Option<&AccountKey>,
+  ) {
+    let mut role_members: Vec<AccountKey> =
+      group.member_roles.iter().map(|r| r.member.clone()).collect();
+    let mut binding_members: Vec<AccountKey> =
+      group.thread_bindings.iter().map(|t| t.member.clone()).collect();
+    cleanup_member_references(
+      &mut group.members,
+      &mut group.leader,
+      &mut group.muted_members,
+      &mut group.summarizers,
+      &mut group.summarizer_index,
+      &mut role_members,
+      &mut binding_members,
+      removed,
+      replacement,
+    );
+    // Write keys back positionally; rows beyond the cleaned list
+    // were duplicates/deleted and are dropped from the tail after
+    // filtering deleted rows first.
+    let map_row = |k: &AccountKey| -> Option<AccountKey> {
+      if k == removed {
+        replacement.cloned()
+      } else {
+        Some(k.clone())
+      }
+    };
+    let mut seen_roles: HashSet<AccountKey> = HashSet::new();
+    group.member_roles.retain_mut(|r| match map_row(&r.member) {
+      Some(nk) if seen_roles.insert(nk.clone()) => {
+        r.member = nk;
+        true
+      }
+      _ => false,
+    });
+    let mut seen_bindings: HashSet<AccountKey> = HashSet::new();
+    group.thread_bindings.retain_mut(|t| match map_row(&t.member) {
+      Some(nk) if seen_bindings.insert(nk.clone()) => {
+        t.member = nk;
+        true
+      }
+      _ => false,
+    });
+  }
+
+  /// Stack v0.5.43 (B5): record a health outcome on an external
+  /// member (test connection or real turn). Persists best-effort;
+  /// transient/inconclusive follow health_after_outcome.
+  async fn apply_external_health(
+    &self,
+    agent_id: &str,
+    outcome: &str,
+    detail: &str,
+  ) {
+    let mut locked = self.inner.lock().await;
+    let Some(rec) = locked
+      .store
+      .external_agents
+      .iter_mut()
+      .find(|e| e.id == agent_id)
+    else {
+      return;
+    };
+    let now = now_ms();
+    if let Some((status, at)) =
+      health_after_outcome(rec.health_status.as_deref(), rec.health_checked_at_ms, outcome, now)
+    {
+      rec.health_status = Some(status);
+      rec.health_checked_at_ms = at;
+      rec.health_detail = detail.trim().chars().take(240).collect();
+      let _ = save_store_atomic(&locked.store_path, &locked.store);
+    }
+  }
+
   #[allow(clippy::too_many_arguments)]
   pub async fn upsert_external_agent(
     &self,
@@ -22928,7 +23987,8 @@ impl SessionManager {
     command: String,
     args: Vec<String>,
     workdir: Option<String>,
-  ) -> Result<ManagerSnapshot, String> {
+    supports_images: bool,
+  ) -> Result<UpsertExternalAgentResult, String> {
     let mut locked = self.inner.lock().await;
     let existing_pos = id
       .as_deref()
@@ -22936,7 +23996,7 @@ impl SessionManager {
       .and_then(|norm_id| locked.store.external_agents.iter().position(|e| e.id == norm_id));
     let created_at = existing_pos.map(|pos| locked.store.external_agents[pos].created_at_ms);
 
-    let record = group_transport::normalize_external_agent_input(
+    let mut record = group_transport::normalize_external_agent_input(
       id.as_deref(),
       kind,
       &name,
@@ -22947,31 +24007,66 @@ impl SessionManager {
       args,
       workdir.as_deref(),
       created_at,
+      supports_images,
     )?;
+    let record_id = record.id.clone();
+
+    // B5: duplicate @tag name is a warning (notice), not a block.
+    let duplicate_name = external_name_is_duplicate(
+      &locked.store.external_agents,
+      existing_pos.map(|pos| locked.store.external_agents[pos].id.as_str()),
+      record.kind,
+      &record.name,
+    );
 
     let prev_agents = locked.store.external_agents.clone();
     let prev_groups = locked.store.group_chats.clone();
+    let prev_direct = locked.store.cue_direct_chats.clone();
+    let mut notice: Option<String> = None;
     if let Some(pos) = existing_pos {
-      let old_key = locked.store.external_agents[pos].account_key();
+      let old = locked.store.external_agents[pos].clone();
+      let old_key = old.account_key();
       let new_key = record.account_key();
+      // Health survives an edit that does not change the endpoint
+      // identity; model/key/URL/kind/command changes invalidate it.
+      if !external_health_invalidated(&old, &record) {
+        record.health_status = old.health_status.clone();
+        record.health_checked_at_ms = old.health_checked_at_ms;
+        record.health_detail = old.health_detail.clone();
+      }
+      // B5 guard: editing (incl. rename = @tag change) while a
+      // group round is running is allowed but applies next round —
+      // the running turn already captured its record clone. Say so.
+      if Self::member_group_turn_in_flight_locked(&locked, &old_key)
+        && (old.name != record.name
+          || external_health_invalidated(&old, &record)
+          || old_key != new_key)
+      {
+        notice = Some(crate::ui_strings::tr(
+          "修改将在下一回合生效（当前回合继续使用旧配置）",
+        ));
+      }
       locked.store.external_agents[pos] = record;
+      locked.ext_image_rejected.remove(&record_id);
       if old_key != new_key {
         for group in &mut locked.store.group_chats {
-          for m in &mut group.members {
-            if *m == old_key {
-              *m = new_key.clone();
-            }
+          Self::cleanup_group_member_references(group, &old_key, Some(&new_key));
+        }
+        // Direct history moves to the new provider key explicitly —
+        // no orphaned 1-on-1 record under the old kind.
+        for chat in &mut locked.store.cue_direct_chats {
+          if chat.provider_id.as_ref() == Some(&old_key.provider_id)
+            && chat.account_uuid == old_key.uuid
+          {
+            chat.provider_id = Some(new_key.provider_id.clone());
           }
-          for mr in &mut group.member_roles {
-            if mr.member == old_key {
-              mr.member = new_key.clone();
-            }
-          }
-          for tb in &mut group.thread_bindings {
-            if tb.member == old_key {
-              tb.member = new_key.clone();
-            }
-          }
+        }
+        if locked
+          .active_slot
+          .as_ref()
+          .is_some_and(|s| s.account_key == old_key)
+        {
+          locked.active_slot = None;
         }
       }
     } else {
@@ -22981,10 +24076,23 @@ impl SessionManager {
     if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
       locked.store.external_agents = prev_agents;
       locked.store.group_chats = prev_groups;
+      locked.store.cue_direct_chats = prev_direct;
       return Err(err);
     }
+    if duplicate_name {
+      notice = Some(crate::ui_strings::tr_fmt(
+        "已有同名成员「{}」— @标签可能路由到错误成员",
+        &[&name.trim().to_string()],
+      ));
+    }
+    if let Some(n) = notice {
+      locked.notice = Some(n);
+    }
 
-    Ok(Self::snapshot_from_locked(&locked))
+    Ok(UpsertExternalAgentResult {
+      snapshot: Self::snapshot_from_locked(&locked),
+      id: record_id,
+    })
   }
 
   pub async fn delete_external_agent(&self, id: String) -> Result<ManagerSnapshot, String> {
@@ -22997,10 +24105,24 @@ impl SessionManager {
       .position(|e| e.id == norm_id)
       .ok_or_else(|| crate::ui_strings::tr("未找到对应的外部成员"))?;
     let removed_key = locked.store.external_agents[pos].account_key();
+    // B5 guard: never delete a member mid-round / mid-direct-turn —
+    // the leader/tag must not vanish under a running turn.
+    if Self::member_group_turn_in_flight_locked(&locked, &removed_key)
+      || self.direct_turn_in_flight(&removed_key.provider_id, &removed_key.uuid)
+    {
+      return Err(crate::ui_strings::tr(
+        "该成员正在群聊回合中，无法删除 — 请等待回合结束",
+      ));
+    }
     let prev_agents = locked.store.external_agents.clone();
     let prev_groups = locked.store.group_chats.clone();
+    let prev_direct = locked.store.cue_direct_chats.clone();
+    let prev_active = locked.active_slot.as_ref().map(|s| s.account_key.clone());
 
     locked.store.external_agents.remove(pos);
+    locked.ext_image_rejected.remove(&norm_id);
+    // Direct history is deleted explicitly with the member (the UI
+    // confirms first); rollback below restores it on save failure.
     locked.store.cue_direct_chats.retain(|c| {
       !(c.provider_id.as_ref() == Some(&removed_key.provider_id)
         && c.account_uuid == removed_key.uuid)
@@ -23013,14 +24135,20 @@ impl SessionManager {
       locked.active_slot = None;
     }
     for group in &mut locked.store.group_chats {
-      group.members.retain(|m| m != &removed_key);
-      group.member_roles.retain(|mr| mr.member != removed_key);
-      group.thread_bindings.retain(|tb| tb.member != removed_key);
+      Self::cleanup_group_member_references(group, &removed_key, None);
     }
 
     if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
       locked.store.external_agents = prev_agents;
       locked.store.group_chats = prev_groups;
+      locked.store.cue_direct_chats = prev_direct;
+      if prev_active.as_ref() == Some(&removed_key) && locked.active_slot.is_none() {
+        // Active slot object itself is not cloned; history/agents/
+        // groups are restored, the slot re-selects on next tap.
+        crate::diag_log::diag_log(
+          "[external] delete rollback restored history; active slot cleared",
+        );
+      }
       return Err(err);
     }
 
@@ -23030,6 +24158,100 @@ impl SessionManager {
       .retain(|(_, k), _| k != &removed_key);
 
     Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  /// Stack v0.5.43 (B5): test the FORM values (not the stored
+  /// record) with exactly one request and no A1 retry. Health is
+  /// persisted only when the form matches the stored record for
+  /// `id` — otherwise the result describes unsaved values and must
+  /// not badge the stored member. A failed test never blocks save
+  /// (this command only reports).
+  #[allow(clippy::too_many_arguments)]
+  pub async fn test_external_agent(
+    &self,
+    id: Option<String>,
+    kind: ExternalAgentKind,
+    name: String,
+    base_url: String,
+    api_key: String,
+    model: String,
+    command: String,
+    args: Vec<String>,
+    workdir: Option<String>,
+  ) -> Result<group_transport::ExternalTestResult, String> {
+    let record = group_transport::normalize_external_agent_input(
+      id.as_deref(),
+      kind,
+      &name,
+      &base_url,
+      &api_key,
+      &model,
+      &command,
+      args,
+      workdir.as_deref(),
+      None,
+      false,
+    )?;
+    // B5: never probe while that member has a turn in flight
+    // (debounce/busy) — one more request is exactly what a
+    // rate-limited member does not need.
+    {
+      let locked = self.inner.lock().await;
+      let key = record.account_key();
+      if Self::member_group_turn_in_flight_locked(&locked, &key)
+        || self.direct_turn_in_flight(&key.provider_id, &key.uuid)
+      {
+        return Ok(group_transport::ExternalTestResult {
+          ok: false,
+          status: "inconclusive".to_string(),
+          detail: crate::ui_strings::tr("该成员已有进行中的回复，请等待完成"),
+          checked_at_ms: now_ms(),
+        });
+      }
+    }
+    let result = match record.kind {
+      ExternalAgentKind::OpenaiApi => {
+        group_transport::test_openai_connection(&record).await
+      }
+      ExternalAgentKind::LocalCli => {
+        #[cfg(desktop)]
+        {
+          group_transport::test_cli_connection(&record)
+        }
+        #[cfg(not(desktop))]
+        {
+          group_transport::ExternalTestResult {
+            ok: false,
+            status: "inconclusive".to_string(),
+            detail: crate::ui_strings::tr("本地 CLI 仅桌面端可测试"),
+            checked_at_ms: now_ms(),
+          }
+        }
+      }
+    };
+    // Persist health only for a stored record whose endpoint
+    // identity matches the tested form exactly.
+    let persist_id = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .external_agents
+        .iter()
+        .find(|e| e.id == record.id && !external_health_invalidated(e, &record))
+        .map(|e| e.id.clone())
+    };
+    if let Some(agent_id) = persist_id {
+      let outcome = match result.status.as_str() {
+        "ok" => "ok",
+        "auth_failed" => "auth_failed",
+        "inconclusive" => "inconclusive",
+        _ => "failed",
+      };
+      self
+        .apply_external_health(&agent_id, outcome, &result.detail)
+        .await;
+    }
+    Ok(result)
   }
 
   pub async fn update_group_workflow(
@@ -23826,7 +25048,9 @@ impl SessionManager {
   #[cfg_attr(not(desktop), allow(dead_code))]
   fn channel_display_label_locked(_locked: &InnerState, channel_pid: &ProviderId) -> String {
     if channel_pid.is_api() {
-      return "OpenAI API".to_string();
+      // Stack v0.5.43 (B5): honest label — an API member has no
+      // measurable quota percentage to display.
+      return "API".to_string();
     }
     if channel_pid.is_cli() {
       return crate::ui_strings::tr("本地 CLI");
@@ -23884,12 +25108,27 @@ impl SessionManager {
         continue;
       }
 
+      // Stack v0.5.43 (B5): a member with a FRESH auth_failed
+      // health verdict is not auto-picked (manual @mention still
+      // works — eligibility itself is untouched). Transient
+      // 429/5xx health never excludes.
+      if key.provider_id.is_external()
+        && locked.store.external_agents.iter().any(|e| {
+          e.account_key() == key
+            && health_excludes_auto(e.health_status.as_deref(), e.health_checked_at_ms, now)
+        })
+      {
+        continue;
+      }
       let quota = if key.provider_id.is_external() {
+        // No fake 50% quota: tier 3 + pct 0 is only an internal
+        // sort key; the displayed label is "API" (see
+        // channel_display_label_locked).
         AccountQuotaEval {
           depleted: false,
           sticky_ok: true,
           tier: 3,
-          effective_used_pct: 50,
+          effective_used_pct: 0,
         }
       } else if let Some(acc) = locked
         .store
@@ -24289,7 +25528,27 @@ impl SessionManager {
         let mut leader_fallback_alias: Option<String> = None;
         let target_accounts = if plan_task_effective {
           if let Some(leader_key) = group_leader.as_ref() {
-            if let Some(pos) = target_accounts.iter().position(|(k, _, _)| {
+            // Stack v0.5.43 (B5): a leader with fresh auth_failed
+            // health is not auto-picked as planner (manual turns
+            // still allowed); the fallback planner covers + notice.
+            let leader_auth_failed = leader_key.provider_id.is_external()
+              && locked.store.external_agents.iter().any(|e| {
+                e.account_key() == *leader_key
+                  && health_excludes_auto(
+                    e.health_status.as_deref(),
+                    e.health_checked_at_ms,
+                    now_ms(),
+                  )
+              });
+            if leader_auth_failed {
+              if let Some((_, alias, _)) = target_accounts
+                .iter()
+                .find(|(k, _, _)| k != leader_key)
+              {
+                leader_fallback_alias = Some(alias.clone());
+              }
+              target_accounts
+            } else if let Some(pos) = target_accounts.iter().position(|(k, _, _)| {
               k.provider_id == leader_key.provider_id && k.uuid == leader_key.uuid
             }) {
               let mut v = target_accounts;
@@ -33489,12 +34748,15 @@ impl SessionManager {
             user_msg_id,
             raw_user_content,
             stage_instruction,
+            fallback_stage_instruction,
+            attachment,
             hop_depth,
           )
           .await
       }
     }
   }
+
 
   #[allow(clippy::too_many_arguments)]
   async fn execute_external_member_turn(
@@ -33507,6 +34769,8 @@ impl SessionManager {
     user_msg_id: &str,
     raw_user_content: &str,
     stage_instruction: Option<&str>,
+    fallback_stage_instruction: Option<&str>,
+    attachment: Option<&GroupAttachment>,
     hop_depth: u8,
   ) -> Option<String> {
     if !self
@@ -33524,7 +34788,7 @@ impl SessionManager {
       return None;
     }
 
-    let Some((system_section, user_section, full_prompt, _fingerprint, _context_file_wrap)) = self
+    let Some((system_section, mut user_section, mut full_prompt, _fingerprint, _context_file_wrap)) = self
       .build_turn_prompt_for_member(
         group_id,
         member_key,
@@ -33539,6 +34803,91 @@ impl SessionManager {
     else {
       return None;
     };
+
+    // Stack v0.5.43 (B2): attachment + fallback + staged files now
+    // reach external members on EVERY path (Review stage, Relay
+    // hop/closing/moderator, subtask dependency, summarizer) —
+    // they all funnel through run_group_member_turn into here.
+    // Muse collect/stage/drain is untouched; this drains only the
+    // external member's own forwarded entry, like the protocol
+    // path does for Muse members.
+    let (staged_attachments, image_rejected) = {
+      let mut locked = self.inner.lock().await;
+      let alias = Self::resolve_member_alias_locked(&locked, member_key)
+        .unwrap_or_else(|| member_key.uuid.chars().take(6).collect());
+      let forwarded = locked
+        .review_forwarded_staged
+        .remove(&(group_id.to_string(), alias))
+        .unwrap_or_default();
+      let mut staged = locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.messages.iter().find(|m| m.id == user_msg_id))
+        .map(|m| m.attachments.clone())
+        .unwrap_or_default();
+      staged.extend(forwarded);
+      let rejected = locked.ext_image_rejected.contains(&agent.id);
+      (staged, rejected)
+    };
+
+    let mut image_urls: Vec<String> = Vec::new();
+    if !staged_attachments.is_empty() {
+      let text_files = self.read_staged_text_files(&staged_attachments).await;
+      let mut text_names: Vec<String> =
+        text_files.iter().map(|(n, _)| n.clone()).collect();
+      let staging_base = self.staging_dir().await;
+      let mut files: Vec<(String, Option<String>)> = Vec::new();
+      for att in &staged_attachments {
+        if att.mime_type.trim().to_ascii_lowercase().starts_with("image/") {
+          if agent.supports_images && !image_rejected {
+            let path = staging_base.join(&att.upload_id).join("data.bin");
+            let data_url = std::fs::read(&path).ok().and_then(|bytes| {
+              crate::protocol_client::downscale_image_to_data_url(&bytes, 1_500_000)
+            });
+            match data_url {
+              Some(url) => image_urls.push(url),
+              None => files.push((att.name.clone(), None)),
+            }
+          } else {
+            // Honest note: image exists but was not sent.
+            files.push((att.name.clone(), None));
+          }
+          continue;
+        }
+        if let Some(pos) = text_names.iter().position(|n| n == &att.name) {
+          text_names.remove(pos);
+          if let Some((_, content)) = text_files.iter().find(|(n, _)| n == &att.name) {
+            files.push((att.name.clone(), Some(content.clone())));
+            continue;
+          }
+        }
+        files.push((att.name.clone(), None));
+      }
+      let section = build_external_attachment_section(&files, GROUP_STAGED_TOTAL_CAP);
+      if !section.is_empty() {
+        user_section.push_str(&section);
+        full_prompt.push_str(&section);
+      }
+    }
+
+    // Stage/hop/subtask/summary attachment (full prev reply /
+    // dependency results): inline the real content under the cap
+    // instead of dropping it and leaving only the note that
+    // promised a file. Fallback rides only when there is no
+    // attachment body to inline.
+    if let Some(att) = attachment {
+      let section = build_external_attachment_section(
+        &[(att.filename.clone(), Some(att.content.clone()))],
+        EXTERNAL_ATTACHMENT_INLINE_CAP,
+      );
+      user_section.push_str(&section);
+      full_prompt.push_str(&section);
+    } else if let Some(fb) = fallback_stage_instruction.filter(|s| !s.trim().is_empty()) {
+      user_section.push_str(&format!("\n\n{fb}"));
+      full_prompt.push_str(&format!("\n\n{fb}"));
+    }
 
     if !self
       .update_group_message_state(
@@ -33578,24 +34927,68 @@ impl SessionManager {
 
     let result = match agent.kind {
       ExternalAgentKind::OpenaiApi => {
-        group_transport::execute_openai_api_turn(agent, &system_section, &user_section, |partial| {
+        let mut messages: Vec<serde_json::Value> = Vec::new();
+        if !system_section.trim().is_empty() {
+          messages.push(serde_json::json!({
+            "role": "system",
+            "content": system_section.trim(),
+          }));
+        }
+        if image_urls.is_empty() {
+          messages.push(serde_json::json!({
+            "role": "user",
+            "content": user_section,
+          }));
+        } else {
+          let mut parts: Vec<serde_json::Value> = vec![serde_json::json!({
+            "type": "text",
+            "text": user_section,
+          })];
+          for url in &image_urls {
+            parts.push(serde_json::json!({
+              "type": "image_url",
+              "image_url": { "url": url },
+            }));
+          }
+          messages.push(serde_json::json!({ "role": "user", "content": parts }));
+        }
+        group_transport::execute_openai_api_turn(agent, messages, |partial| {
           let _ = prog_tx.send(partial);
         })
         .await
+        .map(|ok| (ok.text, ok.image_dropped))
+        .map_err(|e| {
+          (
+            e.display_message(),
+            e.clean_partial(),
+            e.kind == group_transport::ApiErrorKind::Auth,
+            if e.is_transient() {
+              "transient"
+            } else {
+              e.health_status()
+            },
+          )
+        })
       }
       ExternalAgentKind::LocalCli => {
         #[cfg(desktop)]
         {
-          let _ = &full_prompt;
           group_transport::execute_local_cli_turn(agent, &full_prompt, |partial| {
             let _ = prog_tx.send(partial);
           })
           .await
+          .map(|text| (text, false))
+          .map_err(|e| (e, String::new(), false, "failed"))
         }
         #[cfg(not(desktop))]
         {
           let _ = &full_prompt;
-          Err(crate::ui_strings::tr("移动端暂不支持本地 CLI 成员"))
+          Err((
+            crate::ui_strings::tr("移动端暂不支持本地 CLI 成员"),
+            String::new(),
+            false,
+            "failed",
+          ))
         }
       }
     };
@@ -33604,13 +34997,29 @@ impl SessionManager {
     let _ = fwd_handle.await;
 
     match result {
-      Ok(final_text) => {
-        let ext_media = crate::protocol_client::extract_markdown_media(&final_text);
+      Ok((final_text, image_dropped)) => {
+        let final_text = if image_dropped {
+          {
+            let mut locked = self.inner.lock().await;
+            locked.ext_image_rejected.insert(agent.id.clone());
+          }
+          format!(
+            "{}\n\n[{}]",
+            final_text,
+            crate::ui_strings::tr("图片被服务商拒绝，已在不带图片的情况下重发")
+          )
+        } else {
+          final_text
+        };
+        let mut ext_media = crate::protocol_client::extract_markdown_media(&final_text);
+        let existing: Vec<String> = ext_media.iter().map(|m| m.url.clone()).collect();
+        ext_media.extend(extract_plain_url_image_media(&final_text, &existing));
         if !ext_media.is_empty() {
           self
             .update_group_message_media(app, group_id, msg_id, ext_media)
             .await;
         }
+        self.apply_external_health(&agent.id, "ok", "").await;
         self
           .update_group_message_state(
             app,
@@ -33624,14 +35033,22 @@ impl SessionManager {
           .await;
         Some(final_text)
       }
-      Err(err_msg) => {
+      Err((err_msg, partial, is_auth, health_outcome)) => {
+        self
+          .apply_external_health(&agent.id, health_outcome, &err_msg)
+          .await;
         self
           .update_group_message_state(
             app,
             group_id,
             msg_id,
-            GroupReplyStatus::Error,
-            None,
+            if is_auth {
+              GroupReplyStatus::NeedsAuth
+            } else {
+              GroupReplyStatus::Error
+            },
+            // B4: keep partial streamed text, clear wait progress.
+            Some(partial),
             Some(Some(err_msg)),
             true,
           )

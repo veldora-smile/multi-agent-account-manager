@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-test-external-agent"
+description = "Enables the test_external_agent command without any pre-configured scope."
+commands.allow = ["test_external_agent"]
+
+[[permission]]
+identifier = "deny-test-external-agent"
+description = "Denies the test_external_agent command without any pre-configured scope."
+commands.deny = ["test_external_agent"]
