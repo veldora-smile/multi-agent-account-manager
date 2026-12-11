@@ -180,25 +180,39 @@ body,
   }
 }
 
+/* Stack v0.5.47: screen motion is transform-only and fully opaque.
+   The 0.5.46 opacity fade made the incoming screen translucent over
+   the list/shell (double-exposure on the phone video). */
 @keyframes maam-screen-forward {
   from {
-    opacity: 0;
-    transform: translateX(12px);
+    opacity: 1;
+    transform: translate3d(10px, 0, 0);
   }
   to {
     opacity: 1;
-    transform: translateX(0);
+    transform: translate3d(0, 0, 0);
   }
 }
 
 @keyframes maam-screen-back {
   from {
-    opacity: 0;
-    transform: translateX(-12px);
+    opacity: 1;
+    transform: translate3d(-10px, 0, 0);
   }
   to {
     opacity: 1;
-    transform: translateX(0);
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes maam-direct-screen-out {
+  from {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(18px, 0, 0);
   }
 }
 
@@ -4070,6 +4084,10 @@ body,
 .group-messages {
   flex: 1;
   overflow-y: auto;
+  /* Stack v0.5.47: wholesale snapshot renders restore scrollTop
+     themselves; browser scroll anchoring adjusting on top of that
+     during a fling painted rows at two offsets (ghost duplicates). */
+  overflow-anchor: none;
   /* Stack v0.5.6 (item 5): lock horizontal scrolling — the message list
      scrolls up-down only. (The member bar below stays horizontally
      scrollable on purpose.) */
@@ -13490,40 +13508,53 @@ body.wx-col-resizing * {
 .group-action-menu.animate-in {
   animation: held-menu-in var(--motion-base) var(--ease-out);
 }
-/* Stack v0.5.41 (S1): floating Copy / Done bar while text-select mode
-   is active. Stack v0.5.46 (C): pinned to the TOP (safe-area aware) —
-   at the bottom it hid behind the composer / bottom nav / keyboard,
-   so users never saw the Copy button; buttons are full 44px targets
-   with a visible label. */
+/* Stack v0.5.47: floating Copy / Done bar while text-select mode is
+   active. The 0.5.46 top-pinned light bar was still not seen/used on
+   the phone, so it now sits ABOVE the composer (bottom, safe-area
+   aware), high-contrast dark, z-index above every chat surface, with
+   48px targets. The selected bubble itself becomes truly selectable
+   (the app root is user-select:none, which suppressed the native
+   selection handles in the WebView). */
 .text-select-bar {
   position: fixed;
   left: 50%;
-  top: calc(env(safe-area-inset-top, 0px) + 12px);
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 96px);
   transform: translateX(-50%);
-  z-index: 95;
+  z-index: 200;
   display: flex;
   align-items: center;
   gap: 8px;
   max-width: calc(100vw - 24px);
-  padding: 8px 10px;
-  background: var(--list-bg, #ffffff);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  box-shadow: 0 8px 32px rgba(15, 23, 42, 0.25);
+  padding: 10px 12px;
+  background: #1f2937;
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  border-radius: 16px;
+  box-shadow: 0 12px 36px rgba(15, 23, 42, 0.45);
 }
 .text-select-bar-label {
   font-size: 13px;
   font-weight: 650;
-  color: var(--text-sub);
+  color: #ffffff;
   white-space: nowrap;
   padding: 0 2px;
 }
 .text-select-bar-btn {
-  min-height: 44px;
-  min-width: 72px;
-  padding: 0 16px;
-  font-size: 14px;
+  min-height: 48px;
+  min-width: 80px;
+  padding: 0 18px;
+  font-size: 15px;
+  font-weight: 650;
   white-space: nowrap;
+}
+.group-msg.text-select-active .group-msg-text {
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
+}
+.group-msg.text-select-active .group-bubble {
+  outline: 2px solid var(--wx-accent, #7a9b76);
+  outline-offset: 2px;
 }
 @keyframes held-spotlight-in {
   from {
@@ -14613,7 +14644,7 @@ button.direct-msg-quote {
   position: fixed;
   inset: 0;
   z-index: 55;
-  background: rgba(15, 23, 42, 0.32);
+  background: rgba(15, 23, 42, 0.52);
 }
 .header-menu-scrim.is-closed {
   display: none;
@@ -14663,12 +14694,38 @@ button.direct-msg-quote {
   animation: maam-drawer-out var(--motion-fast) var(--ease-in) forwards;
 }
 
-/* Screen transitions: armed only by user navigation in main.ts. */
+/* Screen transitions: armed only by user navigation in main.ts.
+   Opaque slide only (no fade) + own stacking context, and main.ts
+   removes the class when the animation ends so no layer lingers
+   over the scroll container. */
+.screen-motion-forward,
+.screen-motion-back {
+  position: relative;
+  z-index: 1;
+  isolation: isolate;
+  background: var(--wx-mob-bg, var(--stage-bg));
+  backface-visibility: hidden;
+}
 .screen-motion-forward {
-  animation: maam-screen-forward var(--motion-slow) var(--ease-out);
+  animation: maam-screen-forward var(--motion-base) var(--ease-out);
 }
 .screen-motion-back {
-  animation: maam-screen-back var(--motion-slow) var(--ease-out);
+  animation: maam-screen-back var(--motion-base) var(--ease-out);
+}
+
+/* Stack v0.5.47: the mobile direct chat is a fullscreen overlay above
+   the Messages list. Fading it in/out (generic modal motion) showed
+   the list through the chat — slide it opaque instead, card included
+   (no scale/fade on the card). */
+.inline-modal.direct-fullscreen-overlay.animate-in {
+  animation: maam-screen-forward var(--motion-base) var(--ease-out);
+}
+.inline-modal.direct-fullscreen-overlay.is-closing {
+  animation: maam-direct-screen-out var(--motion-fast) var(--ease-in) forwards;
+}
+.inline-modal.direct-fullscreen-overlay.animate-in .modal-card,
+.inline-modal.direct-fullscreen-overlay.is-closing .modal-card {
+  animation: none;
 }
 
 /* Composer surfaces. */

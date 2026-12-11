@@ -2555,6 +2555,24 @@ const surfaceCloseTimers = new Map<string, number>();
 const surfaceCloseApply = new Map<string, () => void>();
 let pendingScreenMotion: "forward" | "back" | null = null;
 
+/** Stack v0.5.47 (pure): how long a wholesale snapshot render must
+ * wait while the chat list is actively scrolling. Rebuilding #app
+ * mid-fling replaced the scroll container under the user's finger and
+ * the WebView painted rows at two offsets (ghost duplicates on the
+ * 0.5.46 phone video). Wait for 180 ms of scroll quiet (+16 ms frame),
+ * but never starve the render past 900 ms of continuous scrolling.
+ * Node-tested verbatim. */
+function snapshotScrollRenderDelayMs(
+  nowMs: number,
+  scrollActiveUntilMs: number,
+  deferStartedAtMs: number
+): number {
+  if (nowMs >= scrollActiveUntilMs) return 0;
+  const quietMs = scrollActiveUntilMs - nowMs + 16;
+  const capMs = deferStartedAtMs ? deferStartedAtMs + 900 - nowMs : 900;
+  return Math.max(0, Math.min(quietMs, capMs));
+}
+
 /** Pure: which surfaces newly opened (or changed identity) between two
  * identity snapshots. Node-tested verbatim. */
 function surfaceAnimateKeys(
@@ -8671,6 +8689,23 @@ function textSelectClickIsOutside(flags: { inBar: boolean; inBubble: boolean; in
   return !flags.inBar && !flags.inBubble && !flags.inSheet;
 }
 
+/** Stack v0.5.47 (pure): an outside click right after arming the mode
+ * or right after the selection changed must NOT exit the mode — on
+ * Android the tap that arms select mode and the release of a native
+ * selection handle both surface as clicks whose target can be outside
+ * the bubble/bar, which killed the mode (and its Copy bar) before the
+ * user could copy. Node-tested verbatim. */
+function textSelectOutsideClickIgnored(
+  nowMs: number,
+  armedAtMs: number,
+  selectionChangedAtMs: number
+): boolean {
+  return nowMs - armedAtMs < 700 || nowMs - selectionChangedAtMs < 500;
+}
+
+let textSelectArmedAtMs = 0;
+let textSelectSelectionChangedAtMs = 0;
+
 function textSelectClickFlags(target: HTMLElement | null, barId: string, msgId: string): { inBar: boolean; inBubble: boolean; inSheet: boolean } {
   return {
     inBar: Boolean(target?.closest?.(`#${barId}`)),
@@ -8771,7 +8806,10 @@ function bindTextSelectTrackerOnce(): void {
   document.addEventListener("selectionchange", () => {
     if (!textSelectMode && !directTextSelectMode) return;
     const text = window.getSelection()?.toString() ?? "";
-    if (text.trim()) lastTextSelectSelection = text;
+    if (text.trim()) {
+      lastTextSelectSelection = text;
+      textSelectSelectionChangedAtMs = Date.now();
+    }
   });
 }
 
@@ -8813,7 +8851,9 @@ function syncTextSelectMode(state: ManagerSnapshot): boolean {
       }
       // Stack v0.5.42 (S1): diagnostic — the line that proves the
       // select-text activation actually applied a selection.
-      logDiag(`[muse-sheet-action] text-select applied msgId=${msgId} t=${Date.now()}`);
+      logDiag(
+        `[muse-sheet-action] text-select applied msgId=${msgId} bar=${Boolean(document.querySelector("#text-select-bar"))} selLen=${window.getSelection()?.toString().length ?? 0} userSelect=${getComputedStyle(el).userSelect} t=${Date.now()}`
+      );
     }
   }
   if (!textSelectMode) return false;
@@ -8883,6 +8923,7 @@ function bindSheetActionClickOnce(): void {
       // the rebuild has recreated the bubble.
       textSelectMode = { msgId: sheetMsgId, groupId: state.activeGroupId };
       pendingTextSelectMsgId = sheetMsgId;
+      textSelectArmedAtMs = Date.now();
       // Stack v0.5.42 (S1): diagnostic — the mode was armed; the
       // matching "text-select applied" line comes from
       // syncTextSelectMode after the rebuild.
@@ -8956,8 +8997,18 @@ function bindTextSelectOutsideOnce(): void {
   textSelectOutsideBound = true;
   document.addEventListener("click", (e) => {
     if (!textSelectMode) return;
+    if (
+      textSelectOutsideClickIgnored(
+        Date.now(),
+        textSelectArmedAtMs,
+        textSelectSelectionChangedAtMs
+      )
+    ) {
+      return;
+    }
     const target = e.target as HTMLElement | null;
     if (!textSelectClickIsOutside(textSelectClickFlags(target, "text-select-bar", textSelectMode.msgId))) return;
+    logDiag(`[text-select] exit outside-click msgId=${textSelectMode.msgId}`);
     exitTextSelectMode();
     render();
   });
@@ -9063,6 +9114,7 @@ function bindDirectSheetActionClickOnce(): void {
     if (action === "select-text" && msg) {
       directTextSelectMode = { msgId: sheetMsgId, chatKey };
       pendingDirectTextSelectMsgId = sheetMsgId;
+      textSelectArmedAtMs = Date.now();
       logDiag(`[direct-sheet] select-text mode set msgId=${sheetMsgId} t=${Date.now()}`);
       render();
       return;
@@ -9098,7 +9150,9 @@ function syncDirectTextSelectMode(): boolean {
         range.selectNodeContents(el);
         sel.addRange(range);
       }
-      logDiag(`[direct-sheet] text-select applied msgId=${msgId} t=${Date.now()}`);
+      logDiag(
+        `[direct-sheet] text-select applied msgId=${msgId} bar=${Boolean(document.querySelector("#direct-text-select-bar"))} selLen=${window.getSelection()?.toString().length ?? 0} userSelect=${getComputedStyle(el).userSelect} t=${Date.now()}`
+      );
     }
   }
   if (!directTextSelectMode) return false;
@@ -9116,8 +9170,18 @@ function bindDirectTextSelectOutsideOnce(): void {
   directTextSelectOutsideBound = true;
   document.addEventListener("click", (e) => {
     if (!directTextSelectMode) return;
+    if (
+      textSelectOutsideClickIgnored(
+        Date.now(),
+        textSelectArmedAtMs,
+        textSelectSelectionChangedAtMs
+      )
+    ) {
+      return;
+    }
     const target = e.target as HTMLElement | null;
     if (!textSelectClickIsOutside(textSelectClickFlags(target, "direct-text-select-bar", directTextSelectMode.msgId))) return;
+    logDiag(`[text-select] direct exit outside-click msgId=${directTextSelectMode.msgId}`);
     exitDirectTextSelectMode();
     render();
   });
@@ -12434,7 +12498,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                     : msg.content;
                 return `
                   ${timeDividerHtml}
-                  <div class="group-msg user${isNewDirectMsg ? " is-new" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-direct-chat-key="${escapeHtml(draftKey)}">
+                  <div class="group-msg user${isNewDirectMsg ? " is-new" : ""}${directTextSelectMode?.msgId === msg.id ? " text-select-active" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-direct-chat-key="${escapeHtml(draftKey)}">
                     <div class="group-msg-user-col">
                       <div class="group-bubble user">
                         ${userMediaHtml}
@@ -12526,7 +12590,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                 .join("");
               return `
                 ${timeDividerHtml}
-                <div class="group-msg assistant${isNewDirectMsg ? " is-new" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-direct-chat-key="${escapeHtml(draftKey)}">
+                <div class="group-msg assistant${isNewDirectMsg ? " is-new" : ""}${directTextSelectMode?.msgId === msg.id ? " text-select-active" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-direct-chat-key="${escapeHtml(draftKey)}">
                   <div class="group-msg-avatar">${cfg.avatarHtml}</div>
                   <div class="group-msg-main">
                     ${metaParts ? `<div class="group-msg-meta">${metaParts}</div>` : ""}
@@ -15292,7 +15356,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                   : "";
               return `
                 ${timeDividerHtml}
-                <div class="group-msg user${isNewMsg ? " is-new" : ""}" data-msg-id="${escapeHtml(msg.id)}">
+                <div class="group-msg user${isNewMsg ? " is-new" : ""}${textSelectMode?.msgId === msg.id ? " text-select-active" : ""}" data-msg-id="${escapeHtml(msg.id)}">
                   <div class="group-msg-user-col">
                     <div class="group-bubble user">
                       ${targetSummary}
@@ -15347,7 +15411,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             if (reviewStageCollapsed) {
               return `
                 ${timeDividerHtml}
-                <div class="group-msg assistant group-msg-collapsed" data-msg-id="${escapeHtml(msg.id)}">
+                <div class="group-msg assistant group-msg-collapsed${textSelectMode?.msgId === msg.id ? " text-select-active" : ""}" data-msg-id="${escapeHtml(msg.id)}">
                   <button class="group-stage-collapsed-row" data-expand-review-msg="${escapeHtml(msg.id)}" type="button">
                     ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind, meta?.ext?.avatar)}
                     <span class="group-msg-name">${escapeHtml(senderDisplayName)}</span>
@@ -15509,7 +15573,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 
             return `
               ${timeDividerHtml}
-              <div class="group-msg assistant${isNewMsg ? " is-new" : ""}" data-msg-id="${escapeHtml(msg.id)}">
+              <div class="group-msg assistant${isNewMsg ? " is-new" : ""}${textSelectMode?.msgId === msg.id ? " text-select-active" : ""}" data-msg-id="${escapeHtml(msg.id)}">
                 <button class="group-msg-avatar-btn" type="button" title="${meta?.isExternal ? t("点击编辑「{0}」配置", escapeHtml(senderDisplayName)) : t("点击切换到「{0}」原生会话页", escapeHtml(senderDisplayName))}" ${jumpAttrs}>
                   ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind, meta?.ext?.avatar)}
                 </button>
@@ -16285,17 +16349,28 @@ function render(): void {
   // Stack v0.5.46 (motion): screen transition armed only by a user
   // navigation action (tab/open/back), consumed by this render.
   if (pendingScreenMotion) {
-    const screenEl =
-      document.querySelector<HTMLElement>(".mobile-im-body") ??
-      document.querySelector<HTMLElement>(
-        ".group-chat-stage:not(.cue-direct-stage)"
-      ) ??
-      document.querySelector<HTMLElement>(".wx-stage");
-    screenEl?.classList.add(
-      pendingScreenMotion === "forward"
-        ? "screen-motion-forward"
-        : "screen-motion-back"
-    );
+    // Stack v0.5.47: when the mobile direct chat overlay is up it owns
+    // the transition (opaque slide in CSS) — never animate the list
+    // underneath it as well, that stacked two moving screens.
+    const screenEl = document.querySelector(".direct-fullscreen-overlay")
+      ? null
+      : (document.querySelector<HTMLElement>(".mobile-im-body") ??
+        document.querySelector<HTMLElement>(
+          ".group-chat-stage:not(.cue-direct-stage)"
+        ) ??
+        document.querySelector<HTMLElement>(".wx-stage"));
+    if (screenEl) {
+      const motionClass =
+        pendingScreenMotion === "forward"
+          ? "screen-motion-forward"
+          : "screen-motion-back";
+      screenEl.classList.add(motionClass);
+      // Remove the class once the slide ends so no transform/layer
+      // lingers over the scroll container while the user scrolls.
+      window.setTimeout(() => {
+        screenEl.classList.remove("screen-motion-forward", "screen-motion-back");
+      }, 220);
+    }
     pendingScreenMotion = null;
   }
 
@@ -18211,6 +18286,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#direct-text-select-copy-btn")?.addEventListener("click", async () => {
     const mode = directTextSelectMode;
     if (!mode) return;
+    logDiag(`[text-select] direct copy tap msgId=${mode.msgId} selLen=${window.getSelection()?.toString().length ?? 0}`);
     const selected = window.getSelection()?.toString() ?? "";
     let text = selected.trim() ? selected : lastTextSelectSelection;
     if (!text.trim()) {
@@ -18270,6 +18346,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#text-select-copy-btn")?.addEventListener("click", async () => {
     const mode = textSelectMode;
     if (!mode) return;
+    logDiag(`[text-select] copy tap msgId=${mode.msgId} selLen=${window.getSelection()?.toString().length ?? 0}`);
     const selected = window.getSelection()?.toString() ?? "";
     let text = selected.trim() ? selected : lastTextSelectSelection;
     if (!text.trim()) {
@@ -25147,6 +25224,49 @@ async function bootstrap(): Promise<void> {
   // render per 150 ms from snapshot bursts (see the listener below).
   let lastFullRenderAt = 0;
   let pendingFullRenderTimer: number | null = null;
+  // Stack v0.5.47: wholesale snapshot renders wait for chat-scroll
+  // quiet (see snapshotScrollRenderDelayMs) — rebuilding the scroll
+  // container mid-fling painted ghost duplicate rows on the phone.
+  let chatScrollActiveUntil = 0;
+  let chatScrollDeferStartedAt = 0;
+  document.addEventListener(
+    "scroll",
+    (ev) => {
+      const el = ev.target as HTMLElement | null;
+      if (el?.classList?.contains("group-messages")) {
+        chatScrollActiveUntil = Date.now() + 180;
+      }
+    },
+    { capture: true, passive: true }
+  );
+  const scheduleDeferredSnapshotRender = (): void => {
+    if (pendingFullRenderTimer !== null) return;
+    const now = Date.now();
+    if (!chatScrollDeferStartedAt) chatScrollDeferStartedAt = now;
+    const delay = snapshotScrollRenderDelayMs(
+      now,
+      chatScrollActiveUntil,
+      chatScrollDeferStartedAt
+    );
+    pendingFullRenderTimer = window.setTimeout(() => {
+      pendingFullRenderTimer = null;
+      if (
+        snapshotScrollRenderDelayMs(
+          Date.now(),
+          chatScrollActiveUntil,
+          chatScrollDeferStartedAt
+        ) > 0
+      ) {
+        scheduleDeferredSnapshotRender();
+        return;
+      }
+      chatScrollDeferStartedAt = 0;
+      lastFullRenderAt = Date.now();
+      saveScrollPosition();
+      render();
+      restoreScrollPosition();
+    }, delay);
+  };
 
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;
@@ -25203,10 +25323,30 @@ async function bootstrap(): Promise<void> {
     if (snapshot.activeAccount || !snapshot.switchingAccount) {
       optimisticSwitching = null;
     }
+    if (
+      snapshotScrollRenderDelayMs(
+        Date.now(),
+        chatScrollActiveUntil,
+        chatScrollDeferStartedAt
+      ) > 0
+    ) {
+      scheduleDeferredSnapshotRender();
+      return;
+    }
     if (snapshotHasStreamingMessage(nextSnapshot)) {
       if (streamingRenderTimer !== null) return;
       streamingRenderTimer = window.setTimeout(() => {
         streamingRenderTimer = null;
+        if (
+          snapshotScrollRenderDelayMs(
+            Date.now(),
+            chatScrollActiveUntil,
+            chatScrollDeferStartedAt
+          ) > 0
+        ) {
+          scheduleDeferredSnapshotRender();
+          return;
+        }
         // Stack v0.5.37 (U5): save scroll fresh before the delayed
         // render, like the 150 ms path below — a scroll made during
         // the 900 ms wait must not snap back. atBottom/forceBottom
@@ -25236,6 +25376,16 @@ async function bootstrap(): Promise<void> {
     } else if (pendingFullRenderTimer === null) {
       pendingFullRenderTimer = window.setTimeout(() => {
         pendingFullRenderTimer = null;
+        if (
+          snapshotScrollRenderDelayMs(
+            Date.now(),
+            chatScrollActiveUntil,
+            chatScrollDeferStartedAt
+          ) > 0
+        ) {
+          scheduleDeferredSnapshotRender();
+          return;
+        }
         lastFullRenderAt = Date.now();
         // Scroll positions are saved fresh here, right before the
         // rebuild — not at snapshot-arrival time — so a scroll the
