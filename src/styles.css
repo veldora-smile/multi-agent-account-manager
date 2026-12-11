@@ -4050,10 +4050,17 @@ body,
   justify-content: flex-end;
 }
 
+/* Stack v0.5.45 (B6-long-press): direct Reply/Copy were "kecil
+   banget" (user 2026-12-11 16:34) — real touch targets now.
+   .chat-msg-actions only renders in direct chat. */
 .chat-msg-actions .mini-link-btn {
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 500;
   color: var(--text-muted);
+  min-height: 40px;
+  padding: 10px 14px;
+  display: inline-flex;
+  align-items: center;
 }
 
 .chat-msg-actions .mini-link-btn:hover {
@@ -13394,6 +13401,86 @@ body.wx-col-resizing * {
 .group-action-sheet-icon svg {
   width: 18px;
   height: 18px;
+}
+
+/* Stack v0.5.45 (B6-long-press): DIRECT long-press sheet — same
+   visual pattern as the group sheet above, separate classes/state.
+   z-index 82/83: above the mobile direct fullscreen overlay (80);
+   file preview (81) and lightbox (80) never coexist with it. */
+.direct-action-sheet-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 82;
+  background: rgba(15, 23, 42, 0.60);
+  backdrop-filter: blur(16px);
+  -webkit-backdrop-filter: blur(16px);
+}
+.direct-action-sheet-overlay.animate-in {
+  animation: maam-fade-in 0.14s ease-out;
+}
+.direct-action-sheet-overlay.direct-action-sheet-closing {
+  animation: held-overlay-out 0.12s ease-in forwards;
+}
+.direct-action-sheet-overlay.direct-action-sheet-closing .direct-action-sheet-spotlight,
+.direct-action-menu.direct-action-sheet-closing {
+  animation: held-out 0.12s ease-in forwards;
+}
+.direct-action-sheet-spotlight {
+  position: absolute;
+  z-index: 1;
+  pointer-events: none;
+  overflow: hidden;
+  max-width: 100vw;
+}
+.direct-action-sheet-spotlight.animate-in {
+  animation: held-spotlight-in 0.15s ease-out;
+}
+.direct-action-sheet-spotlight .group-msg {
+  animation: none;
+  max-width: 100%;
+}
+.direct-action-sheet-spotlight .group-bubble {
+  animation: none;
+}
+.direct-action-menu {
+  position: fixed;
+  z-index: 83;
+  top: 8px;
+  left: 8px;
+  min-width: 200px;
+  max-width: 260px;
+  padding: 6px;
+  background: var(--list-bg, #ffffff);
+  border-radius: 14px;
+  box-shadow: 0 8px 32px rgba(15, 23, 42, 0.25);
+}
+.direct-action-menu.animate-in {
+  animation: held-menu-in 0.15s ease-out;
+}
+/* Stack v0.5.45 (B6-long-press): swipe-left-to-reply in direct
+   chat — hint icon on the right (bubble slides left), transform
+   only; quote is a button (tap scrolls to the original). */
+.group-msg[data-direct-chat-key] {
+  position: relative;
+}
+.direct-swipe-reply-hint {
+  left: auto;
+  right: 12px;
+}
+.group-msg-main.direct-swiping,
+.group-msg-user-col.direct-swiping {
+  transition: none;
+}
+button.direct-msg-quote {
+  width: 100%;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+.group-msg.direct-quote-flash .group-bubble {
+  outline: 2px solid var(--hatch-widget-accent, #7d9b76);
+  outline-offset: 2px;
 }
 
 /* --- D4: in-app media lightbox. Tap toggles zoom; swipe or ‹ › moves

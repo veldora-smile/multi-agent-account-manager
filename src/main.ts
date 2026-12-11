@@ -1132,6 +1132,168 @@ let sheetActionProbesBound = false;
  * handler always calls the latest closure. */
 let sheetActionSyncById: ((msgId: string) => Promise<void>) | null = null;
 
+/** Stack v0.5.45 (B6-long-press): DIRECT-chat long-press sheet —
+ * deliberately SEPARATE state/handler/geometry from the group sheet
+ * above (groupActionSheet / textSelectMode / 0.5.42 geometry stay
+ * untouched; only the pure placement math is read, never changed).
+ * chatKey is `${providerId}:${uuid}`, the same key drafts use.
+ * Items: Reply / Copy / Select text / Cancel. */
+let directActionSheet: {
+  msgId: string;
+  chatKey: string;
+  senderName: string;
+  hasText: boolean;
+  canReply: boolean;
+} | null = null;
+let directSpotlightRect: HeldSpotlightRect | null = null;
+let directSpotlightHtml: string | null = null;
+let directMenuAnimateIn = false;
+let directMenuFinalPlacement: HeldMenuPlacement | null = null;
+let directSpotlightAppliedGeom: string | null = null;
+let directMenuFallbackPoint: { x: number; y: number } | null = null;
+/** Stack v0.5.45 (B6-long-press): direct text-select mode, separate
+ * from the group textSelectMode{groupId} for the same reason. */
+let directTextSelectMode: { msgId: string; chatKey: string } | null = null;
+let pendingDirectTextSelectMsgId: string | null = null;
+let directSheetClickBound = false;
+let directTextSelectOutsideBound = false;
+
+/** Stack v0.5.45 (B6-long-press): menu items for the direct sheet —
+ * Reply + Copy + Select text + Cancel, gated like the render.
+ * Pure, Node-tested. */
+function directSheetItemCount(hasText: boolean, canReply: boolean): number {
+  return (canReply ? 1 : 0) + (hasText ? 2 : 0) + 1;
+}
+
+/** Stack v0.5.45 (B6-long-press): final direct-sheet layout in one
+ * call — own item count/size estimate over the shared pure
+ * placement math (grow + center + menu next to the row, never the
+ * 8,8 corner). Pure, Node-tested. */
+function computeDirectSheetLayout(rowRect: HeldSpotlightRect, contentHeight: number, hasText: boolean, canReply: boolean, vw: number, vh: number): FinalSpotlightLayout | null {
+  const menuSize = estimateHeldMenuSize(directSheetItemCount(hasText, canReply));
+  return computeFinalSpotlightLayout(rowRect, contentHeight, menuSize, vw, vh);
+}
+
+/** Stack v0.5.45 (B6-long-press): swipe-left-to-reply slide for a
+ * finger dx (negative = left) — damped, capped at 80 px, never
+ * rightward. Pure, Node-tested. */
+function directSwipeSlidePx(dx: number): number {
+  if (!Number.isFinite(dx) || dx >= 0) return 0;
+  return Math.max(dx * 0.45, -80);
+}
+
+/** Stack v0.5.45 (B6-long-press): release past 60 px left within
+ * 800 ms arms the reply (mirrors the group swipe threshold).
+ * Pure, Node-tested. */
+function directSwipeShouldFire(dx: number, dtMs: number): boolean {
+  return Number.isFinite(dx) && dx < -60 && dtMs >= 0 && dtMs < 800;
+}
+
+/** Stack v0.5.45 (B6-long-press): composer-preview snippet cap for
+ * a quoted direct message (the prompt snippet is capped again in
+ * Rust at 500). Pure, Node-tested. */
+function capDirectQuoteSnippet(text: string): string {
+  return text.replace(/\s+/g, " ").trim().slice(0, 120);
+}
+
+function closeDirectActionSheet(): void {
+  const heldMsgId = directActionSheet?.msgId;
+  if (heldMsgId) {
+    const liveRow = liveHeldRow(heldMsgId);
+    if (liveRow) liveRow.style.visibility = "";
+  }
+  directActionSheet = null;
+  directSpotlightRect = null;
+  directSpotlightHtml = null;
+  directMenuAnimateIn = false;
+  directMenuFallbackPoint = null;
+  directMenuFinalPlacement = null;
+  directSpotlightAppliedGeom = null;
+}
+
+function dismissDirectActionSheetAnimated(): void {
+  const overlay = document.querySelector<HTMLElement>("#direct-action-sheet-overlay");
+  if (!overlay) {
+    closeDirectActionSheet();
+    render();
+    return;
+  }
+  overlay.classList.add("direct-action-sheet-closing");
+  document.querySelector<HTMLElement>(".direct-action-menu")?.classList.add("direct-action-sheet-closing");
+  window.setTimeout(() => {
+    closeDirectActionSheet();
+    render();
+  }, 120);
+}
+
+/** Stack v0.5.45 (B6-long-press): refresh the direct spotlight
+ * clone + menu from the live row after a re-render — the direct
+ * twin of refreshHeldSpotlight, own elements/state only. When the
+ * row is gone the sheet closes. */
+function refreshDirectSpotlight(): void {
+  const spotEl = document.querySelector<HTMLElement>(".direct-action-sheet-spotlight");
+  const menuEl = document.querySelector<HTMLElement>(".direct-action-menu");
+  if (!directActionSheet || !directSpotlightHtml) {
+    if (spotEl) spotEl.style.display = "none";
+    if (menuEl) menuEl.style.display = "none";
+    return;
+  }
+  const row = liveHeldRow(directActionSheet.msgId);
+  if (!row) {
+    closeDirectActionSheet();
+    render();
+    return;
+  }
+  if (row.style.visibility !== "hidden") row.style.visibility = "hidden";
+  const r = row.getBoundingClientRect();
+  const candidate: HeldSpotlightRect = { left: r.left, top: r.top, width: r.width, height: r.height };
+  const clamped = isValidSpotlightRect(candidate)
+    ? candidate
+    : clampSpotlightRectToViewport(candidate, window.innerWidth, window.innerHeight);
+  if (!clamped) {
+    if (spotEl) spotEl.style.display = "none";
+    directSpotlightRect = null;
+    if (menuEl && menuEl.offsetWidth > 0 && menuEl.offsetHeight > 0) {
+      const placed = computeHeldMenuFallbackPlacement(
+        menuEl.offsetWidth,
+        menuEl.offsetHeight,
+        window.innerWidth,
+        window.innerHeight,
+        directMenuFallbackPoint
+      );
+      menuEl.style.top = `${placed.top}px`;
+      menuEl.style.left = `${placed.left}px`;
+    }
+    return;
+  }
+  const contentHeight = spotEl ? spotEl.scrollHeight : clamped.height;
+  const layout = computeDirectSheetLayout(
+    clamped,
+    contentHeight,
+    directActionSheet.hasText,
+    directActionSheet.canReply,
+    window.innerWidth,
+    window.innerHeight
+  );
+  if (!layout) return;
+  directSpotlightRect = layout.spotRect;
+  directMenuFinalPlacement = { top: layout.menuTop, left: layout.menuLeft };
+  const geomKey = `${Math.round(layout.spotRect.left)},${Math.round(layout.spotRect.top)},${Math.round(layout.spotRect.width)}x${Math.round(layout.spotRect.height)}|menu ${Math.round(layout.menuTop)},${Math.round(layout.menuLeft)}`;
+  if (geomKey === directSpotlightAppliedGeom && spotEl?.style.display !== "none") return;
+  directSpotlightAppliedGeom = geomKey;
+  if (spotEl) {
+    if (spotEl.style.display === "none") spotEl.style.display = "";
+    spotEl.style.left = `${layout.spotRect.left}px`;
+    spotEl.style.top = `${layout.spotRect.top}px`;
+    spotEl.style.width = `${layout.spotRect.width}px`;
+    spotEl.style.height = `${layout.spotRect.height}px`;
+  }
+  if (menuEl) {
+    menuEl.style.top = `${layout.menuTop}px`;
+    menuEl.style.left = `${layout.menuLeft}px`;
+  }
+}
+
 function closeGroupActionSheet(): void {
   // Stack v0.5.41 (L1b): un-hide the live row the sheet was holding
   // (refreshHeldSpotlight hides it with visibility:hidden while the
@@ -2334,6 +2496,13 @@ const groupAutoChannels: Record<string, string[]> = {};
 const groupReplyTo: Record<
   string,
   { msgId: string; senderKey: AccountKey; senderName: string; snippet: string }
+> = {};
+/** Stack v0.5.45 (B6-long-press): reply-quote target per direct
+ * chat (`${providerId}:${uuid}`) — composer preview + the
+ * replyToMsgId sent with the next message. Cleared on send. */
+const directReplyTo: Record<
+  string,
+  { msgId: string; senderName: string; snippet: string }
 > = {};
 /** Stack v0.5.6 (item 2): accounts whose verification banner the user
  * dismissed on the Messages list this session (reappears next cold start
@@ -4993,6 +5162,39 @@ function bubbleTimeHtml(msg: GroupChatMessage): string {
 function renderGroupReplyQuote(msg: GroupChatMessage): string {
   if (!msg.replyToMsgId || !msg.replyToSnippet) return "";
   return `<div class="group-msg-quote"><span class="group-msg-quote-name">${escapeHtml(msg.replyToSenderName || "")}</span><span class="group-msg-quote-text">${escapeHtml(msg.replyToSnippet)}</span></div>`;
+}
+
+/** Stack v0.5.45 (B6-long-press): direct twin of the group quote —
+ * a button so tapping it scrolls to the quoted message (WA-style).
+ * Group rendering above is untouched. */
+function renderDirectReplyQuote(msg: GroupChatMessage): string {
+  if (!msg.replyToMsgId || !msg.replyToSnippet) return "";
+  return `<button class="group-msg-quote direct-msg-quote" type="button" data-direct-quote-target="${escapeHtml(msg.replyToMsgId)}"><span class="group-msg-quote-name">${escapeHtml(msg.replyToSenderName || "")}</span><span class="group-msg-quote-text">${escapeHtml(msg.replyToSnippet)}</span></button>`;
+}
+
+/** Stack v0.5.45 (B6-long-press): the text a direct bubble shows —
+ * typed text only, inline text-file bodies stay out (A1 split).
+ * Copy / quote snippets use this, never the raw stored content. */
+function directMsgDisplayText(msg: GroupChatMessage): string {
+  if (msg.role !== "user") return msg.content;
+  const split = splitDirectInlineAttachments(msg.content);
+  return split.names.length > 0 || (msg.attachments ?? []).length > 0 ? split.text : msg.content;
+}
+
+/** Stack v0.5.45 (B6-long-press): arm the direct composer to reply
+ * with a quote of this message (sheet Reply, swipe-left, and the
+ * bubble Reply button all land here). */
+function startDirectReply(chatKey: string, msg: GroupChatMessage): void {
+  const senderName = msg.role === "user" ? t("我") : msg.senderName || "";
+  const names = [
+    ...(msg.media ?? []).map((m) => m.name || ""),
+    ...(msg.attachments ?? []).map((a) => a.name),
+  ].filter(Boolean);
+  const snippet = capDirectQuoteSnippet(directMsgDisplayText(msg)) || names.join(", ");
+  if (!snippet) return;
+  directReplyTo[chatKey] = { msgId: msg.id, senderName, snippet };
+  render();
+  document.querySelector<HTMLTextAreaElement>("#cue-direct-input")?.focus();
 }
 
 /** Stack v0.5.18 (F6): short type label for a group-message file card —
@@ -8109,6 +8311,152 @@ function renderTextSelectBar(): string {
     <div id="text-select-bar" class="text-select-bar" role="toolbar" aria-label="${tHtml("选择文本")}">
       <button class="mini-btn primary-text" id="text-select-copy-btn" type="button">${tHtml("复制")}</button>
       <button class="mini-btn" id="text-select-done-btn" type="button">${tHtml("完成")}</button>
+    </div>`;
+}
+
+/** Stack v0.5.45 (B6-long-press): slim DIRECT long-press menu —
+ * Reply / Copy / Select text / Cancel, floating next to the held
+ * row over a blurred backdrop with the row cloned sharp (same
+ * visual pattern as the group sheet, separate state/elements).
+ * z-index sits above the mobile direct fullscreen overlay (80);
+ * the file preview (81) and lightbox never coexist with it. */
+function renderDirectActionSheet(): string {
+  const sheet = directActionSheet;
+  if (!sheet) return "";
+  const item = (action: string, icon: string, label: string) => `
+      <button class="group-action-sheet-btn" data-direct-sheet-action="${action}" data-direct-sheet-msg-id="${escapeHtml(sheet.msgId)}" type="button" role="menuitem">
+        <span class="group-action-sheet-icon" aria-hidden="true">${icon}</span>
+        <span>${escapeHtml(label)}</span>
+      </button>`;
+  const animateClass = directMenuAnimateIn ? " animate-in" : "";
+  const spotlight =
+    directSpotlightRect && directSpotlightHtml
+      ? `<div class="direct-action-sheet-spotlight${animateClass}" style="left:${directSpotlightRect.left}px;top:${directSpotlightRect.top}px;width:${directSpotlightRect.width}px;height:${directSpotlightRect.height}px;" aria-hidden="true">${directSpotlightHtml}</div>`
+      : "";
+  return `
+    <div class="direct-action-sheet-overlay${animateClass}" id="direct-action-sheet-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("消息操作")}">
+      ${spotlight}
+    </div>
+    <div class="direct-action-menu${animateClass}" role="menu"${directMenuFinalPlacement ? ` style="top:${directMenuFinalPlacement.top}px;left:${directMenuFinalPlacement.left}px;"` : ""}>
+      <div class="group-action-sheet-title">${escapeHtml(sheet.senderName)}</div>
+      ${sheet.canReply ? item("reply", ICON_REPLY, t("回复")) : ""}
+      ${sheet.hasText ? item("copy", ICON_COPY, t("复制")) : ""}
+      ${sheet.hasText ? item("select-text", ICON_SELECT_TEXT, t("选择文本")) : ""}
+      <button class="group-action-sheet-btn cancel" id="direct-action-sheet-cancel-btn" type="button">${tHtml("取消")}</button>
+    </div>`;
+}
+
+/** Stack v0.5.45 (B6-long-press): look up one direct message by
+ * chat key + msg id from the live snapshot. */
+function findDirectMessage(chatKey: string, msgId: string): GroupChatMessage | null {
+  const sep = chatKey.indexOf(":");
+  if (sep < 0 || !snapshot) return null;
+  const pid = chatKey.slice(0, sep);
+  const uuid = chatKey.slice(sep + 1);
+  const chat = (snapshot.cueDirectChats ?? []).find(
+    (c) => (c.providerId ?? "cue") === pid && c.accountUuid === uuid
+  );
+  return chat?.messages.find((m) => m.id === msgId) ?? null;
+}
+
+/** Stack v0.5.45 (B6-long-press): ONE document-level click listener
+ * for direct sheet actions (same re-render-proof pattern as the
+ * group sheet's, separate state). */
+function bindDirectSheetActionClickOnce(): void {
+  if (directSheetClickBound) return;
+  directSheetClickBound = true;
+  document.addEventListener("click", async (e) => {
+    const btn = (e.target as HTMLElement | null)?.closest?.("[data-direct-sheet-action]") as HTMLElement | null;
+    if (!btn || !directActionSheet) return;
+    const action = btn.dataset.directSheetAction;
+    const sheetMsgId = btn.dataset.directSheetMsgId;
+    const chatKey = directActionSheet.chatKey;
+    logDiag(`[direct-sheet] click action=${action ?? "?"} msgId=${sheetMsgId ?? "?"} t=${Date.now()}`);
+    closeDirectActionSheet();
+    if (!sheetMsgId) {
+      render();
+      return;
+    }
+    const msg = findDirectMessage(chatKey, sheetMsgId);
+    if (action === "reply" && msg) {
+      startDirectReply(chatKey, msg);
+      return;
+    }
+    if (action === "copy" && msg) {
+      await copyTextWithFlash(directMsgDisplayText(msg), null);
+      render();
+      return;
+    }
+    if (action === "select-text" && msg) {
+      directTextSelectMode = { msgId: sheetMsgId, chatKey };
+      pendingDirectTextSelectMsgId = sheetMsgId;
+      logDiag(`[direct-sheet] select-text mode set msgId=${sheetMsgId} t=${Date.now()}`);
+      render();
+      return;
+    }
+    render();
+  });
+}
+
+function exitDirectTextSelectMode(): void {
+  const sel = window.getSelection();
+  if (sel) sel.removeAllRanges();
+  directTextSelectMode = null;
+  pendingDirectTextSelectMsgId = null;
+}
+
+/** Stack v0.5.45 (B6-long-press): activate / maintain direct
+ * text-select after a render (direct twin of syncTextSelectMode;
+ * selection applied only on activation). True when it just exited. */
+function syncDirectTextSelectMode(): boolean {
+  if (pendingDirectTextSelectMsgId && directTextSelectMode) {
+    const msgId = pendingDirectTextSelectMsgId;
+    pendingDirectTextSelectMsgId = null;
+    const el = textSelectTargetEl(msgId);
+    if (el) {
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        const range = document.createRange();
+        range.selectNodeContents(el);
+        sel.addRange(range);
+      }
+      logDiag(`[direct-sheet] text-select applied msgId=${msgId} t=${Date.now()}`);
+    }
+  }
+  if (!directTextSelectMode) return false;
+  if (!textSelectTargetEl(directTextSelectMode.msgId)) {
+    exitDirectTextSelectMode();
+    return true;
+  }
+  return false;
+}
+
+function bindDirectTextSelectOutsideOnce(): void {
+  if (directTextSelectOutsideBound) return;
+  directTextSelectOutsideBound = true;
+  document.addEventListener("click", (e) => {
+    if (!directTextSelectMode) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest?.("#direct-text-select-bar")) return;
+    if (target?.closest?.(`.group-msg[data-msg-id="${CSS.escape(directTextSelectMode.msgId)}"]`)) return;
+    exitDirectTextSelectMode();
+    render();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && directTextSelectMode) {
+      exitDirectTextSelectMode();
+      render();
+    }
+  });
+}
+
+function renderDirectTextSelectBar(): string {
+  if (!directTextSelectMode) return "";
+  return `
+    <div id="direct-text-select-bar" class="text-select-bar" role="toolbar" aria-label="${tHtml("选择文本")}">
+      <button class="mini-btn primary-text" id="direct-text-select-copy-btn" type="button">${tHtml("复制")}</button>
+      <button class="mini-btn" id="direct-text-select-done-btn" type="button">${tHtml("完成")}</button>
     </div>`;
 }
 
@@ -11369,12 +11717,12 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                     : msg.content;
                 return `
                   ${timeDividerHtml}
-                  <div class="group-msg user" data-msg-id="${escapeHtml(msg.id)}">
+                  <div class="group-msg user" data-msg-id="${escapeHtml(msg.id)}" data-direct-chat-key="${escapeHtml(draftKey)}">
                     <div class="group-msg-user-col">
                       <div class="group-bubble user">
                         ${userMediaHtml}
                         ${fileCardsHtml}
-                        ${renderGroupReplyQuote(msg)}
+                        ${renderDirectReplyQuote(msg)}
                         ${displayText.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(displayText, [])}</div>` : ""}
                         ${bubbleTimeHtml(msg)}
                       </div>
@@ -11445,8 +11793,12 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               const copyBtnHtml = msg.content.trim()
                 ? `<button class="mini-link-btn" data-copy-direct-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("复制")}</button>`
                 : "";
+              // Stack v0.5.45 (B6-long-press): direct Reply gets its
+              // own attribute — data-reply-msg-id is the GROUP
+              // handler (looks the message up in the active group,
+              // so this button was dead in direct chat).
               const replyBtnHtml = msg.content.trim()
-                ? `<button class="mini-link-btn" data-reply-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("回复")}</button>`
+                ? `<button class="mini-link-btn" data-direct-reply-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("回复")}</button>`
                 : "";
               const metaParts = [
                 !isMobile ? `<span class="group-msg-name">${escapeHtml(cfg.displayName)}</span>` : "",
@@ -11457,7 +11809,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                 .join("");
               return `
                 ${timeDividerHtml}
-                <div class="group-msg assistant" data-msg-id="${escapeHtml(msg.id)}">
+                <div class="group-msg assistant" data-msg-id="${escapeHtml(msg.id)}" data-direct-chat-key="${escapeHtml(draftKey)}">
                   <div class="group-msg-avatar">${cfg.avatarHtml}</div>
                   <div class="group-msg-main">
                     ${metaParts ? `<div class="group-msg-meta">${metaParts}</div>` : ""}
@@ -11698,6 +12050,16 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(cueStageError)}</div>` : ""}
       <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${msgsHtml}</div>
       <div class="group-composer cue-direct-composer">
+        ${
+          // Stack v0.5.45 (B6-long-press): reply-quote preview above
+          // the composer (WA/Telegram pattern, group preview classes).
+          directReplyTo[draftKey]
+            ? `<div class="group-reply-preview">
+              <span class="group-reply-preview-text">${escapeHtml(t("回复 {0}").replace("{0}", directReplyTo[draftKey].senderName))}: ${escapeHtml(directReplyTo[draftKey].snippet)}</span>
+              <button id="direct-reply-cancel-btn" class="group-reply-cancel-btn" type="button" aria-label="${tHtml("取消回复")}">✕</button>
+            </div>`
+            : ""
+        }
         ${attachRowHtml}
         <input id="direct-file-input" type="file"${fileAcceptAttr} multiple hidden />
         <div id="direct-slash-menu" class="group-mention-menu slash-menu" hidden></div>
@@ -14983,7 +15345,9 @@ function render(): void {
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
           ${renderGroupActionSheet()}
+          ${renderDirectActionSheet()}
           ${renderTextSelectBar()}
+          ${renderDirectTextSelectBar()}
           ${renderMediaLightbox()}
           ${renderFilePreview()}
           ${renderVideoFullscreenOverlay()}
@@ -15017,7 +15381,9 @@ function render(): void {
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
           ${renderGroupActionSheet()}
+          ${renderDirectActionSheet()}
           ${renderTextSelectBar()}
+          ${renderDirectTextSelectBar()}
           ${renderMediaLightbox()}
           ${renderFilePreview()}
           ${renderVideoFullscreenOverlay()}
@@ -15035,7 +15401,9 @@ function render(): void {
         ${renderDownloadToast()}
         ${renderModal(snapshot, provider)}
         ${renderGroupActionSheet()}
+        ${renderDirectActionSheet()}
         ${renderTextSelectBar()}
+        ${renderDirectTextSelectBar()}
         ${renderMediaLightbox()}
           ${renderFilePreview()}
         ${renderVideoFullscreenOverlay()}
@@ -15089,10 +15457,13 @@ function render(): void {
   // captured, and new messages may have scrolled it away. Only the
   // clone/menu position is touched here.
   refreshHeldSpotlight();
+  // Stack v0.5.45 (B6-long-press): direct sheet twin of the above.
+  refreshDirectSpotlight();
   // Stack v0.5.38: the opening render just consumed the animate-in
   // flag (the menu/spotlight animated in) — clear it so later
   // re-renders do not replay the animation.
   heldMenuAnimateIn = false;
+  directMenuAnimateIn = false;
   shouldAnimateModal = false;
   if (
     activeQuotaHoverKey &&
@@ -15127,6 +15498,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   // the handler closes the sheet.
   bindSheetActionProbesOnce();
   bindSheetActionClickOnce();
+  // Stack v0.5.45 (B6-long-press): direct sheet/select listeners
+  // (once) + direct text-select activation for this render.
+  bindDirectSheetActionClickOnce();
+  bindDirectTextSelectOutsideOnce();
+  if (syncDirectTextSelectMode()) {
+    window.setTimeout(() => {
+      if (!directTextSelectMode) render();
+    }, 0);
+  }
   if (syncTextSelectMode(state)) {
     // The mode just ended (group changed / bubble gone) — drop the bar
     // on the next tick instead of re-entering render() mid-render.
@@ -16477,7 +16857,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   // that bubble. A long-press that fires suppresses the synthetic click
   // on touchend, so a media link underneath never opens by accident.
   // Never relies on :hover — phones have none.
-  document.querySelectorAll<HTMLElement>(".group-msg").forEach((row) => {
+  // Stack v0.5.45 (B6-long-press): direct rows carry
+  // data-direct-chat-key and get their own sheet binding below —
+  // the group binding skips them (its openSheet always returned
+  // for direct rows anyway: the message is not in the active group).
+  document.querySelectorAll<HTMLElement>(".group-msg:not([data-direct-chat-key])").forEach((row) => {
     const bubble = row.querySelector<HTMLElement>(".group-bubble");
     if (!bubble) return;
     const msgId = row.dataset.msgId;
@@ -16674,6 +17058,273 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       // Stack v0.5.39 (B2): press point for the menu fallback (desktop).
       heldMenuFallbackPoint = { x: e.clientX, y: e.clientY };
       openSheet();
+    });
+  });
+
+  // Stack v0.5.45 (B6-long-press): DIRECT row gestures — long-press
+  // opens the slim direct sheet, swipe-left arms reply-quote
+  // (WA/Telegram). Separate from the group bindings above; group
+  // rows never carry data-direct-chat-key. Vertical scroll wins
+  // unless horizontal intent is clear (|dx| > |dy| past 10 px);
+  // a fired swipe/long-press suppresses the synthetic click so a
+  // file card / image underneath never opens by accident.
+  document.querySelectorAll<HTMLElement>(".group-msg[data-direct-chat-key]").forEach((row) => {
+    const bubble = row.querySelector<HTMLElement>(".group-bubble");
+    const col = row.querySelector<HTMLElement>(".group-msg-main, .group-msg-user-col");
+    const msgId = row.dataset.msgId;
+    const chatKey = row.dataset.directChatKey;
+    if (!bubble || !msgId || !chatKey) return;
+    let lpTimer: ReturnType<typeof setTimeout> | null = null;
+    let lpFired = false;
+    let startX = 0;
+    let startY = 0;
+    let startT = 0;
+    let swiping = false;
+    let lastDx = 0;
+    let suppressClickUntil = 0;
+    let hintEl: HTMLElement | null = null;
+    const ensureHint = (): HTMLElement => {
+      if (!hintEl) {
+        hintEl = document.createElement("span");
+        hintEl.className = "swipe-reply-hint direct-swipe-reply-hint";
+        hintEl.setAttribute("aria-hidden", "true");
+        hintEl.innerHTML = ICON_REPLY;
+        row.appendChild(hintEl);
+      }
+      return hintEl;
+    };
+    const setSlide = (px: number) => {
+      if (col) col.style.transform = px ? `translateX(${px}px)` : "";
+      if (hintEl) hintEl.style.opacity = px < -4 ? String(Math.min(1, -px / 56)) : "0";
+    };
+    const resetSlide = (animate: boolean) => {
+      if (col) {
+        col.classList.remove("direct-swiping");
+        if (animate) {
+          col.style.transition = "transform 0.2s ease-out";
+          setSlide(0);
+          window.setTimeout(() => {
+            col.style.transition = "";
+          }, 220);
+        } else {
+          col.style.transition = "";
+          setSlide(0);
+        }
+      }
+      if (hintEl) hintEl.style.opacity = "0";
+      swiping = false;
+      lastDx = 0;
+    };
+    const openDirectSheet = () => {
+      if (directActionSheet && directActionSheet.msgId === msgId) return;
+      const msg = findDirectMessage(chatKey, msgId);
+      if (!msg) return;
+      const hasText = directMsgDisplayText(msg).trim().length > 0;
+      const hasMedia = (msg.media ?? []).length > 0 || (msg.attachments ?? []).length > 0;
+      if (!hasText && !hasMedia) return;
+      directActionSheet = {
+        msgId,
+        chatKey,
+        senderName: msg.role === "user" ? t("我") : msg.senderName || "",
+        hasText,
+        canReply: hasText || hasMedia,
+      };
+      const liveRow = liveHeldRow(msgId) ?? row;
+      if (liveRow && liveRow.isConnected) {
+        const heldRect = liveRow.getBoundingClientRect();
+        const candidate: HeldSpotlightRect = {
+          left: heldRect.left,
+          top: heldRect.top,
+          width: heldRect.width,
+          height: heldRect.height,
+        };
+        directSpotlightHtml = spotlightHtmlForRow(liveRow);
+        directSpotlightRect = isValidSpotlightRect(candidate)
+          ? candidate
+          : clampSpotlightRectToViewport(candidate, window.innerWidth, window.innerHeight);
+        if (directSpotlightRect) {
+          const openLayout = computeDirectSheetLayout(
+            directSpotlightRect,
+            candidate.height,
+            hasText,
+            directActionSheet.canReply,
+            window.innerWidth,
+            window.innerHeight
+          );
+          if (openLayout) {
+            directSpotlightRect = openLayout.spotRect;
+            directMenuFinalPlacement = { top: openLayout.menuTop, left: openLayout.menuLeft };
+          }
+        } else {
+          const estMenu = estimateHeldMenuSize(directSheetItemCount(hasText, directActionSheet.canReply));
+          directMenuFinalPlacement = computeHeldMenuFallbackPlacement(
+            estMenu.width,
+            estMenu.height,
+            window.innerWidth,
+            window.innerHeight,
+            directMenuFallbackPoint
+          );
+        }
+      } else {
+        directSpotlightRect = null;
+        directSpotlightHtml = null;
+        const estMenu = estimateHeldMenuSize(directSheetItemCount(hasText, directActionSheet.canReply));
+        directMenuFinalPlacement = computeHeldMenuFallbackPlacement(
+          estMenu.width,
+          estMenu.height,
+          window.innerWidth,
+          window.innerHeight,
+          directMenuFallbackPoint
+        );
+      }
+      directMenuAnimateIn = true;
+      logDiag(`[direct-sheet] open msgId=${msgId} t=${Date.now()}`);
+      rerenderPreservingScroll();
+      refreshDirectSpotlight();
+    };
+    bubble.addEventListener(
+      "touchstart",
+      (e) => {
+        const touch = e.touches[0];
+        if (!touch) return;
+        directMenuFallbackPoint = { x: touch.clientX, y: touch.clientY };
+        startX = touch.clientX;
+        startY = touch.clientY;
+        startT = Date.now();
+        swiping = false;
+        lastDx = 0;
+        lpFired = false;
+        if (col) col.style.transition = "";
+        ensureHint();
+        if (directTextSelectMode?.msgId === msgId) return;
+        if (lpTimer !== null) window.clearTimeout(lpTimer);
+        lpTimer = window.setTimeout(() => {
+          lpFired = true;
+          openDirectSheet();
+        }, 500);
+      },
+      { passive: true }
+    );
+    bubble.addEventListener(
+      "touchmove",
+      (e) => {
+        const touch = e.changedTouches[0];
+        if (!touch) return;
+        const dx = touch.clientX - startX;
+        const dy = touch.clientY - startY;
+        if (lpTimer !== null && (Math.abs(dx) > 6 || Math.abs(dy) > 6)) {
+          window.clearTimeout(lpTimer);
+          lpTimer = null;
+        }
+        if (directTextSelectMode?.msgId === msgId) return;
+        if (!swiping) {
+          if (dx < -10 && Math.abs(dx) > Math.abs(dy)) {
+            // A horizontally scrollable code/table block keeps its
+            // own scroll — swipe-reply does not hijack it.
+            const scroller = (e.target as HTMLElement | null)?.closest?.("pre, table") as HTMLElement | null;
+            if (scroller && scroller.scrollWidth > scroller.clientWidth + 4) return;
+            swiping = true;
+            col?.classList.add("direct-swiping");
+          } else {
+            return;
+          }
+        }
+        if (dx >= 0) {
+          setSlide(0);
+          lastDx = 0;
+          return;
+        }
+        e.preventDefault();
+        lastDx = dx;
+        setSlide(directSwipeSlidePx(dx));
+      },
+      { passive: false }
+    );
+    const finishTouch = (e: TouchEvent) => {
+      if (lpTimer !== null) {
+        window.clearTimeout(lpTimer);
+        lpTimer = null;
+      }
+      if (lpFired) {
+        lpFired = false;
+        suppressClickUntil = Date.now() + 400;
+        e.preventDefault();
+        return;
+      }
+      if (!swiping) return;
+      const fired = directSwipeShouldFire(lastDx, Date.now() - startT);
+      resetSlide(true);
+      if (fired) {
+        suppressClickUntil = Date.now() + 400;
+        const msg = findDirectMessage(chatKey, msgId);
+        if (msg) startDirectReply(chatKey, msg);
+      }
+    };
+    bubble.addEventListener("touchend", finishTouch);
+    bubble.addEventListener("touchcancel", () => {
+      if (lpTimer !== null) {
+        window.clearTimeout(lpTimer);
+        lpTimer = null;
+      }
+      resetSlide(false);
+    });
+    bubble.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      if (lpFired) return;
+      if (directTextSelectMode?.msgId === msgId) return;
+      directMenuFallbackPoint = { x: e.clientX, y: e.clientY };
+      openDirectSheet();
+    });
+    row.addEventListener(
+      "click",
+      (e) => {
+        if (Date.now() < suppressClickUntil) {
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      },
+      true
+    );
+  });
+
+  // Stack v0.5.45 (B6-long-press): direct sheet tap-outside / Cancel
+  // + direct text-select bar + quote tap scrolls to the original.
+  document.querySelector("#direct-action-sheet-overlay")?.addEventListener("click", (e) => {
+    if ((e.target as HTMLElement).id === "direct-action-sheet-overlay") {
+      dismissDirectActionSheetAnimated();
+    }
+  });
+  document.querySelector("#direct-action-sheet-cancel-btn")?.addEventListener("click", () => {
+    dismissDirectActionSheetAnimated();
+  });
+  document.querySelector("#direct-text-select-copy-btn")?.addEventListener("click", async () => {
+    const mode = directTextSelectMode;
+    if (!mode) return;
+    const selected = window.getSelection()?.toString() ?? "";
+    let text = selected;
+    if (!text.trim()) {
+      const msg = findDirectMessage(mode.chatKey, mode.msgId);
+      text = msg ? directMsgDisplayText(msg) : "";
+    }
+    exitDirectTextSelectMode();
+    if (text) await copyTextWithFlash(text, null);
+    render();
+  });
+  document.querySelector("#direct-text-select-done-btn")?.addEventListener("click", () => {
+    exitDirectTextSelectMode();
+    render();
+  });
+  document.querySelectorAll<HTMLElement>("[data-direct-quote-target]").forEach((el) => {
+    el.addEventListener("click", () => {
+      const targetId = el.dataset.directQuoteTarget;
+      if (!targetId) return;
+      const target = document.querySelector<HTMLElement>(
+        `.group-msg[data-msg-id="${CSS.escape(targetId)}"]`
+      );
+      if (!target) return;
+      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      target.classList.add("direct-quote-flash");
+      window.setTimeout(() => target.classList.remove("direct-quote-flash"), 1200);
     });
   });
 
@@ -19946,9 +20597,22 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         );
         const msg = chat?.messages.find((m) => m.id === mid);
         if (msg?.content) {
-          void copyTextWithFlash(msg.content, btn);
+          void copyTextWithFlash(directMsgDisplayText(msg), btn);
         }
       });
+    });
+    // Stack v0.5.45 (B6-long-press): bubble Reply button (was dead —
+    // it used the group attribute/handler) + composer quote cancel.
+    document.querySelectorAll<HTMLButtonElement>("[data-direct-reply-msg-id]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const msg = findDirectMessage(activeDraftKey, btn.dataset.directReplyMsgId ?? "");
+        if (msg) startDirectReply(activeDraftKey, msg);
+      });
+    });
+    document.querySelector("#direct-reply-cancel-btn")?.addEventListener("click", () => {
+      delete directReplyTo[activeDraftKey];
+      render();
+      document.querySelector<HTMLTextAreaElement>("#cue-direct-input")?.focus();
     });
     document.querySelector("#ext-direct-edit-btn")?.addEventListener("click", async () => {
       directHeaderMenuOpen = false;
@@ -20531,10 +21195,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
                   size: f.size,
                 }))
               : undefined,
+          // Stack v0.5.45 (B6-long-press): reply-quote target; the
+          // backend resolves sender/snippet from stored messages.
+          replyToMsgId: directReplyTo[activeDraftKey]?.msgId,
         });
         forceChatScrollBottomKeys.add(directScrollKey);
         cueDirectDrafts[activeDraftKey] = "";
         directAttachedFiles[activeDraftKey] = [];
+        delete directReplyTo[activeDraftKey];
       } catch (err) {
         cueStageError = String(err);
       } finally {
@@ -23339,6 +24007,20 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
 function handleAndroidBackPress(): "handled" | "exit" {
   const s = snapshot;
   if (!s || !isMobilePlatform(s.platform)) return "exit";
+  // Stack v0.5.45 (B6-long-press): back closes the direct sheet /
+  // direct text-select FIRST — on mobile the direct chat itself is
+  // a fullscreen modal, so without this the modal branch below
+  // would close the whole chat under the open sheet. New state
+  // only; every existing branch keeps its order.
+  if (directActionSheet) {
+    dismissDirectActionSheetAnimated();
+    return "handled";
+  }
+  if (directTextSelectMode) {
+    exitDirectTextSelectMode();
+    render();
+    return "handled";
+  }
   if (modal.kind !== "none") {
     void setModal({ kind: "none" });
     return "handled";

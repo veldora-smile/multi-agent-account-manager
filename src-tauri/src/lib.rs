@@ -484,12 +484,15 @@ async fn send_direct_message(
   content: String,
   attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
   text_attachments: Option<Vec<crate::protocol_client::DirectTextAttachmentMeta>>,
+  // Stack v0.5.45 (B6-long-press): optional reply-quote target in
+  // this direct chat; absent = plain send, byte-identical to before.
+  reply_to_msg_id: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("This action is only available from the account manager page".to_string());
   }
   mgr
-    .send_direct_message(&app, &provider_id, &uuid, &content, attachments, text_attachments)
+    .send_direct_message(&app, &provider_id, &uuid, &content, attachments, text_attachments, reply_to_msg_id)
     .await
 }
 

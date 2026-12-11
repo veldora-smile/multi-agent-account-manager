@@ -12998,6 +12998,42 @@ impl SessionManager {
     false
   }
 
+  /// Stack v0.5.45 (B6-long-press): explicit cap for the quoted
+  /// snippet that rides into the prompt (and the stored bubble
+  /// quote). The quoted message may already sit in the history
+  /// window, so the quote is a bounded pointer, never a second
+  /// full copy.
+  const DIRECT_REPLY_QUOTE_SNIPPET_CAP: usize = 500;
+
+  /// Stack v0.5.45 (B6-long-press): snippet for a quoted direct
+  /// message — inline text-file bodies become their names (never
+  /// the body), whitespace collapses, hard cap above.
+  fn direct_reply_quote_snippet(msg: &GroupChatMessage) -> String {
+    let (stripped, inline_names) = strip_direct_inline_file_blocks(&msg.content);
+    let mut text = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.is_empty() {
+      let mut names: Vec<String> = msg.media.iter().filter_map(|a| a.name.clone()).collect();
+      for n in msg.attachments.iter().map(|a| a.name.clone()).chain(inline_names) {
+        if !names.contains(&n) {
+          names.push(n);
+        }
+      }
+      text = names.join(", ");
+    }
+    text.chars().take(Self::DIRECT_REPLY_QUOTE_SNIPPET_CAP).collect()
+  }
+
+  /// Stack v0.5.45 (B6-long-press): the quote line prefixed to the
+  /// prompt so the member knows WHICH message the user replies to
+  /// (user decision 2026-12-11 16:34 WIB). id/en only, same rule
+  /// as the B3 system prompt — no Mandarin arm.
+  fn direct_reply_quote_prefix(sender_name: &str, snippet: &str) -> String {
+    match crate::ui_strings::lang() {
+      "id" => format!("[Mengutip pesan {sender_name}: \"{snippet}\"]\n\n"),
+      _ => format!("[Quoting {sender_name}'s message: \"{snippet}\"]\n\n"),
+    }
+  }
+
   fn build_muse_direct_prompt(messages: &[GroupChatMessage], latest_user_content: &str) -> Option<String> {
     let history: Vec<String> = messages
       .iter()
@@ -13684,7 +13720,7 @@ impl SessionManager {
     raw_uuid: &str,
     raw_content: &str,
   ) -> Result<ManagerSnapshot, String> {
-    self.send_direct_message(app, "cue", raw_uuid, raw_content, None, None).await
+    self.send_direct_message(app, "cue", raw_uuid, raw_content, None, None, None).await
   }
 
   pub async fn send_direct_message(
@@ -13695,6 +13731,9 @@ impl SessionManager {
     raw_content: &str,
     attachments: Option<Vec<crate::protocol_client::DirectUploadAttachment>>,
     text_attachments: Option<Vec<crate::protocol_client::DirectTextAttachmentMeta>>,
+    // Stack v0.5.45 (B6-long-press): reply-quote target message id
+    // in this direct chat. None = plain send (byte-identical).
+    reply_to_msg_id: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| crate::ui_strings::tr("无效的服务标识"))?;
     if !provider_id.is_cue()
@@ -13838,7 +13877,10 @@ impl SessionManager {
 
       let now = now_ms();
       let user_msg_id = Uuid::new_v4().hyphenated().to_string();
-      let user_msg = GroupChatMessage {
+      // Stack v0.5.45 (B6-long-press): mut so the reply-quote
+      // metadata resolved below (needs the chat position) can be
+      // stamped before the push.
+      let mut user_msg = GroupChatMessage {
         id: user_msg_id.clone(),
         role: "user".to_string(),
         sender: None,
@@ -13876,7 +13918,9 @@ impl SessionManager {
         id: assistant_id.clone(),
         role: "assistant".to_string(),
         sender: Some(key.clone()),
-        sender_name: alias,
+        // Clone: alias is still needed below as the quote-name
+        // fallback (B6-long-press).
+        sender_name: alias.clone(),
         content: String::new(),
         created_at_ms: now.saturating_add(1),
         status: GroupReplyStatus::Sending,
@@ -13933,17 +13977,60 @@ impl SessionManager {
       }
       let bound_thread = locked.store.cue_direct_chats[pos].thread_url.clone();
       let last_remote_event_id = locked.store.cue_direct_chats[pos].last_remote_event_id.clone();
+      // Stack v0.5.45 (B6-long-press): resolve the reply-quote
+      // against THIS chat's stored messages (never trust a snippet
+      // from the frontend). Unknown id = plain send, no quote.
+      // The metadata lands on the stored user message (same
+      // reply_to_* fields the group quote uses, already persisted
+      // by storage.rs) so the bubble quote survives restart; the
+      // capped snippet prefixes every prompt path below.
+      let quote_prefix: Option<String> = reply_to_msg_id.as_deref().and_then(|qid| {
+        let quoted = locked.store.cue_direct_chats[pos]
+          .messages
+          .iter()
+          .find(|m| m.id == qid)?;
+        let sender_name = if quoted.role == "user" {
+          crate::ui_strings::tr("我")
+        } else if !quoted.sender_name.trim().is_empty() {
+          quoted.sender_name.clone()
+        } else {
+          alias.clone()
+        };
+        let snippet = Self::direct_reply_quote_snippet(quoted);
+        user_msg.reply_to_msg_id = Some(qid.to_string());
+        user_msg.reply_to_sender_name = sender_name.clone();
+        user_msg.reply_to_snippet = snippet.clone();
+        if snippet.is_empty() {
+          None
+        } else {
+          Some(Self::direct_reply_quote_prefix(&sender_name, &snippet))
+        }
+      });
+      let with_quote = |base: &str| -> String {
+        match &quote_prefix {
+          Some(prefix) => format!("{prefix}{base}"),
+          None => base.to_string(),
+        }
+      };
       let ctx_prompt = if key.provider_id.is_muse() {
         let base_p = if content.is_empty() && !atts.is_empty() {
           crate::ui_strings::tr_static("请查看并处理我上传的附件。")
         } else {
           content.as_str()
         };
-        Self::build_muse_direct_prompt(&locked.store.cue_direct_chats[pos].messages, base_p)
+        // No history window yet: the quote still has to reach the
+        // member, so it becomes the prompt itself.
+        Self::build_muse_direct_prompt(&locked.store.cue_direct_chats[pos].messages, &with_quote(base_p))
+          .or_else(|| quote_prefix.as_ref().map(|_| with_quote(base_p)))
       } else if key.provider_id.is_cue() {
         active_cue_agent
           .as_ref()
-          .and_then(|prof| Self::format_cue_role_prompt(prof, &content))
+          .and_then(|prof| Self::format_cue_role_prompt(prof, &with_quote(&content)))
+          .or_else(|| quote_prefix.as_ref().map(|_| with_quote(&content)))
+      } else if quote_prefix.is_some() {
+        // Hark / Dot / Xiaodou read context_prompt in dispatch
+        // (falling back to raw content when it is None, unchanged).
+        Some(with_quote(&content))
       } else {
         None
       };
@@ -13951,9 +14038,9 @@ impl SessionManager {
       // the messages BEFORE this turn is pushed.
       let external_prompt = external_attachment.map(|(section, image_urls)| {
         let base_p = if content.is_empty() && !atts.is_empty() {
-          crate::ui_strings::tr("请查看并处理我上传的附件。")
+          with_quote(&crate::ui_strings::tr("请查看并处理我上传的附件。"))
         } else {
-          content.clone()
+          with_quote(&content)
         };
         Self::build_direct_external_prompt(
           &locked.store.cue_direct_chats[pos].messages,
@@ -14356,11 +14443,14 @@ impl SessionManager {
         _ = &mut cancel_rx => None,
         res = async {
           let initial_outcome = if key.provider_id.is_hark() {
+            // Stack v0.5.45 (B6-long-press): context_prompt carries
+            // the reply-quote prefix when set; None = raw content,
+            // byte-identical to before.
             crate::protocol_hark::send_and_poll_reply(
               proxy_url.as_ref(),
               &cookie_header,
               timezone.as_deref(),
-              &content,
+              context_prompt.as_deref().unwrap_or(&content),
               &attachments,
               bound_thread_url.as_deref(),
               Some(prog_tx.clone()),
@@ -14390,7 +14480,7 @@ impl SessionManager {
             crate::protocol_xiaodou::send_and_stream_reply(
               proxy_url.as_ref(),
               &cookie_header,
-              &content,
+              context_prompt.as_deref().unwrap_or(&content),
               clear_ctx,
               bound_thread_url
                 .as_deref()
@@ -14404,7 +14494,7 @@ impl SessionManager {
               &dot_profile_dir,
               proxy_url.as_ref(),
               &cookie_header,
-              &content,
+              context_prompt.as_deref().unwrap_or(&content),
               bound_thread_url.as_deref(),
               Some(prog_tx.clone()),
               // Stack v0.5.10 (R-4): 1-on-1 turns keep the bound/primary
@@ -14815,12 +14905,35 @@ impl SessionManager {
       } else {
         prompt
       };
+      // Stack v0.5.45 (B6-long-press): a retried reply keeps its
+      // quote — the stored metadata re-prefixes the prompt exactly
+      // like the first send. No quote = unchanged.
+      let quote_prefix: Option<String> = if user_msg.reply_to_msg_id.is_some()
+        && !user_msg.reply_to_snippet.is_empty()
+      {
+        Some(Self::direct_reply_quote_prefix(
+          &user_msg.reply_to_sender_name,
+          &user_msg.reply_to_snippet,
+        ))
+      } else {
+        None
+      };
+      let with_quote = |base: &str| -> String {
+        match &quote_prefix {
+          Some(prefix) => format!("{prefix}{base}"),
+          None => base.to_string(),
+        }
+      };
       let ctx_prompt = if key.provider_id.is_muse() {
-        Self::build_muse_direct_prompt(&locked.store.cue_direct_chats[pos].messages[..msg_idx], &prompt)
+        Self::build_muse_direct_prompt(&locked.store.cue_direct_chats[pos].messages[..msg_idx], &with_quote(&prompt))
+          .or_else(|| quote_prefix.as_ref().map(|_| with_quote(&prompt)))
       } else if key.provider_id.is_cue() {
         cue_role_prof
           .as_ref()
-          .and_then(|prof| Self::format_cue_role_prompt(prof, &prompt))
+          .and_then(|prof| Self::format_cue_role_prompt(prof, &with_quote(&prompt)))
+          .or_else(|| quote_prefix.as_ref().map(|_| with_quote(&prompt)))
+      } else if quote_prefix.is_some() {
+        Some(with_quote(&prompt))
       } else {
         None
       };
@@ -14844,7 +14957,7 @@ impl SessionManager {
           .unwrap_or(msg_idx);
         Some(Self::build_direct_external_prompt(
           &locked.store.cue_direct_chats[pos].messages[..user_pos],
-          &prompt,
+          &with_quote(&prompt),
           &section,
           &[],
         ))
