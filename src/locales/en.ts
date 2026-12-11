@@ -905,6 +905,7 @@ export const english = {
   "正在同步额度…": "Syncing quotas…",
   "账号 {0} 需要验证，点击打开": "Account {0} needs verification — tap to open",
   "回复": "Reply",
+  "Quote": "Quote",
   "回复 {0}": "Replying to {0}",
   "取消回复": "Cancel reply",
   "用户正在回复你之前发的消息：“{1}”。请直接针对这条被回复的消息作答。": "The user is replying to your earlier message: \"{1}\". Answer with direct reference to that message.",

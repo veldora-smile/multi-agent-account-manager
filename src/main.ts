@@ -1116,15 +1116,29 @@ let heldMenuFinalPlacement: HeldMenuPlacement | null = null;
  * times per render, painting three intermediate layouts). */
 let heldSpotlightAppliedGeom: string | null = null;
 
-/** Stack v0.5.41 (S1): text-select mode — the user picked "Select text"
- * on one bubble and is choosing part of its text to copy. Null when
- * off. The floating bar (renderTextSelectBar) offers Copy / Done. */
-let textSelectMode: { msgId: string; groupId: string; selStart?: number; selEnd?: number } | null = null;
-/** Stack v0.5.41 (S1): msgId whose bubble text must be selected right
- * after the next render (the sheet-action dispatch closes the sheet
- * first, then render() rebuilds the DOM — the selection can only be
- * applied once the fresh bubble exists). */
+/** Stack v0.5.48 (B): Telegram-style text selection INSIDE the
+ * long-press sheet — first long-press opens blur + action menu,
+ * second long-press on the sharp clone text (or the "Select text"
+ * menu item, kept one version as fallback) enters this mode: blur
+ * stays, the menu is replaced by a floating Copy / Quote /
+ * Select all toolbar, native handles adjust the selection in the
+ * clone. Null when off. `text` is the clone text captured at entry
+ * (streaming/change detection); canQuote is false for the user's
+ * own group message and media-only messages. */
+let textSelectMode: {
+  msgId: string;
+  groupId: string;
+  selStart?: number;
+  selEnd?: number;
+  canQuote: boolean;
+  text: string;
+} | null = null;
+/** Stack v0.5.48 (B): activation pending for the next render — the
+ * selection can only be applied once the rebuilt clone exists.
+ * Point = second long-press coordinates (word selection), null =
+ * menu-item fallback (whole bubble). */
 let pendingTextSelectMsgId: string | null = null;
+let pendingTextSelectPoint: { x: number; y: number } | null = null;
 /** Stack v0.5.41 (S1): the document-level tap-outside / Escape listener
  * is attached exactly once (bindEvents runs on every render). */
 let textSelectOutsideBound = false;
@@ -1161,14 +1175,47 @@ let directSpotlightAppliedGeom: string | null = null;
 let directMenuFallbackPoint: { x: number; y: number } | null = null;
 /** Stack v0.5.45 (B6-long-press): direct text-select mode, separate
  * from the group textSelectMode{groupId} for the same reason. */
-let directTextSelectMode: { msgId: string; chatKey: string; selStart?: number; selEnd?: number } | null = null;
-/** Stack v0.5.46 (C): last non-empty selection while a select mode is
- * active — tapping Copy can collapse the native selection before the
- * click handler reads it, so Copy falls back to this, then to the
- * whole bubble. Cleared when a mode starts/ends. */
+let directTextSelectMode: {
+  msgId: string;
+  chatKey: string;
+  selStart?: number;
+  selEnd?: number;
+  canQuote: boolean;
+  text: string;
+} | null = null;
+/** Stack v0.5.48 (B): last non-empty selection while a select mode is
+ * active — tapping a toolbar button can collapse the native
+ * selection before the click handler reads it, so Copy/Quote fall
+ * back to this tracked selection ONLY, never silently to the whole
+ * message. Cleared when a mode starts/ends. */
 let lastTextSelectSelection = "";
 let textSelectTrackerBound = false;
 let pendingDirectTextSelectMsgId: string | null = null;
+let pendingDirectTextSelectPoint: { x: number; y: number } | null = null;
+/** Stack v0.5.48 (B): floating select toolbar placement (fixed
+ * coords + side), recomputed from the live selection rect on
+ * selectionchange / scroll / resize / visualViewport / restore and
+ * inlined by the next render so it never flashes at a stale spot. */
+let selectToolbarPos: { top: number; left: number; side: string } | null = null;
+let selectToolbarLoggedSide = "";
+/** Stack v0.5.48 (B): true between captureTextSelectSelections
+ * (pre-rebuild) and the sync restore, so the selectionchange
+ * collapse caused by the rebuild itself is not read as the user
+ * collapsing the selection. */
+let textSelectRestoring = false;
+/** Stack v0.5.48 (B): second long-press gesture state (document
+ * level, bound once) + synthetic click/contextmenu suppression
+ * window after it fires. */
+let secondPressBound = false;
+let secondPress: {
+  kind: "group" | "direct";
+  x: number;
+  y: number;
+  timer: ReturnType<typeof setTimeout> | null;
+  fired: boolean;
+} | null = null;
+let suppressSelectClickUntilMs = 0;
+let selectToolbarBound = false;
 let directSheetClickBound = false;
 let directTextSelectOutsideBound = false;
 
@@ -1213,6 +1260,9 @@ function capDirectQuoteSnippet(text: string): string {
 
 function closeDirectActionSheet(): void {
   cancelSurfaceClose("direct-sheet");
+  // Stack v0.5.48 (B): selection lives inside the sheet — closing
+  // the sheet always ends it, no toolbar/selection left behind.
+  clearDirectTextSelectState();
   const heldMsgId = directActionSheet?.msgId;
   if (heldMsgId) {
     const liveRow = liveHeldRow(heldMsgId);
@@ -1307,6 +1357,8 @@ function refreshDirectSpotlight(): void {
 
 function closeGroupActionSheet(): void {
   cancelSurfaceClose("group-sheet");
+  // Stack v0.5.48 (B): see closeDirectActionSheet.
+  clearTextSelectState();
   // Stack v0.5.41 (L1b): un-hide the live row the sheet was holding
   // (refreshHeldSpotlight hides it with visibility:hidden while the
   // sheet is open so the clone does not double with the original).
@@ -2860,14 +2912,22 @@ const groupAutoChannels: Record<string, string[]> = {};
  * message being replied to. Cleared when the reply is sent. */
 const groupReplyTo: Record<
   string,
-  { msgId: string; senderKey: AccountKey; senderName: string; snippet: string }
+  {
+    msgId: string;
+    senderKey: AccountKey;
+    senderName: string;
+    snippet: string;
+    // Stack v0.5.48 (B): selected-text quote snippet sent as
+    // replyToSnippet; null for a plain reply (old behaviour).
+    replyToSnippet: string | null;
+  }
 > = {};
 /** Stack v0.5.45 (B6-long-press): reply-quote target per direct
  * chat (`${providerId}:${uuid}`) — composer preview + the
  * replyToMsgId sent with the next message. Cleared on send. */
 const directReplyTo: Record<
   string,
-  { msgId: string; senderName: string; snippet: string }
+  { msgId: string; senderName: string; snippet: string; replyToSnippet: string | null }
 > = {};
 /** Stack v0.5.6 (item 2): accounts whose verification banner the user
  * dismissed on the Messages list this session (reappears next cold start
@@ -5567,15 +5627,26 @@ function directMsgDisplayText(msg: GroupChatMessage): string {
 /** Stack v0.5.45 (B6-long-press): arm the direct composer to reply
  * with a quote of this message (sheet Reply, swipe-left, and the
  * bubble Reply button all land here). */
-function startDirectReply(chatKey: string, msg: GroupChatMessage): void {
+function startDirectReply(
+  chatKey: string,
+  msg: GroupChatMessage,
+  selectedText?: string | null
+): void {
   const senderName = msg.role === "user" ? t("我") : msg.senderName || "";
   const names = [
     ...(msg.media ?? []).map((m) => m.name || ""),
     ...(msg.attachments ?? []).map((a) => a.name),
   ].filter(Boolean);
-  const snippet = capDirectQuoteSnippet(directMsgDisplayText(msg)) || names.join(", ");
+  // Stack v0.5.48 (B): Quote arms the composer with the SELECTED
+  // fragment — preview shows it and replyToSnippet carries it to
+  // the backend; no selection = plain reply, snippet as before.
+  const selected = selectedText?.trim() ? selectedText.trim() : null;
+  const snippet =
+    (selected ? capDirectQuoteSnippet(selected) : "") ||
+    capDirectQuoteSnippet(directMsgDisplayText(msg)) ||
+    names.join(", ");
   if (!snippet) return;
-  directReplyTo[chatKey] = { msgId: msg.id, senderName, snippet };
+  directReplyTo[chatKey] = { msgId: msg.id, senderName, snippet, replyToSnippet: selected };
   render();
   document.querySelector<HTMLTextAreaElement>("#cue-direct-input")?.focus();
 }
@@ -7148,15 +7219,22 @@ async function resolveStoreLoadFailed(choice: "recover" | "discard"): Promise<vo
 
 /** Stack v0.5.6 (item 6): arm the composer to reply to a member's message.
  * The backend then targets only that member for the turn. */
-function startGroupReply(state: ManagerSnapshot, msg: GroupChatMessage): void {
+function startGroupReply(
+  state: ManagerSnapshot,
+  msg: GroupChatMessage,
+  selectedText?: string | null
+): void {
   if (!state.activeGroupId || !msg.sender || !msg.content.trim()) return;
   const senderName = resolveGroupMessageSenderName(state, msg);
-  const snippet = msg.content.replace(/\s+/g, " ").trim().slice(0, 120);
+  // Stack v0.5.48 (B): selected-fragment Quote (see startDirectReply).
+  const selected = selectedText?.trim() ? selectedText.trim() : null;
+  const snippet = (selected ?? msg.content).replace(/\s+/g, " ").trim().slice(0, 120);
   groupReplyTo[state.activeGroupId] = {
     msgId: msg.id,
     senderKey: msg.sender,
     senderName,
     snippet,
+    replyToSnippet: selected,
   };
   render();
   document.querySelector<HTMLTextAreaElement>("#group-chat-input")?.focus();
@@ -8644,10 +8722,22 @@ function renderGroupActionSheet(): string {
   const closingClass = surfaceClosingKeys.has("group-sheet")
     ? " group-action-sheet-closing"
     : "";
+  // Stack v0.5.48 (B): while selecting, blur stays and the action
+  // menu is replaced by the floating select toolbar; the clone
+  // text region is interactive (pointer-events in CSS) and
+  // aria-hidden is dropped so the selection is reachable.
+  const selecting = textSelectMode?.msgId === sheet.msgId;
   const spotlight =
     heldSpotlightRect && heldSpotlightHtml
-      ? `<div class="group-action-sheet-spotlight${animateClass}" style="left:${heldSpotlightRect.left}px;top:${heldSpotlightRect.top}px;width:${heldSpotlightRect.width}px;height:${heldSpotlightRect.height}px;" aria-hidden="true">${heldSpotlightHtml}</div>`
+      ? `<div class="group-action-sheet-spotlight${animateClass}${selecting ? " is-selecting" : ""}" style="left:${heldSpotlightRect.left}px;top:${heldSpotlightRect.top}px;width:${heldSpotlightRect.width}px;height:${heldSpotlightRect.height}px;"${selecting ? "" : ' aria-hidden="true"'}>${heldSpotlightHtml}</div>`
       : "";
+  if (selecting) {
+    return `
+    <div class="group-action-sheet-overlay${animateClass}${closingClass}" id="group-action-sheet-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("消息操作")}">
+      ${spotlight}
+    </div>
+    ${renderSelectToolbar(textSelectMode!.canQuote)}`;
+  }
   return `
     <div class="group-action-sheet-overlay${animateClass}${closingClass}" id="group-action-sheet-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("消息操作")}">
       ${spotlight}
@@ -8665,13 +8755,492 @@ function renderGroupActionSheet(): string {
     </div>`;
 }
 
-/** Stack v0.5.41 (S1): the selectable text element of one message — the
- * same .group-msg-text node the streaming fast path updates. Null when
- * the bubble has no text or is gone from the DOM. */
-function textSelectTargetEl(msgId: string): HTMLElement | null {
+/** Stack v0.5.48 (B): the selectable text element — while the sheet
+ * is open the selection lives in the spotlight CLONE (blur stays,
+ * live row hidden), never in the live row. Clone and live row share
+ * data-msg-id, so the clone is always queried through its spotlight
+ * scope and the live row through the chat list scope. */
+function cloneTextEl(kind: "group" | "direct"): HTMLElement | null {
   return document.querySelector<HTMLElement>(
-    `.group-msg[data-msg-id="${CSS.escape(msgId)}"] .group-msg-text`
+    kind === "group"
+      ? ".group-action-sheet-spotlight .group-msg-text"
+      : ".direct-action-sheet-spotlight .group-msg-text"
   );
+}
+function liveTextEl(msgId: string): HTMLElement | null {
+  const rows = document.querySelectorAll<HTMLElement>(
+    `.group-msg[data-msg-id="${CSS.escape(msgId)}"]`
+  );
+  for (const row of rows) {
+    if (row.closest(".group-action-sheet-spotlight, .direct-action-sheet-spotlight")) continue;
+    return row.querySelector<HTMLElement>(".group-msg-text");
+  }
+  return null;
+}
+function textSelectTargetEl(msgId: string): HTMLElement | null {
+  if (groupActionSheet?.msgId === msgId) return cloneTextEl("group");
+  if (directActionSheet?.msgId === msgId) return cloneTextEl("direct");
+  return liveTextEl(msgId);
+}
+
+/** Stack v0.5.48 (B): pure — floating toolbar placement from the
+ * selection rect: above when it fits, below when it does not,
+ * always clamped inside the visible rect (visualViewport + safe
+ * margin). Node-tested verbatim. */
+function computeSelectToolbarPlacement(
+  sel: { left: number; top: number; right: number; bottom: number },
+  size: { width: number; height: number },
+  view: { left: number; top: number; right: number; bottom: number }
+): { top: number; left: number; side: string } {
+  const gap = 8;
+  const margin = 8;
+  const aboveTop = sel.top - gap - size.height;
+  const belowTop = sel.bottom + gap;
+  const side = aboveTop >= view.top + margin ? "above" : "below";
+  const rawTop = side === "above" ? aboveTop : belowTop;
+  const maxTop = Math.max(view.top + margin, view.bottom - margin - size.height);
+  const top = Math.max(view.top + margin, Math.min(rawTop, maxTop));
+  const center = (sel.left + sel.right) / 2;
+  const maxLeft = Math.max(view.left + margin, view.right - margin - size.width);
+  const left = Math.max(view.left + margin, Math.min(center - size.width / 2, maxLeft));
+  return { top, left, side };
+}
+
+/** Stack v0.5.48 (B): pure — word/token range around a text offset
+ * (initial Telegram-style selection), null on whitespace /
+ * punctuation / out of range so the caller falls back to the whole
+ * bubble. Node-tested verbatim. */
+function wordRangeAtOffset(text: string, offset: number): { start: number; end: number } | null {
+  if (!Number.isFinite(offset) || offset < 0 || offset > text.length) return null;
+  const isWord = (ch: string) => /[\p{L}\p{N}_]/u.test(ch);
+  let i = Math.floor(offset);
+  if (i >= text.length || !isWord(text[i])) {
+    if (i > 0 && isWord(text[i - 1])) i -= 1;
+    else return null;
+  }
+  let start = i;
+  while (start > 0 && isWord(text[start - 1])) start -= 1;
+  let end = i + 1;
+  while (end < text.length && isWord(text[end])) end += 1;
+  return end > start ? { start, end } : null;
+}
+
+/** Stack v0.5.48 (B): pure — second long-press movement cancel
+ * threshold. Node-tested verbatim. */
+function secondPressMovedTooFar(dx: number, dy: number): boolean {
+  return Math.hypot(dx, dy) > 12;
+}
+
+/** Stack v0.5.48 (B): pure — Copy/Quote text choice: live selection
+ * first, tracked selection second, NEVER the whole message (a
+ * narrowed selection must not silently widen). Node-tested. */
+function selectCopyText(live: string, tracked: string): string {
+  return live.trim() ? live : tracked;
+}
+
+/** Stack v0.5.48 (B): floating Copy / Quote / Select all toolbar
+ * replacing the action menu while selecting (and the old Copy/Done
+ * bar). Quote is hidden when reply is not allowed (own group
+ * message / media-only). Position inlined from selectToolbarPos. */
+function renderSelectToolbar(canQuote: boolean): string {
+  const pos = selectToolbarPos;
+  const style = pos
+    ? `top:${pos.top}px;left:${pos.left}px;`
+    : "top:8px;left:8px;visibility:hidden;";
+  return `
+    <div id="text-select-toolbar" class="text-select-toolbar" role="toolbar" aria-label="${tHtml("选择文本")}" style="${style}">
+      <button class="text-select-toolbar-btn" data-select-action="copy" type="button">${tHtml("复制")}</button>
+      ${canQuote ? `<button class="text-select-toolbar-btn" data-select-action="quote" type="button">${tHtml("Quote")}</button>` : ""}
+      <button class="text-select-toolbar-btn" data-select-action="select-all" type="button">${tHtml("全选")}</button>
+    </div>`;
+}
+
+/** Stack v0.5.48 (B): place the toolbar from the live selection
+ * rect (fixed coords, visualViewport-aware). Hides it when there is
+ * no usable selection inside the clone. */
+function positionSelectToolbar(): void {
+  const kind = textSelectMode ? "group" : directTextSelectMode ? "direct" : null;
+  if (!kind) return;
+  const bar = document.querySelector<HTMLElement>("#text-select-toolbar");
+  const clone = cloneTextEl(kind);
+  const sel = window.getSelection();
+  if (!bar || !clone || !sel || sel.rangeCount === 0 || sel.isCollapsed) {
+    if (bar) bar.style.visibility = "hidden";
+    return;
+  }
+  const range = sel.getRangeAt(0);
+  if (!clone.contains(range.startContainer) || !clone.contains(range.endContainer)) {
+    bar.style.visibility = "hidden";
+    return;
+  }
+  const rect = range.getBoundingClientRect();
+  if (rect.width === 0 && rect.height === 0) {
+    bar.style.visibility = "hidden";
+    return;
+  }
+  const vv = window.visualViewport;
+  const view = vv
+    ? { left: vv.offsetLeft, top: vv.offsetTop, right: vv.offsetLeft + vv.width, bottom: vv.offsetTop + vv.height }
+    : { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+  const size = { width: bar.offsetWidth || 240, height: bar.offsetHeight || 48 };
+  const placed = computeSelectToolbarPlacement(
+    { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom },
+    size,
+    view
+  );
+  selectToolbarPos = placed;
+  bar.style.top = `${placed.top}px`;
+  bar.style.left = `${placed.left}px`;
+  bar.style.visibility = "visible";
+  if (placed.side !== selectToolbarLoggedSide) {
+    selectToolbarLoggedSide = placed.side;
+    logDiag(`[text-select] toolbar shown side=${placed.side} selLen=${sel.toString().length}`);
+  }
+}
+
+/** Stack v0.5.48 (B): text offset of a screen point inside the
+ * clone text (caret mapping), null when unmapped/outside. */
+function caretOffsetWithin(el: HTMLElement, x: number, y: number): number | null {
+  let node: Node | null = null;
+  let offset = 0;
+  const doc = document as unknown as {
+    caretRangeFromPoint?: (x: number, y: number) => Range | null;
+    caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+  };
+  if (doc.caretRangeFromPoint) {
+    const r = doc.caretRangeFromPoint(x, y);
+    if (r) {
+      node = r.startContainer;
+      offset = r.startOffset;
+    }
+  } else if (doc.caretPositionFromPoint) {
+    const pos = doc.caretPositionFromPoint(x, y);
+    if (pos) {
+      node = pos.offsetNode;
+      offset = pos.offset;
+    }
+  }
+  if (!node || !el.contains(node)) return null;
+  const pre = document.createRange();
+  pre.selectNodeContents(el);
+  pre.setEnd(node, offset);
+  return pre.toString().length;
+}
+
+/** Stack v0.5.48 (B): initial selection — word at the press point
+ * when caret mapping gives a reliable word, whole bubble otherwise
+ * (menu-item fallback passes point=null). */
+function applyInitialSelection(
+  el: HTMLElement,
+  point: { x: number; y: number } | null
+): { kind: string; start: number; end: number } {
+  const text = el.textContent ?? "";
+  let start = 0;
+  let end = text.length;
+  let kind = "all";
+  if (point) {
+    const off = caretOffsetWithin(el, point.x, point.y);
+    const word = off === null ? null : wordRangeAtOffset(text, off);
+    if (word) {
+      start = word.start;
+      end = word.end;
+      kind = "word";
+    }
+  }
+  applySelectionOffsets(el, start, end);
+  return { kind, start, end };
+}
+
+function clearTextSelectState(): void {
+  textSelectMode = null;
+  pendingTextSelectMsgId = null;
+  pendingTextSelectPoint = null;
+  if (!directTextSelectMode) {
+    lastTextSelectSelection = "";
+    selectToolbarPos = null;
+    selectToolbarLoggedSide = "";
+  }
+}
+function clearDirectTextSelectState(): void {
+  directTextSelectMode = null;
+  pendingDirectTextSelectMsgId = null;
+  pendingDirectTextSelectPoint = null;
+  if (!textSelectMode) {
+    lastTextSelectSelection = "";
+    selectToolbarPos = null;
+    selectToolbarLoggedSide = "";
+  }
+}
+
+/** Stack v0.5.48 (B): leave selection AND sheet in one step, back
+ * to the plain chat (tap outside / Escape / back / collapse /
+ * bubble gone). No blur/clone/toolbar/hidden row left behind. */
+function exitTextSelectMode(reason = ""): void {
+  if (textSelectMode) {
+    logDiag(`[text-select] exit group reason=${reason || "?"} msgId=${textSelectMode.msgId}`);
+  }
+  const sel = window.getSelection();
+  if (sel) sel.removeAllRanges();
+  clearTextSelectState();
+  closeGroupActionSheet();
+}
+function exitDirectTextSelectMode(reason = ""): void {
+  if (directTextSelectMode) {
+    logDiag(`[text-select] exit direct reason=${reason || "?"} msgId=${directTextSelectMode.msgId}`);
+  }
+  const sel = window.getSelection();
+  if (sel) sel.removeAllRanges();
+  clearDirectTextSelectState();
+  closeDirectActionSheet();
+}
+
+/** Stack v0.5.48 (B): enter selection inside the open group sheet
+ * (second long-press point, or menu-item fallback point=null). */
+function enterGroupTextSelect(point: { x: number; y: number } | null, source: string): void {
+  const sheet = groupActionSheet;
+  const state = snapshot;
+  if (!sheet || !state?.activeGroupId || textSelectMode) return;
+  const el = cloneTextEl("group");
+  const text = el?.textContent ?? "";
+  if (!sheet.hasText || !text.trim()) {
+    logDiag(`[text-select] enter group refused no-text msgId=${sheet.msgId}`);
+    return;
+  }
+  textSelectMode = {
+    msgId: sheet.msgId,
+    groupId: state.activeGroupId,
+    canQuote: sheet.canReply,
+    text,
+  };
+  pendingTextSelectMsgId = sheet.msgId;
+  pendingTextSelectPoint = point;
+  textSelectArmedAtMs = Date.now();
+  lastTextSelectSelection = "";
+  selectToolbarPos = null;
+  selectToolbarLoggedSide = "";
+  logDiag(
+    `[text-select] enter group source=${source} msgId=${sheet.msgId} canQuote=${sheet.canReply} textLen=${text.length}`
+  );
+  render();
+}
+function enterDirectTextSelect(point: { x: number; y: number } | null, source: string): void {
+  const sheet = directActionSheet;
+  if (!sheet || directTextSelectMode) return;
+  const el = cloneTextEl("direct");
+  const text = el?.textContent ?? "";
+  if (!sheet.hasText || !text.trim()) {
+    logDiag(`[text-select] enter direct refused no-text msgId=${sheet.msgId}`);
+    return;
+  }
+  const canQuote = sheet.canReply && sheet.hasText;
+  directTextSelectMode = { msgId: sheet.msgId, chatKey: sheet.chatKey, canQuote, text };
+  pendingDirectTextSelectMsgId = sheet.msgId;
+  pendingDirectTextSelectPoint = point;
+  textSelectArmedAtMs = Date.now();
+  lastTextSelectSelection = "";
+  selectToolbarPos = null;
+  selectToolbarLoggedSide = "";
+  logDiag(
+    `[text-select] enter direct source=${source} msgId=${sheet.msgId} canQuote=${canQuote} textLen=${text.length}`
+  );
+  render();
+}
+
+/** Stack v0.5.48 (B): second long-press on the clone text —
+ * document-level, bound once (survives wholesale renders).
+ * Movement past the threshold cancels; release before it does
+ * nothing; contextmenu never double-fires with the timer and never
+ * closes/opens a sheet; clicks inside the clone never open
+ * link/media/file cards. */
+function bindSecondPressOnce(): void {
+  if (secondPressBound) return;
+  secondPressBound = true;
+  const sheetKind = (): "group" | "direct" | null =>
+    groupActionSheet ? "group" : directActionSheet ? "direct" : null;
+  const inCloneText = (target: HTMLElement | null, kind: "group" | "direct"): boolean =>
+    Boolean(
+      target?.closest?.(
+        kind === "group"
+          ? ".group-action-sheet-spotlight .group-msg-text"
+          : ".direct-action-sheet-spotlight .group-msg-text"
+      )
+    );
+  const inSpotlight = (target: HTMLElement | null): boolean =>
+    Boolean(
+      target?.closest?.(".group-action-sheet-spotlight, .direct-action-sheet-spotlight")
+    );
+  document.addEventListener(
+    "touchstart",
+    (e) => {
+      const kind = sheetKind();
+      if (!kind || textSelectMode || directTextSelectMode) return;
+      const target = e.target as HTMLElement | null;
+      if (!inSpotlight(target)) return;
+      if (!inCloneText(target, kind)) {
+        logDiag(`[text-select] second-press outside-text kind=${kind}`);
+        return;
+      }
+      const touch = e.touches[0];
+      if (!touch) return;
+      if (secondPress?.timer) window.clearTimeout(secondPress.timer);
+      const press = {
+        kind,
+        x: touch.clientX,
+        y: touch.clientY,
+        timer: null as ReturnType<typeof setTimeout> | null,
+        fired: false,
+      };
+      press.timer = window.setTimeout(() => {
+        press.fired = true;
+        suppressSelectClickUntilMs = Date.now() + 800;
+        logDiag(`[text-select] second-press detected kind=${kind}`);
+        if (kind === "group") enterGroupTextSelect({ x: press.x, y: press.y }, "long-press");
+        else enterDirectTextSelect({ x: press.x, y: press.y }, "long-press");
+      }, 450);
+      secondPress = press;
+    },
+    { passive: true }
+  );
+  document.addEventListener(
+    "touchmove",
+    (e) => {
+      if (!secondPress || secondPress.fired) return;
+      const touch = e.touches[0];
+      if (!touch) return;
+      if (secondPressMovedTooFar(touch.clientX - secondPress.x, touch.clientY - secondPress.y)) {
+        if (secondPress.timer) window.clearTimeout(secondPress.timer);
+        logDiag(`[text-select] second-press cancelled move kind=${secondPress.kind}`);
+        secondPress = null;
+      }
+    },
+    { passive: true }
+  );
+  const endPress = (e: TouchEvent) => {
+    if (!secondPress) return;
+    if (secondPress.timer) window.clearTimeout(secondPress.timer);
+    if (secondPress.fired) e.preventDefault();
+    secondPress = null;
+  };
+  document.addEventListener("touchend", endPress, { passive: false });
+  document.addEventListener("touchcancel", endPress, { passive: false });
+  document.addEventListener("contextmenu", (e) => {
+    const kind = sheetKind();
+    if (!kind) return;
+    const target = e.target as HTMLElement | null;
+    const insideSheet = Boolean(
+      target?.closest?.(
+        "#group-action-sheet-overlay, #direct-action-sheet-overlay, .group-action-menu, .direct-action-menu, #text-select-toolbar"
+      )
+    );
+    if (!insideSheet) return;
+    // Never close the sheet, never open a new one from the clone.
+    e.preventDefault();
+    e.stopPropagation();
+    if (textSelectMode || directTextSelectMode) return;
+    if (Date.now() < suppressSelectClickUntilMs) return;
+    if (inCloneText(target, kind)) {
+      suppressSelectClickUntilMs = Date.now() + 800;
+      logDiag(`[text-select] second-press detected kind=${kind} via=contextmenu`);
+      if (kind === "group") enterGroupTextSelect({ x: e.clientX, y: e.clientY }, "contextmenu");
+      else enterDirectTextSelect({ x: e.clientX, y: e.clientY }, "contextmenu");
+    } else if (inSpotlight(target)) {
+      logDiag(`[text-select] second-press outside-text kind=${kind} via=contextmenu`);
+    }
+  });
+  document.addEventListener(
+    "click",
+    (e) => {
+      if (!sheetKind()) return;
+      const target = e.target as HTMLElement | null;
+      if (!inSpotlight(target)) return;
+      // Link/media/file card inside the clone opens nothing; the
+      // synthetic click after a second long-press closes nothing.
+      e.preventDefault();
+      e.stopPropagation();
+    },
+    true
+  );
+}
+
+/** Stack v0.5.48 (B): toolbar actions, document-level once.
+ * Pointer-down on a button must not kill the selection. */
+function bindSelectToolbarOnce(): void {
+  if (selectToolbarBound) return;
+  selectToolbarBound = true;
+  document.addEventListener("pointerdown", (e) => {
+    const btn = (e.target as HTMLElement | null)?.closest?.("[data-select-action]");
+    if (btn) e.preventDefault();
+  });
+  document.addEventListener("touchstart", (e) => {
+    const btn = (e.target as HTMLElement | null)?.closest?.("[data-select-action]");
+    if (btn) e.preventDefault();
+  }, { passive: false });
+  document.addEventListener("click", async (e) => {
+    const btn = (e.target as HTMLElement | null)?.closest?.(
+      "[data-select-action]"
+    ) as HTMLElement | null;
+    if (!btn) return;
+    const action = btn.dataset.selectAction;
+    const kind = textSelectMode ? "group" : directTextSelectMode ? "direct" : null;
+    if (!kind) return;
+    const mode = kind === "group" ? textSelectMode! : directTextSelectMode!;
+    const clone = cloneTextEl(kind);
+    const sel = window.getSelection();
+    const live =
+      sel && clone && sel.rangeCount > 0 && clone.contains(sel.anchorNode)
+        ? sel.toString()
+        : "";
+    const text = selectCopyText(live, lastTextSelectSelection);
+    logDiag(
+      `[text-select] toolbar tap action=${action ?? "?"} kind=${kind} selLen=${text.length} live=${Boolean(live.trim())}`
+    );
+    if (action === "select-all") {
+      if (!clone) return;
+      const len = clone.textContent?.length ?? 0;
+      applySelectionOffsets(clone, 0, len);
+      mode.selStart = 0;
+      mode.selEnd = len;
+      lastTextSelectSelection = clone.textContent ?? "";
+      textSelectSelectionChangedAtMs = Date.now();
+      positionSelectToolbar();
+      return;
+    }
+    if (action === "copy") {
+      if (!text.trim()) {
+        logDiag(`[text-select] copy empty kind=${kind} (no whole-message fallback)`);
+        if (kind === "group") exitTextSelectMode("copy-empty");
+        else exitDirectTextSelectMode("copy-empty");
+        render();
+        return;
+      }
+      if (kind === "group") exitTextSelectMode("copy");
+      else exitDirectTextSelectMode("copy");
+      await copyTextWithFlash(text, null);
+      setSnapshotNotice(t("已复制"));
+      return;
+    }
+    if (action === "quote") {
+      if (!mode.canQuote || !text.trim()) {
+        logDiag(`[text-select] quote blocked kind=${kind} canQuote=${mode.canQuote}`);
+        return;
+      }
+      if (kind === "group") {
+        const state = snapshot;
+        const msg = state?.groupChats
+          .find((g) => g.id === textSelectMode!.groupId)
+          ?.messages.find((m) => m.id === mode.msgId);
+        exitTextSelectMode("quote");
+        if (state && msg) startGroupReply(state, msg, text);
+        else render();
+      } else {
+        const chatKey = directTextSelectMode!.chatKey;
+        const msg = findDirectMessage(chatKey, mode.msgId);
+        exitDirectTextSelectMode("quote");
+        if (msg) startDirectReply(chatKey, msg, text);
+        else render();
+      }
+    }
+  });
 }
 
 /** Stack v0.5.46 (C): pure — does this click end text-select mode?
@@ -8685,8 +9254,8 @@ function textSelectTargetEl(msgId: string): HTMLElement | null {
  * ignore clicks that land on a sheet/menu (the arming click itself),
  * and bindEvents registers outside-before-sheet for direct too.
  * Node-tested verbatim. */
-function textSelectClickIsOutside(flags: { inBar: boolean; inBubble: boolean; inSheet: boolean }): boolean {
-  return !flags.inBar && !flags.inBubble && !flags.inSheet;
+function textSelectClickIsOutside(flags: { inToolbar: boolean; inBubble: boolean; inSheet: boolean }): boolean {
+  return !flags.inToolbar && !flags.inBubble && !flags.inSheet;
 }
 
 /** Stack v0.5.47 (pure): an outside click right after arming the mode
@@ -8706,15 +9275,15 @@ function textSelectOutsideClickIgnored(
 let textSelectArmedAtMs = 0;
 let textSelectSelectionChangedAtMs = 0;
 
-function textSelectClickFlags(target: HTMLElement | null, barId: string, msgId: string): { inBar: boolean; inBubble: boolean; inSheet: boolean } {
+function textSelectClickFlags(target: HTMLElement | null): { inToolbar: boolean; inBubble: boolean; inSheet: boolean } {
   return {
-    inBar: Boolean(target?.closest?.(`#${barId}`)),
+    inToolbar: Boolean(target?.closest?.("#text-select-toolbar")),
     inBubble: Boolean(
-      target?.closest?.(`.group-msg[data-msg-id="${CSS.escape(msgId)}"]`)
+      target?.closest?.(".group-action-sheet-spotlight, .direct-action-sheet-spotlight")
     ),
     inSheet: Boolean(
       target?.closest?.(
-        "[data-sheet-action], [data-direct-sheet-action], .group-action-menu, .direct-action-menu"
+        "[data-sheet-action], [data-direct-sheet-action], .group-action-menu, .direct-action-menu, #group-action-sheet-overlay, #direct-action-sheet-overlay"
       )
     ),
   };
@@ -8770,9 +9339,12 @@ function applySelectionOffsets(el: HTMLElement, start: number, end: number): boo
   return true;
 }
 
-/** Stack v0.5.46 (C): called at the top of render(), before #app is
- * rebuilt — remember where the selection sits in each active mode. */
+/** Stack v0.5.48 (B): called at the top of render(), before #app is
+ * rebuilt — remember where the selection sits in the CLONE so the
+ * rebuilt clone gets it back (sync*TextSelectMode). */
 function captureTextSelectSelections(): void {
+  if (!textSelectMode && !directTextSelectMode) return;
+  textSelectRestoring = true;
   for (const mode of [textSelectMode, directTextSelectMode]) {
     if (!mode) continue;
     const el = textSelectTargetEl(mode.msgId);
@@ -8785,91 +9357,129 @@ function captureTextSelectSelections(): void {
   }
 }
 
-/** Stack v0.5.46 (C): after a rebuild, restore the selection only
- * when it was destroyed by the rebuild (anchor no longer inside the
- * bubble). A selection the user collapsed inside the bubble is left
- * alone. */
-function restoreTextSelectSelection(mode: { msgId: string; selStart?: number; selEnd?: number }): void {
-  if (mode.selStart === undefined || mode.selEnd === undefined) return;
-  if (mode.selEnd <= mode.selStart) return;
+/** Stack v0.5.48 (B): after a rebuild, restore the selection in
+ * the fresh clone only when the rebuild destroyed it. True =
+ * restored, false = restore attempted and failed, null = nothing
+ * to restore (live selection already inside the clone). */
+function restoreTextSelectSelection(mode: { msgId: string; selStart?: number; selEnd?: number }): boolean | null {
+  if (mode.selStart === undefined || mode.selEnd === undefined) return null;
+  if (mode.selEnd <= mode.selStart) return null;
   const el = textSelectTargetEl(mode.msgId);
-  if (!el) return;
-  if (selectionOffsetsWithin(el)) return;
-  applySelectionOffsets(el, mode.selStart, mode.selEnd);
+  if (!el) return false;
+  if (selectionOffsetsWithin(el)) return null;
+  return applySelectionOffsets(el, mode.selStart, mode.selEnd);
 }
 
-/** Stack v0.5.46 (C): track the last non-empty selection while a
- * select mode is active (Copy-button tap may collapse it first). */
+/** Stack v0.5.48 (B): track the live selection while selecting —
+ * remember the last non-empty text (toolbar taps), keep offsets +
+ * toolbar position current, and exit cleanly when the user
+ * collapses the selection or moves it outside the clone. The
+ * rebuild-caused collapse (textSelectRestoring / arming grace) is
+ * not a user collapse. Bound once. */
 function bindTextSelectTrackerOnce(): void {
   if (textSelectTrackerBound) return;
   textSelectTrackerBound = true;
   document.addEventListener("selectionchange", () => {
-    if (!textSelectMode && !directTextSelectMode) return;
-    const text = window.getSelection()?.toString() ?? "";
-    if (text.trim()) {
+    const kind = textSelectMode ? "group" : directTextSelectMode ? "direct" : null;
+    if (!kind) return;
+    const mode = kind === "group" ? textSelectMode! : directTextSelectMode!;
+    const clone = cloneTextEl(kind);
+    const sel = window.getSelection();
+    const text = sel?.toString() ?? "";
+    const inside = Boolean(
+      sel && clone && sel.rangeCount > 0 && clone.contains(sel.anchorNode) && clone.contains(sel.focusNode)
+    );
+    if (text.trim() && inside && clone) {
       lastTextSelectSelection = text;
       textSelectSelectionChangedAtMs = Date.now();
-    }
-  });
-}
-
-/** Stack v0.5.41 (S1): leave text-select mode and drop any selection. */
-function exitTextSelectMode(): void {
-  const sel = window.getSelection();
-  if (sel) sel.removeAllRanges();
-  lastTextSelectSelection = "";
-  textSelectMode = null;
-  pendingTextSelectMsgId = null;
-}
-
-/** Stack v0.5.41 (S1): activate / maintain text-select mode after a
- * render. Pending activation (the sheet closed first, so the fresh
- * bubble only exists now) selects the WHOLE bubble text via the
- * Selection API — the native handles appear and the user drags to
- * narrow. Stack v0.5.42 (S1): that full selection happens ONLY on
- * activation (pendingTextSelectMsgId set); a maintenance render must
- * NOT touch the selection — the old code re-selected the whole bubble
- * whenever the user had no live selection, so any re-render (a
- * streaming tick ~450 ms) reset a drag-narrowed selection. The mode
- * ends when the group changes or the bubble leaves the DOM. Returns
- * true when it just exited an active mode (caller re-renders to drop
- * the bar). */
-function syncTextSelectMode(state: ManagerSnapshot): boolean {
-  if (pendingTextSelectMsgId) {
-    const msgId = pendingTextSelectMsgId;
-    pendingTextSelectMsgId = null;
-    const el = textSelectTargetEl(msgId);
-    if (el && state.activeGroupId) {
-      textSelectMode = { msgId, groupId: state.activeGroupId, selStart: 0, selEnd: el.textContent?.length ?? 0 };
-      lastTextSelectSelection = el.textContent ?? "";
-      const sel = window.getSelection();
-      if (sel) {
-        sel.removeAllRanges();
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        sel.addRange(range);
+      const off = selectionOffsetsWithin(clone);
+      if (off && off.end > off.start) {
+        mode.selStart = off.start;
+        mode.selEnd = off.end;
       }
-      // Stack v0.5.42 (S1): diagnostic — the line that proves the
-      // select-text activation actually applied a selection.
+      positionSelectToolbar();
+      return;
+    }
+    if (textSelectRestoring) return;
+    if (pendingTextSelectMsgId || pendingDirectTextSelectMsgId) return;
+    if (Date.now() - textSelectArmedAtMs < 700) return;
+    logDiag(
+      `[text-select] selection ${text.trim() ? "outside-clone" : "collapsed"} kind=${kind} msgId=${mode.msgId}`
+    );
+    if (kind === "group") exitTextSelectMode(text.trim() ? "outside-clone" : "collapse");
+    else exitDirectTextSelectMode(text.trim() ? "outside-clone" : "collapse");
+    render();
+  });
+  const follow = () => {
+    if (textSelectMode || directTextSelectMode) positionSelectToolbar();
+  };
+  document.addEventListener("scroll", follow, { capture: true, passive: true });
+  window.addEventListener("resize", follow);
+  window.visualViewport?.addEventListener("resize", follow);
+  window.visualViewport?.addEventListener("scroll", follow);
+}
+
+/** Stack v0.5.48 (B): activate / maintain group selection after a
+ * render. Activation applies the initial word/whole selection in
+ * the rebuilt clone; maintenance restores offsets after snapshot
+ * renders and repositions the toolbar. Exits (selection + sheet)
+ * when the group changes, the sheet/bubble/clone is gone, or the
+ * live text changed under the clone (streaming). True when it just
+ * exited (caller re-renders). */
+function syncTextSelectMode(state: ManagerSnapshot): boolean {
+  if (pendingTextSelectMsgId && textSelectMode) {
+    const msgId = pendingTextSelectMsgId;
+    const point = pendingTextSelectPoint;
+    pendingTextSelectMsgId = null;
+    pendingTextSelectPoint = null;
+    const el = cloneTextEl("group");
+    if (el && groupActionSheet?.msgId === msgId) {
+      const init = applyInitialSelection(el, point);
+      textSelectMode.selStart = init.start;
+      textSelectMode.selEnd = init.end;
+      lastTextSelectSelection = window.getSelection()?.toString() ?? "";
+      textSelectRestoring = false;
+      positionSelectToolbar();
       logDiag(
-        `[muse-sheet-action] text-select applied msgId=${msgId} bar=${Boolean(document.querySelector("#text-select-bar"))} selLen=${window.getSelection()?.toString().length ?? 0} userSelect=${getComputedStyle(el).userSelect} t=${Date.now()}`
+        `[text-select] applied group msgId=${msgId} initial=${init.kind} selLen=${lastTextSelectSelection.length} toolbar=${Boolean(document.querySelector("#text-select-toolbar"))} side=${selectToolbarPos?.side ?? "?"}`
       );
+    } else {
+      logDiag(`[text-select] applied group target null msgId=${msgId}`);
     }
   }
-  if (!textSelectMode) return false;
+  if (!textSelectMode) {
+    textSelectRestoring = false;
+    return false;
+  }
   if (textSelectMode.groupId !== state.activeGroupId) {
-    exitTextSelectMode();
+    exitTextSelectMode("group-changed");
+    textSelectRestoring = false;
     return true;
   }
-  const el = textSelectTargetEl(textSelectMode.msgId);
-  if (!el) {
-    // Stack v0.5.42 (S1): diagnostic — the bubble is gone, so the
-    // mode exits instead of selecting nothing.
-    logDiag(`[muse-sheet-action] text-select target null msgId=${textSelectMode.msgId}`);
-    exitTextSelectMode();
+  if (!groupActionSheet || groupActionSheet.msgId !== textSelectMode.msgId) {
+    exitTextSelectMode("sheet-gone");
+    textSelectRestoring = false;
     return true;
   }
-  restoreTextSelectSelection(textSelectMode);
+  const clone = cloneTextEl("group");
+  const live = liveTextEl(textSelectMode.msgId);
+  if (!clone || !live) {
+    logDiag(`[text-select] target null group msgId=${textSelectMode.msgId} clone=${Boolean(clone)} live=${Boolean(live)}`);
+    exitTextSelectMode("bubble-gone");
+    textSelectRestoring = false;
+    return true;
+  }
+  if ((live.textContent ?? "") !== textSelectMode.text) {
+    exitTextSelectMode("text-changed");
+    textSelectRestoring = false;
+    return true;
+  }
+  const restored = restoreTextSelectSelection(textSelectMode);
+  if (restored !== null) {
+    logDiag(`[text-select] restore group ok=${restored} msgId=${textSelectMode.msgId}`);
+  }
+  textSelectRestoring = false;
+  positionSelectToolbar();
   return false;
 }
 
@@ -8898,6 +9508,13 @@ function bindSheetActionClickOnce(): void {
     // whether a tap on a menu button ever reached the handler. Do NOT
     // remove before the S1 root cause is proven.
     logDiag(`[muse-sheet-action] click action=${action ?? "?"} msgId=${sheetMsgId ?? "?"} t=${Date.now()}`);
+    // Stack v0.5.48 (B): "Select text" fallback enters the SAME
+    // in-sheet selection state as the second long-press (blur
+    // stays, menu -> toolbar) — the sheet is NOT closed.
+    if (action === "select-text") {
+      enterGroupTextSelect(null, "menu");
+      return;
+    }
     // Stack v0.5.27 (V4): capture the image ref before the sheet is
     // closed — the download/share actions need it.
     const sheetImageRef = groupActionSheet?.imageRef ?? null;
@@ -8913,22 +9530,6 @@ function bindSheetActionClickOnce(): void {
     }
     if (action === "share-image" && sheetImageRef) {
       await saveOrShareImage(sheetImageRef, "share");
-      return;
-    }
-    if (action === "select-text" && sheetMsgId && state.activeGroupId) {
-      // Stack v0.5.41 (S1): enter select mode on the LIVE bubble
-      // after the sheet closes — the clone is pointer-events:none
-      // and dies with the sheet, so selection targets the real row.
-      // syncTextSelectMode (bindEvents) applies the selection once
-      // the rebuild has recreated the bubble.
-      textSelectMode = { msgId: sheetMsgId, groupId: state.activeGroupId };
-      pendingTextSelectMsgId = sheetMsgId;
-      textSelectArmedAtMs = Date.now();
-      // Stack v0.5.42 (S1): diagnostic — the mode was armed; the
-      // matching "text-select applied" line comes from
-      // syncTextSelectMode after the rebuild.
-      logDiag(`[muse-sheet-action] select-text mode set msgId=${sheetMsgId} t=${Date.now()}`);
-      render();
       return;
     }
     if (!sheetMsgId || !state.activeGroupId) {
@@ -8987,11 +9588,10 @@ function bindSheetActionProbesOnce(): void {
   document.addEventListener("click", probe("click"));
 }
 
-/** Stack v0.5.41 (S1): tap-outside / Escape exits text-select mode.
- * Attached exactly once — bindEvents runs on every render. A tap
- * inside the bar or inside the selected bubble is not "outside".
- * (Android hardware Back leaves the group chat — see session_manager —
- * which ends the mode via the group check in syncTextSelectMode.) */
+/** Stack v0.5.48 (B): tap-outside / Escape exits selection + sheet
+ * straight back to the chat. Attached exactly once. Taps on the
+ * toolbar, the clone, or the sheet itself are not "outside" (the
+ * overlay handler owns tap-outside-the-clone). */
 function bindTextSelectOutsideOnce(): void {
   if (textSelectOutsideBound) return;
   textSelectOutsideBound = true;
@@ -9007,32 +9607,16 @@ function bindTextSelectOutsideOnce(): void {
       return;
     }
     const target = e.target as HTMLElement | null;
-    if (!textSelectClickIsOutside(textSelectClickFlags(target, "text-select-bar", textSelectMode.msgId))) return;
-    logDiag(`[text-select] exit outside-click msgId=${textSelectMode.msgId}`);
-    exitTextSelectMode();
+    if (!textSelectClickIsOutside(textSelectClickFlags(target))) return;
+    exitTextSelectMode("outside-click");
     render();
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && textSelectMode) {
-      exitTextSelectMode();
+      exitTextSelectMode("escape");
       render();
     }
   });
-}
-
-/** Stack v0.5.41 (S1): small floating bar while text-select mode is
- * active (reuses .mini-btn) — Copy copies the current selection (the
- * whole bubble when nothing was narrowed), Done exits. Hidden when
- * the mode belongs to another group (group switches re-render). */
-function renderTextSelectBar(): string {
-  if (!textSelectMode) return "";
-  if (snapshot && textSelectMode.groupId !== snapshot.activeGroupId) return "";
-  return `
-    <div id="text-select-bar" class="text-select-bar" role="toolbar" aria-label="${tHtml("选择文本")}">
-      <span class="text-select-bar-label">${tHtml("选择文本")}</span>
-      <button class="btn primary text-select-bar-btn" id="text-select-copy-btn" type="button">${tHtml("复制")}</button>
-      <button class="btn text-select-bar-btn" id="text-select-done-btn" type="button">${tHtml("完成")}</button>
-    </div>`;
 }
 
 /** Stack v0.5.45 (B6-long-press): slim DIRECT long-press menu —
@@ -9053,10 +9637,19 @@ function renderDirectActionSheet(): string {
   const closingClass = surfaceClosingKeys.has("direct-sheet")
     ? " direct-action-sheet-closing"
     : "";
+  // Stack v0.5.48 (B): direct twin of the group selecting state.
+  const selecting = directTextSelectMode?.msgId === sheet.msgId;
   const spotlight =
     directSpotlightRect && directSpotlightHtml
-      ? `<div class="direct-action-sheet-spotlight${animateClass}" style="left:${directSpotlightRect.left}px;top:${directSpotlightRect.top}px;width:${directSpotlightRect.width}px;height:${directSpotlightRect.height}px;" aria-hidden="true">${directSpotlightHtml}</div>`
+      ? `<div class="direct-action-sheet-spotlight${animateClass}${selecting ? " is-selecting" : ""}" style="left:${directSpotlightRect.left}px;top:${directSpotlightRect.top}px;width:${directSpotlightRect.width}px;height:${directSpotlightRect.height}px;"${selecting ? "" : ' aria-hidden="true"'}>${directSpotlightHtml}</div>`
       : "";
+  if (selecting) {
+    return `
+    <div class="direct-action-sheet-overlay${animateClass}${closingClass}" id="direct-action-sheet-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("消息操作")}">
+      ${spotlight}
+    </div>
+    ${renderSelectToolbar(directTextSelectMode!.canQuote)}`;
+  }
   return `
     <div class="direct-action-sheet-overlay${animateClass}${closingClass}" id="direct-action-sheet-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("消息操作")}">
       ${spotlight}
@@ -9096,6 +9689,11 @@ function bindDirectSheetActionClickOnce(): void {
     const sheetMsgId = btn.dataset.directSheetMsgId;
     const chatKey = directActionSheet.chatKey;
     logDiag(`[direct-sheet] click action=${action ?? "?"} msgId=${sheetMsgId ?? "?"} t=${Date.now()}`);
+    // Stack v0.5.48 (B): fallback entry, sheet stays open (group twin).
+    if (action === "select-text") {
+      enterDirectTextSelect(null, "menu");
+      return;
+    }
     closeDirectActionSheet();
     if (!sheetMsgId) {
       render();
@@ -9111,57 +9709,62 @@ function bindDirectSheetActionClickOnce(): void {
       render();
       return;
     }
-    if (action === "select-text" && msg) {
-      directTextSelectMode = { msgId: sheetMsgId, chatKey };
-      pendingDirectTextSelectMsgId = sheetMsgId;
-      textSelectArmedAtMs = Date.now();
-      logDiag(`[direct-sheet] select-text mode set msgId=${sheetMsgId} t=${Date.now()}`);
-      render();
-      return;
-    }
     render();
   });
 }
 
-function exitDirectTextSelectMode(): void {
-  const sel = window.getSelection();
-  if (sel) sel.removeAllRanges();
-  lastTextSelectSelection = "";
-  directTextSelectMode = null;
-  pendingDirectTextSelectMsgId = null;
-}
-
-/** Stack v0.5.45 (B6-long-press): activate / maintain direct
- * text-select after a render (direct twin of syncTextSelectMode;
- * selection applied only on activation). True when it just exited. */
+/** Stack v0.5.48 (B): activate / maintain direct selection after a
+ * render (direct twin of syncTextSelectMode). True when it just
+ * exited. */
 function syncDirectTextSelectMode(): boolean {
   if (pendingDirectTextSelectMsgId && directTextSelectMode) {
     const msgId = pendingDirectTextSelectMsgId;
+    const point = pendingDirectTextSelectPoint;
     pendingDirectTextSelectMsgId = null;
-    const el = textSelectTargetEl(msgId);
-    if (el) {
-      directTextSelectMode.selStart = 0;
-      directTextSelectMode.selEnd = el.textContent?.length ?? 0;
-      lastTextSelectSelection = el.textContent ?? "";
-      const sel = window.getSelection();
-      if (sel) {
-        sel.removeAllRanges();
-        const range = document.createRange();
-        range.selectNodeContents(el);
-        sel.addRange(range);
-      }
+    pendingDirectTextSelectPoint = null;
+    const el = cloneTextEl("direct");
+    if (el && directActionSheet?.msgId === msgId) {
+      const init = applyInitialSelection(el, point);
+      directTextSelectMode.selStart = init.start;
+      directTextSelectMode.selEnd = init.end;
+      lastTextSelectSelection = window.getSelection()?.toString() ?? "";
+      textSelectRestoring = false;
+      positionSelectToolbar();
       logDiag(
-        `[direct-sheet] text-select applied msgId=${msgId} bar=${Boolean(document.querySelector("#direct-text-select-bar"))} selLen=${window.getSelection()?.toString().length ?? 0} userSelect=${getComputedStyle(el).userSelect} t=${Date.now()}`
+        `[text-select] applied direct msgId=${msgId} initial=${init.kind} selLen=${lastTextSelectSelection.length} toolbar=${Boolean(document.querySelector("#text-select-toolbar"))} side=${selectToolbarPos?.side ?? "?"}`
       );
+    } else {
+      logDiag(`[text-select] applied direct target null msgId=${msgId}`);
     }
   }
-  if (!directTextSelectMode) return false;
-  if (!textSelectTargetEl(directTextSelectMode.msgId)) {
-    logDiag(`[direct-sheet] text-select target null msgId=${directTextSelectMode.msgId}`);
-    exitDirectTextSelectMode();
+  if (!directTextSelectMode) {
+    textSelectRestoring = false;
+    return false;
+  }
+  if (!directActionSheet || directActionSheet.msgId !== directTextSelectMode.msgId) {
+    exitDirectTextSelectMode("sheet-gone");
+    textSelectRestoring = false;
     return true;
   }
-  restoreTextSelectSelection(directTextSelectMode);
+  const clone = cloneTextEl("direct");
+  const live = liveTextEl(directTextSelectMode.msgId);
+  if (!clone || !live) {
+    logDiag(`[text-select] target null direct msgId=${directTextSelectMode.msgId} clone=${Boolean(clone)} live=${Boolean(live)}`);
+    exitDirectTextSelectMode("bubble-gone");
+    textSelectRestoring = false;
+    return true;
+  }
+  if ((live.textContent ?? "") !== directTextSelectMode.text) {
+    exitDirectTextSelectMode("text-changed");
+    textSelectRestoring = false;
+    return true;
+  }
+  const restored = restoreTextSelectSelection(directTextSelectMode);
+  if (restored !== null) {
+    logDiag(`[text-select] restore direct ok=${restored} msgId=${directTextSelectMode.msgId}`);
+  }
+  textSelectRestoring = false;
+  positionSelectToolbar();
   return false;
 }
 
@@ -9180,27 +9783,16 @@ function bindDirectTextSelectOutsideOnce(): void {
       return;
     }
     const target = e.target as HTMLElement | null;
-    if (!textSelectClickIsOutside(textSelectClickFlags(target, "direct-text-select-bar", directTextSelectMode.msgId))) return;
-    logDiag(`[text-select] direct exit outside-click msgId=${directTextSelectMode.msgId}`);
-    exitDirectTextSelectMode();
+    if (!textSelectClickIsOutside(textSelectClickFlags(target))) return;
+    exitDirectTextSelectMode("outside-click");
     render();
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape" && directTextSelectMode) {
-      exitDirectTextSelectMode();
+      exitDirectTextSelectMode("escape");
       render();
     }
   });
-}
-
-function renderDirectTextSelectBar(): string {
-  if (!directTextSelectMode) return "";
-  return `
-    <div id="direct-text-select-bar" class="text-select-bar" role="toolbar" aria-label="${tHtml("选择文本")}">
-      <span class="text-select-bar-label">${tHtml("选择文本")}</span>
-      <button class="btn primary text-select-bar-btn" id="direct-text-select-copy-btn" type="button">${tHtml("复制")}</button>
-      <button class="btn text-select-bar-btn" id="direct-text-select-done-btn" type="button">${tHtml("完成")}</button>
-    </div>`;
 }
 
 /** Stack v0.5.26 (W4/D4): in-app image lightbox — tap an image to open
@@ -16271,8 +16863,6 @@ function render(): void {
           ${renderModal(snapshot, provider)}
           ${renderGroupActionSheet()}
           ${renderDirectActionSheet()}
-          ${renderTextSelectBar()}
-          ${renderDirectTextSelectBar()}
           ${renderMediaLightbox()}
           ${renderFilePreview()}
           ${renderVideoFullscreenOverlay()}
@@ -16307,8 +16897,6 @@ function render(): void {
           ${renderModal(snapshot, provider)}
           ${renderGroupActionSheet()}
           ${renderDirectActionSheet()}
-          ${renderTextSelectBar()}
-          ${renderDirectTextSelectBar()}
           ${renderMediaLightbox()}
           ${renderFilePreview()}
           ${renderVideoFullscreenOverlay()}
@@ -16327,8 +16915,6 @@ function render(): void {
         ${renderModal(snapshot, provider)}
         ${renderGroupActionSheet()}
         ${renderDirectActionSheet()}
-        ${renderTextSelectBar()}
-        ${renderDirectTextSelectBar()}
         ${renderMediaLightbox()}
           ${renderFilePreview()}
         ${renderVideoFullscreenOverlay()}
@@ -16459,6 +17045,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   bindDirectTextSelectOutsideOnce();
   bindDirectSheetActionClickOnce();
   bindTextSelectTrackerOnce();
+  // Stack v0.5.48 (B): second long-press + toolbar actions (once).
+  bindSecondPressOnce();
+  bindSelectToolbarOnce();
   if (syncDirectTextSelectMode()) {
     window.setTimeout(() => {
       if (!directTextSelectMode) render();
@@ -18277,33 +18866,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   // + direct text-select bar + quote tap scrolls to the original.
   document.querySelector("#direct-action-sheet-overlay")?.addEventListener("click", (e) => {
     if ((e.target as HTMLElement).id === "direct-action-sheet-overlay") {
-      dismissDirectActionSheetAnimated();
+      // Stack v0.5.48 (B): tap outside while selecting goes straight
+      // back to the chat (no menu layer in between).
+      if (directTextSelectMode) {
+        exitDirectTextSelectMode("outside-click");
+        render();
+      } else {
+        dismissDirectActionSheetAnimated();
+      }
     }
   });
   document.querySelector("#direct-action-sheet-cancel-btn")?.addEventListener("click", () => {
     dismissDirectActionSheetAnimated();
-  });
-  document.querySelector("#direct-text-select-copy-btn")?.addEventListener("click", async () => {
-    const mode = directTextSelectMode;
-    if (!mode) return;
-    logDiag(`[text-select] direct copy tap msgId=${mode.msgId} selLen=${window.getSelection()?.toString().length ?? 0}`);
-    const selected = window.getSelection()?.toString() ?? "";
-    let text = selected.trim() ? selected : lastTextSelectSelection;
-    if (!text.trim()) {
-      const msg = findDirectMessage(mode.chatKey, mode.msgId);
-      text = msg ? directMsgDisplayText(msg) : "";
-    }
-    exitDirectTextSelectMode();
-    if (text) {
-      await copyTextWithFlash(text, null);
-      setSnapshotNotice(t("已复制"));
-      return;
-    }
-    render();
-  });
-  document.querySelector("#direct-text-select-done-btn")?.addEventListener("click", () => {
-    exitDirectTextSelectMode();
-    render();
   });
   document.querySelectorAll<HTMLElement>("[data-direct-quote-target]").forEach((el) => {
     el.addEventListener("click", () => {
@@ -18325,8 +18899,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   // syncGroupMessageById above, pin appends to shared context).
   document.querySelector("#group-action-sheet-overlay")?.addEventListener("click", (e) => {
     if ((e.target as HTMLElement).id === "group-action-sheet-overlay") {
-      // Stack v0.5.38: tap-outside dismisses with the exit animation.
-      dismissGroupActionSheetAnimated();
+      // Stack v0.5.48 (B): selecting -> straight back to chat;
+      // otherwise tap-outside dismisses with the exit animation.
+      if (textSelectMode) {
+        exitTextSelectMode("outside-click");
+        render();
+      } else {
+        dismissGroupActionSheetAnimated();
+      }
     }
   });
   document.querySelector("#group-action-sheet-cancel-btn")?.addEventListener("click", () => {
@@ -18339,32 +18919,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   // bindEvents), so buttons created by a later re-render stay
   // clickable. The tap-outside overlay listener and the Cancel
   // button below are unchanged.
-
-  // Stack v0.5.41 (S1): floating bar actions. Copy copies the current
-  // selection (or the whole bubble when the user did not narrow it),
-  // then exits; Done just exits. Both clear the native selection.
-  document.querySelector("#text-select-copy-btn")?.addEventListener("click", async () => {
-    const mode = textSelectMode;
-    if (!mode) return;
-    logDiag(`[text-select] copy tap msgId=${mode.msgId} selLen=${window.getSelection()?.toString().length ?? 0}`);
-    const selected = window.getSelection()?.toString() ?? "";
-    let text = selected.trim() ? selected : lastTextSelectSelection;
-    if (!text.trim()) {
-      const g = state.groupChats.find((gg) => gg.id === mode.groupId);
-      text = g?.messages.find((m) => m.id === mode.msgId)?.content ?? "";
-    }
-    exitTextSelectMode();
-    if (text) {
-      await copyTextWithFlash(text, null);
-      setSnapshotNotice(t("已复制"));
-      return;
-    }
-    render();
-  });
-  document.querySelector("#text-select-done-btn")?.addEventListener("click", () => {
-    exitTextSelectMode();
-    render();
-  });
 
   // Stack v0.5.30 (D4): video fullscreen is a frontend overlay (same
   // pattern as the image lightbox) — the native requestFullscreen path
@@ -19549,6 +20103,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         // Stack v0.5.6 (item 6): swipe-to-reply target; the backend
         // answers with only the replied-to member.
         replyToMsgId: groupReplyTo[gid]?.msgId ?? null,
+        // Stack v0.5.48 (B): selected-fragment Quote snippet (null
+        // for a plain reply — backend behaviour unchanged).
+        replyToSnippet: groupReplyTo[gid]?.replyToSnippet ?? null,
         // Stack v0.5.11 (item 11): finish_upload descriptors (null when
         // nothing is staged).
         attachments: attachments.length > 0 ? attachments : null,
@@ -22254,6 +22811,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           // Stack v0.5.45 (B6-long-press): reply-quote target; the
           // backend resolves sender/snippet from stored messages.
           replyToMsgId: directReplyTo[activeDraftKey]?.msgId,
+          // Stack v0.5.48 (B): selected-fragment Quote snippet.
+          replyToSnippet: directReplyTo[activeDraftKey]?.replyToSnippet ?? null,
         });
         forceChatScrollBottomKeys.add(directScrollKey);
         cueDirectDrafts[activeDraftKey] = "";
@@ -25122,13 +25681,21 @@ function handleAndroidBackPress(): "handled" | "exit" {
   // a fullscreen modal, so without this the modal branch below
   // would close the whole chat under the open sheet. New state
   // only; every existing branch keeps its order.
-  if (directActionSheet) {
-    dismissDirectActionSheetAnimated();
+  // Stack v0.5.48 (B): back from selection goes straight to the
+  // chat (one layer), never back to the action menu, never out of
+  // the group/direct chat.
+  if (directTextSelectMode) {
+    exitDirectTextSelectMode("back");
+    render();
     return "handled";
   }
-  if (directTextSelectMode) {
-    exitDirectTextSelectMode();
+  if (textSelectMode) {
+    exitTextSelectMode("back");
     render();
+    return "handled";
+  }
+  if (directActionSheet) {
+    dismissDirectActionSheetAnimated();
     return "handled";
   }
   if (modal.kind !== "none") {

@@ -905,6 +905,7 @@ export const indonesian: Readonly<Record<string, string>> = {
   "正在同步额度…": "Menyinkronkan kuota…",
   "账号 {0} 需要验证，点击打开": "Akun {0} butuh verifikasi — ketuk untuk buka",
   "回复": "Balas",
+  "Quote": "Kutip",
   "回复 {0}": "Membalas {0}",
   "取消回复": "Batalkan balasan",
   "用户正在回复你之前发的消息：“{1}”。请直接针对这条被回复的消息作答。": "Pengguna sedang membalas pesanmu sebelumnya: \"{1}\". Jawablah dengan merujuk langsung ke pesan yang dibalas itu.",

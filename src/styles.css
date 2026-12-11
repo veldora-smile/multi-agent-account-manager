@@ -13508,44 +13508,58 @@ body.wx-col-resizing * {
 .group-action-menu.animate-in {
   animation: held-menu-in var(--motion-base) var(--ease-out);
 }
-/* Stack v0.5.47: floating Copy / Done bar while text-select mode is
-   active. The 0.5.46 top-pinned light bar was still not seen/used on
-   the phone, so it now sits ABOVE the composer (bottom, safe-area
-   aware), high-contrast dark, z-index above every chat surface, with
-   48px targets. The selected bubble itself becomes truly selectable
-   (the app root is user-select:none, which suppressed the native
-   selection handles in the WebView). */
-.text-select-bar {
+/* Stack v0.5.48 (B): Telegram-style floating select toolbar —
+   Copy / Quote / Select all, fixed-positioned from the selection
+   rect (JS clamps it into the visual viewport). Replaces the
+   0.5.47 Copy/Done bar. No entrance animation: it must track the
+   selection handles without lag or replay. */
+.text-select-toolbar {
   position: fixed;
-  left: 50%;
-  bottom: calc(env(safe-area-inset-bottom, 0px) + 96px);
-  transform: translateX(-50%);
   z-index: 200;
   display: flex;
-  align-items: center;
-  gap: 8px;
-  max-width: calc(100vw - 24px);
-  padding: 10px 12px;
+  align-items: stretch;
+  max-width: calc(100vw - 16px);
+  padding: 4px;
   background: #1f2937;
   color: #ffffff;
   border: 1px solid rgba(255, 255, 255, 0.18);
-  border-radius: 16px;
+  border-radius: 14px;
   box-shadow: 0 12px 36px rgba(15, 23, 42, 0.45);
 }
-.text-select-bar-label {
-  font-size: 13px;
-  font-weight: 650;
+.text-select-toolbar-btn {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 16px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
   color: #ffffff;
-  white-space: nowrap;
-  padding: 0 2px;
-}
-.text-select-bar-btn {
-  min-height: 48px;
-  min-width: 80px;
-  padding: 0 18px;
   font-size: 15px;
   font-weight: 650;
   white-space: nowrap;
+  cursor: pointer;
+}
+.text-select-toolbar-btn:active {
+  background: rgba(255, 255, 255, 0.14);
+}
+/* Stack v0.5.48 (B): clone text region is the ONLY interactive part
+   of the spotlight clone (second long-press target, then native
+   selection). The rest of the clone stays pointer-events:none so
+   taps pass to the overlay. Before selection starts the text is
+   not natively selectable (no premature ActionMode); while
+   selecting it is, with the native callout/handles. */
+.group-action-sheet-spotlight .group-msg-text,
+.direct-action-sheet-spotlight .group-msg-text {
+  pointer-events: auto;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-touch-callout: none;
+}
+.group-action-sheet-spotlight.is-selecting .group-msg-text,
+.direct-action-sheet-spotlight.is-selecting .group-msg-text {
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: default;
 }
 .group-msg.text-select-active .group-msg-text {
   user-select: text;
