@@ -284,6 +284,14 @@ type ModalMode =
       adaptersSnap?: SiteAdaptersSnapshot | null;
       adaptersJsonDraft: string;
       adaptersLoaded?: boolean;
+      /** Stack v0.5.46 (F): JSON baseline of all five tab drafts at
+       * open (adapters part refreshed when its snapshot loads / is
+       * saved) — drives dirty dots + the discard guard. */
+      baseline?: string;
+      confirmDiscard?: boolean;
+      skillEditorOpen?: boolean;
+      /** Tab the current error belongs to (inline, survives tab hops). */
+      errorTab?: "context" | "skills" | "roles" | "adapters" | "memory";
       error?: string;
       saving?: boolean;
     }
@@ -1111,7 +1119,7 @@ let heldSpotlightAppliedGeom: string | null = null;
 /** Stack v0.5.41 (S1): text-select mode — the user picked "Select text"
  * on one bubble and is choosing part of its text to copy. Null when
  * off. The floating bar (renderTextSelectBar) offers Copy / Done. */
-let textSelectMode: { msgId: string; groupId: string } | null = null;
+let textSelectMode: { msgId: string; groupId: string; selStart?: number; selEnd?: number } | null = null;
 /** Stack v0.5.41 (S1): msgId whose bubble text must be selected right
  * after the next render (the sheet-action dispatch closes the sheet
  * first, then render() rebuilds the DOM — the selection can only be
@@ -1153,7 +1161,13 @@ let directSpotlightAppliedGeom: string | null = null;
 let directMenuFallbackPoint: { x: number; y: number } | null = null;
 /** Stack v0.5.45 (B6-long-press): direct text-select mode, separate
  * from the group textSelectMode{groupId} for the same reason. */
-let directTextSelectMode: { msgId: string; chatKey: string } | null = null;
+let directTextSelectMode: { msgId: string; chatKey: string; selStart?: number; selEnd?: number } | null = null;
+/** Stack v0.5.46 (C): last non-empty selection while a select mode is
+ * active — tapping Copy can collapse the native selection before the
+ * click handler reads it, so Copy falls back to this, then to the
+ * whole bubble. Cleared when a mode starts/ends. */
+let lastTextSelectSelection = "";
+let textSelectTrackerBound = false;
 let pendingDirectTextSelectMsgId: string | null = null;
 let directSheetClickBound = false;
 let directTextSelectOutsideBound = false;
@@ -6422,6 +6436,8 @@ type PdfPreviewCache = {
   pages: Array<string | null>;
   rendering: Set<number>;
   failed: boolean;
+  /** Stack v0.5.46 (D): honest failure detail shown in the sheet. */
+  error: string;
   // pdfjs handles, kept opaque here; destroyed when replaced.
   docPromise: Promise<unknown> | null;
   destroy: (() => Promise<void>) | null;
@@ -6446,24 +6462,169 @@ function dropPdfPreviewCache(): void {
   if (old.destroy) void old.destroy().catch(() => {});
 }
 
+/** Stack v0.5.46 (D): pure — a rendered page must be a data: URL.
+ * ROOT CAUSE of the broken-icon sheet: pages were canvas.toBlob ->
+ * URL.createObjectURL (blob:) and the Tauri CSP img-src has no blob:
+ * (default-src 'self'; img-src 'self' data: asset: ...), so the
+ * WebView blocked every rendered page image and showed the broken
+ * icon + alt "Page 1". data: is allowed by that CSP. The CSP also
+ * gains worker-src 'self' blob: + img-src blob: as belt-and-braces,
+ * but the render path no longer depends on blob: at all.
+ * Node-tested verbatim. */
+function pdfPageImageUrlIsRenderable(url: string): boolean {
+  return url.startsWith("data:image/") && url.length > 64;
+}
+
+/** Stack v0.5.46 (D): pure — first attempt uses the real worker;
+ * any load failure/timeout retries once on the main-thread fake
+ * worker; a second failure is final. Node-tested verbatim. */
+function pdfLoadNextStep(attempt: number, ok: boolean): string {
+  if (ok) return "done";
+  return attempt < 1 ? "retry-main-thread" : "failed";
+}
+
+/** Stack v0.5.46 (D): pdfjs-dist v6 uses very new JS APIs
+ * (Uint8Array#toHex/toBase64, Map#getOrInsertComputed,
+ * Promise.withResolvers). An older Android WebView lacks some of
+ * them and pdfjs dies before rendering anything. Polyfill the
+ * missing ones on the main thread before importing pdfjs; the real
+ * worker cannot be polyfilled from here, which is exactly what the
+ * main-thread fake-worker retry below covers. */
+function installPdfJsPolyfills(): void {
+  const u8 = Uint8Array.prototype as unknown as Record<string, unknown>;
+  if (typeof u8.toHex !== "function") {
+    u8.toHex = function (this: Uint8Array): string {
+      let out = "";
+      for (const b of this) out += b.toString(16).padStart(2, "0");
+      return out;
+    };
+  }
+  if (typeof u8.toBase64 !== "function") {
+    u8.toBase64 = function (this: Uint8Array): string {
+      let bin = "";
+      for (let i = 0; i < this.length; i += 0x8000) {
+        bin += String.fromCharCode(...this.subarray(i, i + 0x8000));
+      }
+      return btoa(bin);
+    };
+  }
+  const u8ctor = Uint8Array as unknown as Record<string, unknown>;
+  if (typeof u8ctor.fromBase64 !== "function") {
+    u8ctor.fromBase64 = (text: string): Uint8Array => base64ToUint8Array(text);
+  }
+  if (typeof u8ctor.fromHex !== "function") {
+    u8ctor.fromHex = (text: string): Uint8Array => {
+      const clean = text.trim();
+      const out = new Uint8Array(Math.floor(clean.length / 2));
+      for (let i = 0; i < out.length; i += 1) {
+        out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+      }
+      return out;
+    };
+  }
+  const mapProto = Map.prototype as unknown as Record<string, unknown>;
+  if (typeof mapProto.getOrInsertComputed !== "function") {
+    mapProto.getOrInsertComputed = function (
+      this: Map<unknown, unknown>,
+      key: unknown,
+      compute: (key: unknown) => unknown
+    ): unknown {
+      if (!this.has(key)) this.set(key, compute(key));
+      return this.get(key);
+    };
+  }
+  const weakMapProto = WeakMap.prototype as unknown as Record<string, unknown>;
+  if (typeof weakMapProto.getOrInsertComputed !== "function") {
+    weakMapProto.getOrInsertComputed = function (
+      this: WeakMap<object, unknown>,
+      key: object,
+      compute: (key: object) => unknown
+    ): unknown {
+      if (!this.has(key)) this.set(key, compute(key));
+      return this.get(key);
+    };
+  }
+  const promiseCtor = Promise as unknown as Record<string, unknown>;
+  if (typeof promiseCtor.withResolvers !== "function") {
+    promiseCtor.withResolvers = <T,>(): {
+      promise: Promise<T>;
+      resolve: (value: T | PromiseLike<T>) => void;
+      reject: (reason?: unknown) => void;
+    } => {
+      let resolve!: (value: T | PromiseLike<T>) => void;
+      let reject!: (reason?: unknown) => void;
+      const promise = new Promise<T>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      return { promise, resolve, reject };
+    };
+  }
+}
+
 /** Load (once) the pdfjs document for the current preview. The worker
  * is a bundled local asset (?url) — never a CDN, works offline in the
- * Tauri WebView. Any failure marks the cache failed; the sheet then
- * falls back to file info + Open with instead of crashing. */
+ * Tauri WebView. Stack v0.5.46 (D): if the real worker cannot start
+ * (CSP worker-src, .mjs MIME, WebView quirk) or hangs, retry once
+ * with the worker module imported into the main thread — pdfjs then
+ * uses its fake worker (globalThis.pdfjsWorker). EVERY failure is
+ * logged to Diagnosis via logFeatureFailure("pdf-preview", ...) and
+ * the final failure is shown honestly in the sheet (Open with stays
+ * available); nothing fails silently. */
 function ensurePdfPreviewDoc(cache: PdfPreviewCache, bytesBase64: string): void {
   if (cache.docPromise || cache.failed) return;
   cache.docPromise = (async () => {
-    const [pdfjs, workerMod] = await Promise.all([
-      import("pdfjs-dist"),
-      import("pdfjs-dist/build/pdf.worker.min.mjs?url"),
-    ]);
-    if (!pdfWorkerConfigured) {
-      pdfjs.GlobalWorkerOptions.workerSrc = workerMod.default;
-      pdfWorkerConfigured = true;
+    installPdfJsPolyfills();
+    const pdfjs = await import("pdfjs-dist");
+    const bytes = base64ToUint8Array(bytesBase64);
+    const openDoc = async (mainThread: boolean): Promise<unknown> => {
+      if (mainThread) {
+        // Importing the worker bundle registers
+        // globalThis.pdfjsWorker.WorkerMessageHandler; pdfjs checks
+        // that first and runs its fake worker on this thread.
+        // @ts-ignore -- worker bundle has no type declarations.
+        await import("pdfjs-dist/build/pdf.worker.min.mjs");
+      } else if (!pdfWorkerConfigured) {
+        const workerMod = await import("pdfjs-dist/build/pdf.worker.min.mjs?url");
+        pdfjs.GlobalWorkerOptions.workerSrc = workerMod.default;
+        pdfWorkerConfigured = true;
+      }
+      // pdfjs transfers/detaches the buffer — hand each attempt a copy.
+      const loadingTask = pdfjs.getDocument({ data: bytes.slice() });
+      cache.destroy = () => loadingTask.destroy();
+      const pdf = await Promise.race([
+        loadingTask.promise,
+        new Promise<never>((_, reject) =>
+          window.setTimeout(
+            () => reject(new Error("pdf load timed out after 15s")),
+            15000
+          )
+        ),
+      ]);
+      return pdf;
+    };
+    let pdf: { numPages: number } | null = null;
+    let lastErr: unknown = null;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      try {
+        pdf = (await openDoc(attempt > 0)) as { numPages: number };
+        if (attempt > 0) {
+          logDiag("[feature:pdf-preview] recovered via main-thread fake worker");
+        }
+        break;
+      } catch (err) {
+        lastErr = err;
+        const step = pdfLoadNextStep(attempt, false);
+        logFeatureFailure(
+          "pdf-preview",
+          `load attempt ${attempt + 1} (${attempt > 0 ? "main-thread" : "worker"}) threw: ${String(err)}; next=${step}`
+        );
+        if (step === "failed") break;
+      }
     }
-    const loadingTask = pdfjs.getDocument({ data: base64ToUint8Array(bytesBase64) });
-    cache.destroy = () => loadingTask.destroy();
-    const pdf = await loadingTask.promise;
+    if (!pdf) {
+      throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+    }
     cache.pageCount = pdf.numPages;
     const shown = Math.min(pdf.numPages, FILE_PREVIEW_PDF_MAX_PAGES);
     if (cache.pages.length < shown) {
@@ -6472,7 +6633,8 @@ function ensurePdfPreviewDoc(cache: PdfPreviewCache, bytesBase64: string): void 
     return pdf;
   })().catch((err) => {
     cache.failed = true;
-    logFeatureFailure("file-preview-pdf", `load threw: ${String(err)}`);
+    cache.error = String(err);
+    logFeatureFailure("pdf-preview", `load failed: ${String(err)}`);
     if (filePreview && pdfPreviewCache === cache) render();
     return null;
   });
@@ -6503,16 +6665,15 @@ async function renderPdfPreviewPage(cache: PdfPreviewCache, pageNum: number): Pr
       canvas.width = Math.max(1, Math.round(viewport.width));
       canvas.height = Math.max(1, Math.round(viewport.height));
       await page.render({ canvas, viewport }).promise;
-      const url = await new Promise<string>((resolve) => {
-        canvas.toBlob(
-          (blob) => resolve(blob ? URL.createObjectURL(blob) : canvas.toDataURL("image/png")),
-          "image/png"
-        );
-      });
-      if (pdfPreviewCache !== cache) {
-        if (url.startsWith("blob:")) URL.revokeObjectURL(url);
-        return;
+      // Stack v0.5.46 (D): data: URL, never blob: (CSP img-src has no
+      // blob: — that was the broken-icon bug). JPEG keeps multi-page
+      // memory bounded; PNG fallback if JPEG encode is unavailable.
+      let url = canvas.toDataURL("image/jpeg", 0.85);
+      if (!pdfPageImageUrlIsRenderable(url)) url = canvas.toDataURL("image/png");
+      if (!pdfPageImageUrlIsRenderable(url)) {
+        throw new Error(`page ${pageNum} rendered to an empty image`);
       }
+      if (pdfPreviewCache !== cache) return;
       cache.pages[pageNum - 1] = url;
       // Swap the placeholder in place — a full render() would reset
       // the sheet scroll while the user is reading.
@@ -6523,6 +6684,17 @@ async function renderPdfPreviewPage(cache: PdfPreviewCache, pageNum: number): Pr
         const img = document.createElement("img");
         img.className = "file-preview-pdf-img";
         img.alt = t("Page {0}", String(pageNum));
+        img.addEventListener("error", () => {
+          logFeatureFailure(
+            "pdf-preview",
+            `page ${pageNum} image failed to display (src ${url.slice(0, 30)}...)`
+          );
+          if (!cache.pages.some((pg, i) => pg && i !== pageNum - 1)) {
+            cache.failed = true;
+            cache.error = `page ${pageNum} image failed to display`;
+            if (filePreview && pdfPreviewCache === cache) render();
+          }
+        });
         img.src = url;
         slot.replaceChildren(img);
       }
@@ -6530,9 +6702,10 @@ async function renderPdfPreviewPage(cache: PdfPreviewCache, pageNum: number): Pr
       page.cleanup();
     }
   } catch (err) {
-    logFeatureFailure("file-preview-pdf", `page ${pageNum} threw: ${String(err)}`);
+    logFeatureFailure("pdf-preview", `page ${pageNum} threw: ${String(err)}`);
     if (!cache.pages.some(Boolean)) {
       cache.failed = true;
+      cache.error = String(err);
       if (filePreview && pdfPreviewCache === cache) render();
     }
   } finally {
@@ -6624,6 +6797,7 @@ async function loadFilePreview(state: FilePreviewState): Promise<void> {
         pages: [],
         rendering: new Set(),
         failed: false,
+        error: "",
         docPromise: null,
         destroy: null,
       };
@@ -6847,7 +7021,7 @@ function renderFilePreview(): string {
       kind: result.kind,
       isText: result.isText,
       hasText: result.text !== null,
-      hasBytes: Boolean(result.bytesBase64) || Boolean(pdfPreviewCache && !pdfPreviewCache.failed),
+      hasBytes: Boolean(result.bytesBase64) || Boolean(pdfPreviewCache),
       tooLargeForBytes: result.tooLargeForBytes,
     });
     if (renderer === "text") {
@@ -6883,7 +7057,7 @@ function renderFilePreview(): string {
           : result.kind === "pdf" && result.tooLargeForBytes
             ? t("This PDF is too large to preview here. Open it with another app instead.")
             : result.kind === "pdf"
-              ? t("This PDF could not be previewed here. Open it with another app instead.")
+              ? `${t("This PDF could not be previewed here. Open it with another app instead.")}${pdfPreviewCache?.error ? ` (${pdfPreviewCache.error})` : ""}`
               : t("No preview for this file type. Open it with another app instead.");
       body = `<div class="file-preview-status">
         <span class="file-preview-status-icon">${ICON_FILE}</span>
@@ -7875,7 +8049,8 @@ async function setModal(next: ModalMode): Promise<void> {
       input.select();
     }
   } else if (next.kind === "group-knowledge") {
-    document.querySelector<HTMLTextAreaElement>("#modal-group-context-input")?.focus();
+    // Stack v0.5.46 (F): no auto-focus — on mobile that popped the
+    // keyboard over half the modal before the user picked a tab.
   } else if (next.kind === "settings") {
     document.querySelector<HTMLInputElement>("#modal-shortcut-input")?.focus();
   } else if (next.kind === "remove" || next.kind === "delete-group") {
@@ -8481,10 +8656,130 @@ function textSelectTargetEl(msgId: string): HTMLElement | null {
   );
 }
 
+/** Stack v0.5.46 (C): pure — does this click end text-select mode?
+ * ROOT CAUSE of the direct bug: the direct outside-click listener was
+ * registered AFTER the direct sheet-action listener, so the very tap
+ * on "Select text" first armed the mode (sheet handler) and then, in
+ * the same click dispatch, the outside handler saw the mode active
+ * with a target outside the bubble/bar and exited it at once (menu
+ * closed, nothing selected). The group pair was registered in the
+ * opposite order, so group select worked. Both outside handlers now
+ * ignore clicks that land on a sheet/menu (the arming click itself),
+ * and bindEvents registers outside-before-sheet for direct too.
+ * Node-tested verbatim. */
+function textSelectClickIsOutside(flags: { inBar: boolean; inBubble: boolean; inSheet: boolean }): boolean {
+  return !flags.inBar && !flags.inBubble && !flags.inSheet;
+}
+
+function textSelectClickFlags(target: HTMLElement | null, barId: string, msgId: string): { inBar: boolean; inBubble: boolean; inSheet: boolean } {
+  return {
+    inBar: Boolean(target?.closest?.(`#${barId}`)),
+    inBubble: Boolean(
+      target?.closest?.(`.group-msg[data-msg-id="${CSS.escape(msgId)}"]`)
+    ),
+    inSheet: Boolean(
+      target?.closest?.(
+        "[data-sheet-action], [data-direct-sheet-action], .group-action-menu, .direct-action-menu"
+      )
+    ),
+  };
+}
+
+/** Stack v0.5.46 (C): selection offsets (in textContent characters)
+ * inside one bubble, or null when the live selection is not inside
+ * it. Captured before render() rebuilds #app so a snapshot render
+ * does not destroy a narrowed selection. */
+function selectionOffsetsWithin(el: HTMLElement): { start: number; end: number } | null {
+  const sel = window.getSelection();
+  if (!sel || sel.rangeCount === 0) return null;
+  const range = sel.getRangeAt(0);
+  if (!el.contains(range.startContainer) || !el.contains(range.endContainer)) return null;
+  const pre = document.createRange();
+  pre.selectNodeContents(el);
+  pre.setEnd(range.startContainer, range.startOffset);
+  const start = pre.toString().length;
+  return { start, end: start + range.toString().length };
+}
+
+/** Stack v0.5.46 (C): re-apply captured offsets to a rebuilt bubble. */
+function applySelectionOffsets(el: HTMLElement, start: number, end: number): boolean {
+  const walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  let pos = 0;
+  let startNode: Text | null = null;
+  let startOff = 0;
+  let endNode: Text | null = null;
+  let endOff = 0;
+  let node = walker.nextNode() as Text | null;
+  while (node) {
+    const len = node.data.length;
+    if (!startNode && start <= pos + len) {
+      startNode = node;
+      startOff = Math.max(0, start - pos);
+    }
+    if (end <= pos + len) {
+      endNode = node;
+      endOff = Math.max(0, end - pos);
+      break;
+    }
+    pos += len;
+    node = walker.nextNode() as Text | null;
+  }
+  if (!startNode || !endNode) return false;
+  const sel = window.getSelection();
+  if (!sel) return false;
+  const range = document.createRange();
+  range.setStart(startNode, startOff);
+  range.setEnd(endNode, endOff);
+  sel.removeAllRanges();
+  sel.addRange(range);
+  return true;
+}
+
+/** Stack v0.5.46 (C): called at the top of render(), before #app is
+ * rebuilt — remember where the selection sits in each active mode. */
+function captureTextSelectSelections(): void {
+  for (const mode of [textSelectMode, directTextSelectMode]) {
+    if (!mode) continue;
+    const el = textSelectTargetEl(mode.msgId);
+    if (!el) continue;
+    const off = selectionOffsetsWithin(el);
+    if (off && off.end > off.start) {
+      mode.selStart = off.start;
+      mode.selEnd = off.end;
+    }
+  }
+}
+
+/** Stack v0.5.46 (C): after a rebuild, restore the selection only
+ * when it was destroyed by the rebuild (anchor no longer inside the
+ * bubble). A selection the user collapsed inside the bubble is left
+ * alone. */
+function restoreTextSelectSelection(mode: { msgId: string; selStart?: number; selEnd?: number }): void {
+  if (mode.selStart === undefined || mode.selEnd === undefined) return;
+  if (mode.selEnd <= mode.selStart) return;
+  const el = textSelectTargetEl(mode.msgId);
+  if (!el) return;
+  if (selectionOffsetsWithin(el)) return;
+  applySelectionOffsets(el, mode.selStart, mode.selEnd);
+}
+
+/** Stack v0.5.46 (C): track the last non-empty selection while a
+ * select mode is active (Copy-button tap may collapse it first). */
+function bindTextSelectTrackerOnce(): void {
+  if (textSelectTrackerBound) return;
+  textSelectTrackerBound = true;
+  document.addEventListener("selectionchange", () => {
+    if (!textSelectMode && !directTextSelectMode) return;
+    const text = window.getSelection()?.toString() ?? "";
+    if (text.trim()) lastTextSelectSelection = text;
+  });
+}
+
 /** Stack v0.5.41 (S1): leave text-select mode and drop any selection. */
 function exitTextSelectMode(): void {
   const sel = window.getSelection();
   if (sel) sel.removeAllRanges();
+  lastTextSelectSelection = "";
   textSelectMode = null;
   pendingTextSelectMsgId = null;
 }
@@ -8507,7 +8802,8 @@ function syncTextSelectMode(state: ManagerSnapshot): boolean {
     pendingTextSelectMsgId = null;
     const el = textSelectTargetEl(msgId);
     if (el && state.activeGroupId) {
-      textSelectMode = { msgId, groupId: state.activeGroupId };
+      textSelectMode = { msgId, groupId: state.activeGroupId, selStart: 0, selEnd: el.textContent?.length ?? 0 };
+      lastTextSelectSelection = el.textContent ?? "";
       const sel = window.getSelection();
       if (sel) {
         sel.removeAllRanges();
@@ -8533,6 +8829,7 @@ function syncTextSelectMode(state: ManagerSnapshot): boolean {
     exitTextSelectMode();
     return true;
   }
+  restoreTextSelectSelection(textSelectMode);
   return false;
 }
 
@@ -8660,8 +8957,7 @@ function bindTextSelectOutsideOnce(): void {
   document.addEventListener("click", (e) => {
     if (!textSelectMode) return;
     const target = e.target as HTMLElement | null;
-    if (target?.closest?.("#text-select-bar")) return;
-    if (target?.closest?.(`.group-msg[data-msg-id="${CSS.escape(textSelectMode.msgId)}"]`)) return;
+    if (!textSelectClickIsOutside(textSelectClickFlags(target, "text-select-bar", textSelectMode.msgId))) return;
     exitTextSelectMode();
     render();
   });
@@ -8682,8 +8978,9 @@ function renderTextSelectBar(): string {
   if (snapshot && textSelectMode.groupId !== snapshot.activeGroupId) return "";
   return `
     <div id="text-select-bar" class="text-select-bar" role="toolbar" aria-label="${tHtml("选择文本")}">
-      <button class="mini-btn primary-text" id="text-select-copy-btn" type="button">${tHtml("复制")}</button>
-      <button class="mini-btn" id="text-select-done-btn" type="button">${tHtml("完成")}</button>
+      <span class="text-select-bar-label">${tHtml("选择文本")}</span>
+      <button class="btn primary text-select-bar-btn" id="text-select-copy-btn" type="button">${tHtml("复制")}</button>
+      <button class="btn text-select-bar-btn" id="text-select-done-btn" type="button">${tHtml("完成")}</button>
     </div>`;
 }
 
@@ -8777,6 +9074,7 @@ function bindDirectSheetActionClickOnce(): void {
 function exitDirectTextSelectMode(): void {
   const sel = window.getSelection();
   if (sel) sel.removeAllRanges();
+  lastTextSelectSelection = "";
   directTextSelectMode = null;
   pendingDirectTextSelectMsgId = null;
 }
@@ -8790,6 +9088,9 @@ function syncDirectTextSelectMode(): boolean {
     pendingDirectTextSelectMsgId = null;
     const el = textSelectTargetEl(msgId);
     if (el) {
+      directTextSelectMode.selStart = 0;
+      directTextSelectMode.selEnd = el.textContent?.length ?? 0;
+      lastTextSelectSelection = el.textContent ?? "";
       const sel = window.getSelection();
       if (sel) {
         sel.removeAllRanges();
@@ -8802,9 +9103,11 @@ function syncDirectTextSelectMode(): boolean {
   }
   if (!directTextSelectMode) return false;
   if (!textSelectTargetEl(directTextSelectMode.msgId)) {
+    logDiag(`[direct-sheet] text-select target null msgId=${directTextSelectMode.msgId}`);
     exitDirectTextSelectMode();
     return true;
   }
+  restoreTextSelectSelection(directTextSelectMode);
   return false;
 }
 
@@ -8814,8 +9117,7 @@ function bindDirectTextSelectOutsideOnce(): void {
   document.addEventListener("click", (e) => {
     if (!directTextSelectMode) return;
     const target = e.target as HTMLElement | null;
-    if (target?.closest?.("#direct-text-select-bar")) return;
-    if (target?.closest?.(`.group-msg[data-msg-id="${CSS.escape(directTextSelectMode.msgId)}"]`)) return;
+    if (!textSelectClickIsOutside(textSelectClickFlags(target, "direct-text-select-bar", directTextSelectMode.msgId))) return;
     exitDirectTextSelectMode();
     render();
   });
@@ -8831,8 +9133,9 @@ function renderDirectTextSelectBar(): string {
   if (!directTextSelectMode) return "";
   return `
     <div id="direct-text-select-bar" class="text-select-bar" role="toolbar" aria-label="${tHtml("选择文本")}">
-      <button class="mini-btn primary-text" id="direct-text-select-copy-btn" type="button">${tHtml("复制")}</button>
-      <button class="mini-btn" id="direct-text-select-done-btn" type="button">${tHtml("完成")}</button>
+      <span class="text-select-bar-label">${tHtml("选择文本")}</span>
+      <button class="btn primary text-select-bar-btn" id="direct-text-select-copy-btn" type="button">${tHtml("复制")}</button>
+      <button class="btn text-select-bar-btn" id="direct-text-select-done-btn" type="button">${tHtml("完成")}</button>
     </div>`;
 }
 
@@ -9557,7 +9860,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${cookieInfo ? `<div class="cookie-detail-box ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.detailText)}</span></div>` : ""}
           <div class="cookie-import-section">
             <label class="modal-desc" for="modal-cookie-import-input">${creating ? t("导入 Cookie（可选，支持从 Chrome 等浏览器登录后粘贴）") : t("导入 Cookie（支持从 Chrome 等浏览器登录后粘贴）")}</label>
-            <textarea id="modal-cookie-import-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml("粘贴 Cookie 请求头（a=1; b=2）、Netscape cookies.txt 或浏览器导出的 JSON 数组...")}" ${saving ? "disabled" : ""}>${escapeHtml(modal.cookieDraft ?? "")}</textarea>
+          placeholder="${escapeHtml(t("Optional: JSON array of full site-rule overrides. Include every field you want to keep — an override replaces the whole built-in rule."))}"
             ${creating ? `
               <div class="modal-hint">${tHtml("留空则创建后手动登录；粘贴 Cookie 后点击「创建并打开」将直接导入并登录。")}</div>
             ` : `
@@ -9756,7 +10059,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     let tabBody = "";
     if (kModal.tab === "context") {
       tabBody = `
-        <div class="modal-desc">${tHtml("所有被 @ 唤醒的成员在首次进入或配置变更后自动增量同步此上下文，API / CLI 成员每轮自动携带。")}</div>
+        <div class="modal-desc">${escapeHtml(t("Background notes for this group. API/CLI and web members receive up to the first 3,000 characters; Muse side chats receive up to 500 characters in the first message only, and later edits are announced without the new text."))}</div>
         <textarea
           id="modal-group-context-input"
           class="modal-textarea"
@@ -9765,11 +10068,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           placeholder="${tHtml("例如：项目采用 Tauri + Rust + TypeScript；核心约束是低内存；当前正在排查…")}"
           ${saving ? "disabled" : ""}
         >${escapeHtml(kModal.contextDraft)}</textarea>
-        <div class="modal-hint"><span id="modal-group-context-count">${kModal.contextDraft.length}</span>${tHtml("/8000 字符 · 也可点消息「沉淀上下文」或顶部「沉淀本轮结论」")}</div>
+        <div class="modal-hint"><span id="modal-group-context-count">${kModal.contextDraft.length}</span>${escapeHtml(t("/8000 characters stored · only the first 3,000 are sent (500 to Muse side chats)"))}</div>
       `;
     } else if (kModal.tab === "memory") {
       tabBody = `
-        <div class="modal-desc">${tHtml("群记忆会一直跟着这个群聊：成员在以后的会话里都会参考它。每次聊完一轮，结论要点会自动记进来，也可以手动写。")}</div>
+        <div class="modal-desc">${escapeHtml(t("Long-term notes for this group. API/CLI and web members receive up to 2,000 characters; Muse side chats do not receive this memory yet. Conclusions can also be captured automatically after each round."))}</div>
         <textarea
           id="modal-group-memory-input"
           class="modal-textarea"
@@ -9778,7 +10081,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           placeholder="${tHtml("例如：已决定用 Tauri 做客户端；用户喜欢简洁风格；价格上限 500 元…")}"
           ${saving ? "disabled" : ""}
         >${escapeHtml(kModal.memoryDraft)}</textarea>
-        <div class="modal-hint"><span id="modal-group-memory-count">${kModal.memoryDraft.length}</span>${tHtml("/4000 字符")}</div>
+        <div class="modal-hint"><span id="modal-group-memory-count">${kModal.memoryDraft.length}</span>${escapeHtml(t("/4000 characters stored · up to 2,000 are sent"))}</div>
         <label class="setting-row" for="modal-group-auto-memory-checkbox">
           <span class="setting-label">${tHtml("每轮结束后自动记录结论要点")}</span>
           <input id="modal-group-auto-memory-checkbox" class="setting-checkbox" type="checkbox" ${kModal.autoMemory ? "checked" : ""} ${saving ? "disabled" : ""} />
@@ -9817,22 +10120,25 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               )
               .join("");
 
+      const editorOpen = Boolean(kModal.skillEditorOpen || kModal.editingSkillId);
       tabBody = `
+        <div class="modal-desc">${escapeHtml(t("Work instructions for all members. Only enabled skills are sent, up to 4,000 characters in total; Muse side chats receive them in the first message only."))}</div>
         <div class="skill-presets-row">
           <span class="skill-presets-label">${tHtml("预设：")}</span>
           ${presetsHtml}
         </div>
         <div class="skills-list">${skillsHtml}</div>
+        ${editorOpen ? `
         <div class="skill-editor-box">
           <div class="skill-editor-title">${kModal.editingSkillId ? t("编辑共享技能") : t("添加自定义技能")}</div>
-          <input id="modal-skill-name-input" class="modal-input" maxlength="48" placeholder="${tHtml("技能名称（如：代码审查规范）")}" value="${escapeHtml(kModal.skillNameDraft)}" ${saving ? "disabled" : ""} />
+          <input id="modal-skill-name-input" class="modal-input" maxlength="40" placeholder="${tHtml("技能名称（如：代码审查规范）")}" value="${escapeHtml(kModal.skillNameDraft)}" ${saving ? "disabled" : ""} />
           <input id="modal-skill-desc-input" class="modal-input" maxlength="120" placeholder="${tHtml("简短说明（选填）")}" value="${escapeHtml(kModal.skillDescDraft)}" ${saving ? "disabled" : ""} />
           <textarea id="modal-skill-content-input" class="modal-textarea" rows="3" maxlength="2000" placeholder="${tHtml("输入注入给各 AI 成员的技能指令原文…")}" ${saving ? "disabled" : ""}>${escapeHtml(kModal.skillContentDraft)}</textarea>
           <div class="skill-editor-actions">
             ${kModal.editingSkillId ? `<button id="modal-skill-cancel-edit-btn" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消编辑")}</button>` : ""}
             <button id="modal-skill-save-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>${kModal.editingSkillId ? t("更新技能") : t("+ 添加技能")}</button>
           </div>
-        </div>
+        </div>` : `<button id="modal-skill-editor-open-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${escapeHtml(t("+ Add a custom skill"))}</button>`}
       `;
     } else if (kModal.tab === "roles") {
       const roleRowsHtml = latestGroup.members
@@ -9909,7 +10215,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         .join("");
 
       tabBody = `
-        <div class="modal-desc">${tHtml("配置各成员专属分工指令，并可查看/重置网页成员绑定的群聊独立会话 URL。")}</div>
+        <div class="modal-desc">${escapeHtml(t("A short role for each member. Roles are sent like skills (Muse side chats: first message only). Resetting a session makes the next turn start a fresh side chat."))}</div>
         <div class="role-list">${roleRowsHtml || `<div class="group-picker-empty">${tHtml("暂无成员")}</div>`}</div>
       `;
     } else {
@@ -9917,11 +10223,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       const chipsHtml = (snap?.adapters ?? [])
         .map(
           (a) =>
-            `<span class="adapter-chip" title="${escapeHtml(a.hostPatterns.join(", "))}">${escapeHtml(a.name)} (${escapeHtml(a.id)})</span>`
+            `<span class="adapter-chip"><span class="adapter-chip-name">${escapeHtml(a.name)} (${escapeHtml(a.id)})</span><span class="adapter-chip-hosts">${escapeHtml(a.hostPatterns.join(", "))}</span></span>`
         )
         .join("");
       tabBody = `
-        <div class="modal-desc">${tHtml("声明式网站适配器（内置 Muse / Hark 规则，可按需热覆盖选择器）与 Fetch/SSE 只读挂钩协同工作。")}</div>
+        <div class="modal-desc">${escapeHtml(t("Site rules apply to ALL groups, not just this one, and only affect web members. Warning: an override with the same id replaces the whole built-in rule — fields you leave out become empty."))}</div>
         <div class="adapter-chip-row">${chipsHtml || `<span class="modal-hint">${tHtml("正在读取规则…")}</span>`}</div>
         <div class="modal-hint">${tHtml("覆盖规则文件（保存即热生效，无需重编译）：")}<code>${escapeHtml(snap?.overridePath ?? "site_adapters.json")}</code></div>
         <textarea
@@ -9937,24 +10243,38 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       `;
     }
 
-    const confirmLabel =
-      kModal.tab === "adapters"
-        ? saving ? t("保存中...") : t("保存并热生效")
-        : saving ? t("保存中...") : t("保存配置");
+    // Stack v0.5.46 (F): one Save for all five tabs (site rules used
+    // to save alone and silently drop the other drafts). Short tab
+    // labels + horizontal scroll safeguard + dirty dot per tab.
+    const dirtyTabs = knowledgeModalDirtyTabs(kModal);
+    const tabBtn = (tab: string, label: string) =>
+      `<button class="knowledge-tab ${kModal.tab === tab ? "active" : ""}" data-knowledge-tab="${tab}" type="button" ${saving ? "disabled" : ""}><span>${escapeHtml(label)}</span>${dirtyTabs.includes(tab) ? `<span class="knowledge-tab-dot" aria-hidden="true"></span>` : ""}</button>`;
+    const confirmLabel = saving ? t("保存中...") : t("保存配置");
+    const errorHere = kModal.error && (!kModal.errorTab || kModal.errorTab === kModal.tab);
 
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card group-knowledge-modal-card">
           <div class="modal-title">${tHtml("共享上下文 & 技能 · {0}", escapeHtml(latestGroup.name))}</div>
           <div class="knowledge-tabs">
-            <button class="knowledge-tab ${kModal.tab === "context" ? "active" : ""}" data-knowledge-tab="context" type="button" ${saving ? "disabled" : ""}>${tHtml("共享上下文")}</button>
-            <button class="knowledge-tab ${kModal.tab === "memory" ? "active" : ""}" data-knowledge-tab="memory" type="button" ${saving ? "disabled" : ""}>${tHtml("群记忆{0}", kModal.memoryDraft.trim() ? " •" : "")}</button>
-            <button class="knowledge-tab ${kModal.tab === "skills" ? "active" : ""}" data-knowledge-tab="skills" type="button" ${saving ? "disabled" : ""}>${tHtml("共享技能 ({0})", enabledCount)}</button>
-            <button class="knowledge-tab ${kModal.tab === "roles" ? "active" : ""}" data-knowledge-tab="roles" type="button" ${saving ? "disabled" : ""}>${tHtml("分工 &amp; 会话")}</button>
-            <button class="knowledge-tab ${kModal.tab === "adapters" ? "active" : ""}" data-knowledge-tab="adapters" type="button" ${saving ? "disabled" : ""}>${tHtml("站点规则{0}", kModal.adaptersSnap?.hasOverrides ? " *" : "")}</button>
+            ${tabBtn("context", t("Context"))}
+            ${tabBtn("memory", t("Memory"))}
+            ${tabBtn("skills", `${t("Skills")} (${enabledCount})`)}
+            ${tabBtn("roles", t("Roles"))}
+            ${tabBtn("adapters", t("Sites"))}
           </div>
           ${tabBody}
-          ${kModal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(kModal.error)}</div>` : ""}
+          ${errorHere ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(kModal.error ?? "")}</div>` : ""}
+          ${
+            kModal.confirmDiscard
+              ? `<div id="knowledge-discard-confirm" class="ext-confirm-bar" role="alertdialog">
+                   <span>${escapeHtml(t("Discard unsaved changes?"))}</span>
+                   <button id="knowledge-discard-keep-btn" class="btn" type="button">${escapeHtml(t("Keep editing"))}</button>
+                   <button id="knowledge-discard-yes-btn" class="btn danger" type="button">${escapeHtml(t("Discard"))}</button>
+                 </div>`
+              : ""
+          }
+          <div class="modal-hint">${escapeHtml(t("Save settings saves all five tabs together."))}</div>
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
             <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${confirmLabel}</button>
@@ -13408,6 +13728,105 @@ function renderNextSummarizerLine(group: GroupChatRecord, state: ManagerSnapshot
   return `<div class="wx-drawer-next-summarizer">${escapeHtml(t("下一个总结人：{0}", alias))}</div>`;
 }
 
+/** Stack v0.5.46 (F): normalized snapshot of the five knowledge-tab
+ * drafts. Roles are normalized the way Save sends them (trimmed,
+ * empty dropped) so typing then erasing a role is not "dirty". */
+function knowledgeDraftSnapshot(d: {
+  contextDraft: string;
+  memoryDraft: string;
+  autoMemory: boolean;
+  skillsDraft: GroupSharedSkill[];
+  rolesDraft: GroupMemberRole[];
+  skillNameDraft: string;
+  skillDescDraft: string;
+  skillContentDraft: string;
+  editingSkillId: string | null;
+  adaptersJsonDraft: string;
+}): string {
+  return JSON.stringify({
+    context: d.contextDraft,
+    memory: d.memoryDraft,
+    autoMemory: d.autoMemory,
+    skills: d.skillsDraft.map((sk) => [sk.id, sk.name, sk.description, sk.content, sk.enabled]),
+    // Opening the editor on an existing skill without changing it is
+    // not dirty: normalize that exact state back to the empty editor.
+    skillEditor:
+      d.editingSkillId &&
+      d.skillsDraft.some(
+        (sk) =>
+          sk.id === d.editingSkillId &&
+          sk.name === d.skillNameDraft &&
+          sk.description === d.skillDescDraft &&
+          sk.content === d.skillContentDraft
+      )
+        ? ["", "", "", ""]
+        : [d.editingSkillId ?? "", d.skillNameDraft, d.skillDescDraft, d.skillContentDraft],
+    roles: d.rolesDraft
+      .map((r) => [r.member.providerId, r.member.uuid, r.role.trim(), r.cueAgentUid ?? ""])
+      .filter((r) => r[2] || r[3]),
+    adapters: d.adaptersJsonDraft,
+  });
+}
+
+/** Stack v0.5.46 (F): pure — which tabs differ from the baseline.
+ * The skill editor draft counts as the skills tab. Node-tested. */
+function knowledgeDirtyTabs(baseline: string, current: string): string[] {
+  if (!baseline) return [];
+  let b: Record<string, unknown>;
+  let c: Record<string, unknown>;
+  try {
+    b = JSON.parse(baseline) as Record<string, unknown>;
+    c = JSON.parse(current) as Record<string, unknown>;
+  } catch {
+    return [];
+  }
+  const tabs: string[] = [];
+  if (b.context !== c.context) tabs.push("context");
+  if (b.memory !== c.memory || b.autoMemory !== c.autoMemory) tabs.push("memory");
+  if (JSON.stringify(b.skills) !== JSON.stringify(c.skills) || JSON.stringify(b.skillEditor) !== JSON.stringify(c.skillEditor)) tabs.push("skills");
+  if (JSON.stringify(b.roles) !== JSON.stringify(c.roles)) tabs.push("roles");
+  if (b.adapters !== c.adapters) tabs.push("adapters");
+  return tabs;
+}
+
+/** Stack v0.5.46 (F): pure — baseline with one part replaced (the
+ * adapters snapshot arrives after open; saving adapters mid-modal
+ * must not mark the other tabs clean, or vice versa). Node-tested. */
+function knowledgeBaselineWith(baseline: string, key: string, value: unknown): string {
+  let obj: Record<string, unknown> = {};
+  try {
+    obj = JSON.parse(baseline || "{}") as Record<string, unknown>;
+  } catch {
+    obj = {};
+  }
+  obj[key] = value;
+  return JSON.stringify(obj);
+}
+
+type KnowledgeModal = Extract<ModalMode, { kind: "group-knowledge" }>;
+
+function knowledgeModalDirtyTabs(kModal: KnowledgeModal): string[] {
+  return knowledgeDirtyTabs(kModal.baseline ?? "", knowledgeDraftSnapshot(kModal));
+}
+
+/** Stack v0.5.46 (F): discard guard for the knowledge modal — same
+ * pattern as the API/CLI form (0.5.43): clean closes at once, dirty
+ * shows the in-modal confirm bar first. Returns true when handled. */
+function closeModalWithKnowledgeGuard(): boolean {
+  if (modal.kind !== "group-knowledge") return false;
+  if (modal.saving) return true;
+  if (knowledgeModalDirtyTabs(modal).length === 0) {
+    void setModal({ kind: "none" });
+    return true;
+  }
+  modal.confirmDiscard = true;
+  render();
+  document
+    .querySelector("#knowledge-discard-confirm")
+    ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  return true;
+}
+
 async function openGroupKnowledgeModal(
   group: GroupChatRecord,
   tab: "context" | "skills" | "roles" | "adapters" | "memory" = "context"
@@ -13432,6 +13851,24 @@ async function openGroupKnowledgeModal(
     adaptersSnap: null,
     adaptersJsonDraft: "",
     adaptersLoaded: false,
+    baseline: knowledgeDraftSnapshot({
+      contextDraft: group.sharedContext ?? "",
+      memoryDraft: group.memory ?? "",
+      autoMemory: group.autoMemory ?? true,
+      skillsDraft: (group.sharedSkills ?? []).map((s) => ({ ...s })),
+      rolesDraft: (group.memberRoles ?? []).map((r) => ({
+        member: { ...r.member },
+        role: r.role,
+        cueAgentUid: r.cueAgentUid ?? null,
+      })),
+      skillNameDraft: "",
+      skillDescDraft: "",
+      skillContentDraft: "",
+      editingSkillId: null,
+      adaptersJsonDraft: "",
+    }),
+    confirmDiscard: false,
+    skillEditorOpen: false,
   });
 }
 
@@ -15661,6 +16098,9 @@ function render(): void {
     logDiag(`[muse-sheet-action] render while sheet open msgId=${groupActionSheet.msgId} t=${Date.now()}`);
   }
   saveChatMessageScrollPositions();
+  // Stack v0.5.46 (C): remember the text selection before the rebuild
+  // destroys its DOM node (restored in sync*TextSelectMode).
+  captureTextSelectSelections();
   // Stack v0.5.46 (motion): gate every floating surface's entrance on
   // its closed -> open transition (toast identity change included)
   // and cancel exits whose surface was forced closed/replaced.
@@ -15939,8 +16379,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   bindSheetActionClickOnce();
   // Stack v0.5.45 (B6-long-press): direct sheet/select listeners
   // (once) + direct text-select activation for this render.
-  bindDirectSheetActionClickOnce();
+  // Stack v0.5.46 (C): outside BEFORE sheet (same order as group) —
+  // the reverse order let the arming tap kill the mode it just set.
   bindDirectTextSelectOutsideOnce();
+  bindDirectSheetActionClickOnce();
+  bindTextSelectTrackerOnce();
   if (syncDirectTextSelectMode()) {
     window.setTimeout(() => {
       if (!directTextSelectMode) render();
@@ -17769,13 +18212,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const mode = directTextSelectMode;
     if (!mode) return;
     const selected = window.getSelection()?.toString() ?? "";
-    let text = selected;
+    let text = selected.trim() ? selected : lastTextSelectSelection;
     if (!text.trim()) {
       const msg = findDirectMessage(mode.chatKey, mode.msgId);
       text = msg ? directMsgDisplayText(msg) : "";
     }
     exitDirectTextSelectMode();
-    if (text) await copyTextWithFlash(text, null);
+    if (text) {
+      await copyTextWithFlash(text, null);
+      setSnapshotNotice(t("已复制"));
+      return;
+    }
     render();
   });
   document.querySelector("#direct-text-select-done-btn")?.addEventListener("click", () => {
@@ -17824,13 +18271,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const mode = textSelectMode;
     if (!mode) return;
     const selected = window.getSelection()?.toString() ?? "";
-    let text = selected;
+    let text = selected.trim() ? selected : lastTextSelectSelection;
     if (!text.trim()) {
       const g = state.groupChats.find((gg) => gg.id === mode.groupId);
       text = g?.messages.find((m) => m.id === mode.msgId)?.content ?? "";
     }
     exitTextSelectMode();
-    if (text) await copyTextWithFlash(text, null);
+    if (text) {
+      await copyTextWithFlash(text, null);
+      setSnapshotNotice(t("已复制"));
+      return;
+    }
     render();
   });
   document.querySelector("#text-select-done-btn")?.addEventListener("click", () => {
@@ -18089,6 +18540,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       },
       { passive: true }
     );
+    // Stack v0.5.46 (D): a rendered page image that still fails to
+    // display is logged, never a silent broken icon.
+    fpBodyEl
+      .querySelectorAll<HTMLImageElement>(".file-preview-pdf-img")
+      .forEach((img) => {
+        img.addEventListener("error", () => {
+          logFeatureFailure(
+            "pdf-preview",
+            `page image failed to display (src ${(img.getAttribute("src") ?? "").slice(0, 30)}...)`
+          );
+        });
+      });
     // Lazy PDF pages: render a page when it nears the viewport.
     const cache = pdfPreviewCache;
     if (cache && !cache.failed && cache.pages.length > 0) {
@@ -23194,7 +23657,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         | undefined;
       if (nextTab && modal.tab !== nextTab) {
         modal.tab = nextTab;
-        modal.error = undefined;
+        // Stack v0.5.46 (F): the error stays on its own tab instead
+        // of vanishing on a tab hop.
         render();
         if (nextTab === "adapters" && !modal.adaptersLoaded) {
           const currentModal = modal;
@@ -23204,11 +23668,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
               currentModal.adaptersSnap = snap;
               currentModal.adaptersJsonDraft = snap.overrideJson ?? "";
               currentModal.adaptersLoaded = true;
+              currentModal.baseline = knowledgeBaselineWith(
+                currentModal.baseline ?? "",
+                "adapters",
+                currentModal.adaptersJsonDraft
+              );
               render();
             }
           } catch (err) {
             if (modal === currentModal) {
               currentModal.error = String(err);
+              currentModal.errorTab = "adapters";
               currentModal.adaptersLoaded = true;
               render();
             }
@@ -23301,6 +23771,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const target = modal.skillsDraft.find((s) => s.id === sid);
       if (!target) return;
       modal.editingSkillId = target.id;
+      modal.skillEditorOpen = true;
       modal.skillNameDraft = target.name;
       modal.skillDescDraft = target.description;
       modal.skillContentDraft = target.content;
@@ -23342,14 +23813,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
+  document.querySelector("#modal-skill-editor-open-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "group-knowledge" || modal.saving) return;
+    modal.skillEditorOpen = true;
+    render();
+  });
   document.querySelector("#modal-skill-save-btn")?.addEventListener("click", () => {
     if (modal.kind !== "group-knowledge" || modal.saving) return;
-    commitKnowledgeSkillDraft(modal);
+    if (commitKnowledgeSkillDraft(modal)) modal.skillEditorOpen = false;
+    else modal.errorTab = "skills";
     render();
   });
 
   document.querySelector("#modal-skill-cancel-edit-btn")?.addEventListener("click", () => {
     if (modal.kind !== "group-knowledge" || modal.saving) return;
+    modal.skillEditorOpen = false;
     modal.editingSkillId = null;
     modal.skillNameDraft = "";
     modal.skillDescDraft = "";
@@ -23438,15 +23916,33 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (modal === currentModal) {
         currentModal.adaptersSnap = snap;
         currentModal.adaptersJsonDraft = snap.overrideJson ?? "";
+        currentModal.baseline = knowledgeBaselineWith(
+          currentModal.baseline ?? "",
+          "adapters",
+          currentModal.adaptersJsonDraft
+        );
       }
     } catch (err) {
       if (modal === currentModal) {
         currentModal.error = String(err);
+        currentModal.errorTab = "adapters";
       }
     } finally {
       currentModal.saving = false;
       render();
     }
+  });
+
+  // Stack v0.5.46 (F): knowledge discard-confirm bar actions.
+  document.querySelector("#knowledge-discard-keep-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "group-knowledge") return;
+    modal.confirmDiscard = false;
+    render();
+  });
+  document.querySelector("#knowledge-discard-yes-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "group-knowledge") return;
+    modal.confirmDiscard = false;
+    await setModal({ kind: "none" });
   });
 
   // Stack v0.5.43 (B5/B7): shared ext form handlers — same bindings
@@ -23876,6 +24372,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
     // Stack v0.5.43 (B7): Done on a dirty ext form asks first.
     if (modal.kind === "external-agents" && closeModalWithExtGuard()) return;
+    // Stack v0.5.46 (F): Cancel on a dirty knowledge modal asks first.
+    if (modal.kind === "group-knowledge" && closeModalWithKnowledgeGuard()) return;
     await setModal({ kind: "none" });
   });
 
@@ -24029,46 +24527,56 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     } else if (currentModal.kind === "group-knowledge") {
       if (currentModal.saving) return;
-      if (currentModal.tab === "adapters") {
-        currentModal.saving = true;
-        currentModal.error = undefined;
-        render();
-        let saved = false;
-        try {
-          const snap = await invoke<SiteAdaptersSnapshot>("save_site_adapter_overrides", {
-            rawJson: currentModal.adaptersJsonDraft,
-          });
-          if (modal === currentModal) {
-            currentModal.adaptersSnap = snap;
-            currentModal.adaptersJsonDraft = snap.overrideJson ?? "";
-            saved = true;
-          }
-        } catch (err) {
-          if (modal === currentModal) {
-            currentModal.error = String(err);
-          }
-        } finally {
-          currentModal.saving = false;
-          if (modal === currentModal && !saved) {
-            render();
-          }
-        }
-        if (saved && modal === currentModal) {
-          await setModal({ kind: "none" });
-        }
-        return;
-      }
+      // Stack v0.5.46 (F): ONE Save stores all five tabs. Site rules
+      // are written only when their draft actually changed (an
+      // untouched/never-loaded tab must not rewrite — or, when empty,
+      // reset — the global override file), and they go first: if that
+      // fails the modal stays open with every draft intact and the
+      // error on the Sites tab. Knowledge then saves as before; if
+      // that fails after site rules succeeded, the adapters baseline
+      // moves so the retry does not rewrite them.
       if (currentModal.skillNameDraft.trim() || currentModal.skillContentDraft.trim()) {
         if (!commitKnowledgeSkillDraft(currentModal)) {
+          currentModal.errorTab = "skills";
+          currentModal.tab = "skills";
+          currentModal.skillEditorOpen = true;
           render();
           return;
         }
+        currentModal.skillEditorOpen = false;
       }
       currentModal.saving = true;
       currentModal.error = undefined;
+      currentModal.errorTab = undefined;
       render();
       let saved = false;
       try {
+        const adaptersDirty =
+          Boolean(currentModal.adaptersLoaded) &&
+          knowledgeModalDirtyTabs(currentModal).includes("adapters");
+        if (adaptersDirty) {
+          try {
+            const snap = await invoke<SiteAdaptersSnapshot>("save_site_adapter_overrides", {
+              rawJson: currentModal.adaptersJsonDraft,
+            });
+            if (modal === currentModal) {
+              currentModal.adaptersSnap = snap;
+              currentModal.adaptersJsonDraft = snap.overrideJson ?? "";
+              currentModal.baseline = knowledgeBaselineWith(
+                currentModal.baseline ?? "",
+                "adapters",
+                currentModal.adaptersJsonDraft
+              );
+            }
+          } catch (err) {
+            if (modal === currentModal) {
+              currentModal.error = String(err);
+              currentModal.errorTab = "adapters";
+              currentModal.tab = "adapters";
+            }
+            return;
+          }
+        }
         saved = await callCommand("update_group_knowledge", {
           groupId: currentModal.group.id,
           sharedContext: currentModal.contextDraft.trim(),
@@ -24947,6 +25455,11 @@ async function bootstrap(): Promise<void> {
           ) {
             return;
           }
+          // Stack v0.5.46 (F): backdrop tap on a dirty knowledge
+          // modal asks before discarding.
+          if (modal.kind === "group-knowledge" && closeModalWithKnowledgeGuard()) {
+            return;
+          }
           void setModal({ kind: "none" });
         }
       }
@@ -25056,6 +25569,10 @@ async function bootstrap(): Promise<void> {
             (modal.kind === "wizard" && modal.extForm)) &&
           closeModalWithExtGuard()
         ) {
+          return;
+        }
+        // Stack v0.5.46 (F): Escape on a dirty knowledge modal asks.
+        if (modal.kind === "group-knowledge" && closeModalWithKnowledgeGuard()) {
           return;
         }
         await setModal({ kind: "none" });

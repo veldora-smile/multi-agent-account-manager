@@ -5203,35 +5203,55 @@ body,
   width: 100%;
 }
 
+/* Stack v0.5.46 (F): short labels (Context/Memory/Skills/Roles/Sites)
+   in a horizontally scrollable row — labels never truncate, touch
+   targets are >=40px, active tab is sage, dirty tab gets a dot. */
 .knowledge-tabs {
-  display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  display: flex;
   gap: 4px;
   padding: 3px;
   border-radius: 9px;
   background: var(--stage-bg);
   border: 1px solid var(--border);
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.knowledge-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .knowledge-tab {
+  flex: 1 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-height: 40px;
   border: none;
   background: transparent;
   color: var(--text-sub);
-  font-size: 11px;
+  font-size: 12.5px;
   font-weight: 550;
-  padding: 6px 3px;
+  padding: 6px 10px;
   border-radius: 6px;
   cursor: pointer;
   white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 .knowledge-tab.active {
-  background: var(--list-bg);
+  background: var(--primary-soft);
   color: var(--primary);
   font-weight: 650;
   box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08);
+}
+
+.knowledge-tab-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--primary);
+  flex: 0 0 auto;
 }
 
 .modal-textarea {
@@ -5270,8 +5290,9 @@ body,
   border: 1px solid var(--border);
   background: var(--stage-bg);
   color: var(--text-main);
-  font-size: 11px;
-  padding: 3px 8px;
+  font-size: 12px;
+  min-height: 32px;
+  padding: 4px 12px;
   border-radius: 999px;
   cursor: pointer;
 }
@@ -5286,12 +5307,12 @@ body,
   cursor: default;
 }
 
+/* Stack v0.5.46 (F): no nested scroll — the modal overlay is the
+   one scroller. */
 .skills-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 150px;
-  overflow-y: auto;
 }
 
 .skill-card {
@@ -5395,8 +5416,6 @@ body,
   display: flex;
   flex-direction: column;
   gap: 8px;
-  max-height: 260px;
-  overflow-y: auto;
 }
 
 .role-row {
@@ -5581,14 +5600,27 @@ body,
   gap: 5px;
 }
 
+/* Stack v0.5.46 (F): host patterns as visible text (tooltip is
+   unreachable on a phone), chip >=32px tall. */
 .adapter-chip {
-  font-size: 11px;
+  display: inline-flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+  min-height: 32px;
+  font-size: 11.5px;
   font-weight: 550;
   color: var(--text-sub);
   background: var(--stage-bg);
   border: 1px solid var(--border);
-  padding: 2px 7px;
-  border-radius: 999px;
+  padding: 4px 10px;
+  border-radius: 10px;
+}
+.adapter-chip-hosts {
+  font-size: 10.5px;
+  font-weight: 450;
+  color: var(--text-muted);
+  word-break: break-all;
 }
 
 .modal-textarea.code {
@@ -13459,20 +13491,39 @@ body.wx-col-resizing * {
   animation: held-menu-in var(--motion-base) var(--ease-out);
 }
 /* Stack v0.5.41 (S1): floating Copy / Done bar while text-select mode
-   is active. Fixed above the mobile bottom nav; reuses .mini-btn. */
+   is active. Stack v0.5.46 (C): pinned to the TOP (safe-area aware) —
+   at the bottom it hid behind the composer / bottom nav / keyboard,
+   so users never saw the Copy button; buttons are full 44px targets
+   with a visible label. */
 .text-select-bar {
   position: fixed;
   left: 50%;
-  bottom: 84px;
+  top: calc(env(safe-area-inset-top, 0px) + 12px);
   transform: translateX(-50%);
-  z-index: 90;
+  z-index: 95;
   display: flex;
+  align-items: center;
   gap: 8px;
+  max-width: calc(100vw - 24px);
   padding: 8px 10px;
   background: var(--list-bg, #ffffff);
   border: 1px solid var(--border);
-  border-radius: 12px;
+  border-radius: 14px;
   box-shadow: 0 8px 32px rgba(15, 23, 42, 0.25);
+}
+.text-select-bar-label {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text-sub);
+  white-space: nowrap;
+  padding: 0 2px;
+}
+.text-select-bar-btn {
+  min-height: 44px;
+  min-width: 72px;
+  padding: 0 16px;
+  font-size: 14px;
+  white-space: nowrap;
 }
 @keyframes held-spotlight-in {
   from {
