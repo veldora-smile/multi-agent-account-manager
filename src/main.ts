@@ -196,6 +196,7 @@ type ExtAgentFormState = {
   nameDraft: string;
   baseUrlDraft: string;
   apiKeyDraft: string;
+  clearKeyDraft: boolean;
   modelDraft: string;
   commandDraft: string;
   argsDraft: string;
@@ -3510,7 +3511,7 @@ function renderGroupAvatarGrid(
   const cells = members
     .map((m) => {
       const meta = resolveMemberMeta(state, m);
-      const avUrl = resolveAccountAvatarUrl(meta.acc);
+      const avUrl = resolveAccountAvatarUrl(meta.acc) || meta.ext?.avatar || null;
       if (avUrl) {
         return `<span class="wx-gg-cell"><img src="${escapeHtml(avUrl)}" alt="" /></span>`;
       }
@@ -3951,7 +3952,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       html: `
         <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-desktop-ext-id="${escapeHtml(ext.id)}">
           <div class="wx-chat-avatar wx-ext-avatar">
-            <span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>
+            ${ext.avatar ? `<img src="${escapeHtml(ext.avatar)}" alt="" class="wx-avatar-img" draggable="false" />` : `<span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>`}
             ${active ? `<span class="wx-online-pip"></span>` : ""}
           </div>
           <div class="wx-chat-body">
@@ -4045,7 +4046,7 @@ function renderDesktopContactsTab(
     modal.kind === "none" && state.conflicts.length === 0 && !busy;
 
   const sectionsHtml = enabledProviders
-    .map((p) => {
+    .map((p, pIdx) => {
       const pAccounts = state.accounts.filter((a) => a.providerId === p.id);
       const filtered = q
         ? pAccounts.filter(
@@ -4070,6 +4071,7 @@ function renderDesktopContactsTab(
             <span class="wx-group-logo-wrap">${renderProviderLogo(p, "wx-group-logo")}</span>
             <span class="wx-group-title">${escapeHtml(p.name)}</span>
             <span class="wx-group-count">${filtered.length}</span>
+            ${reorderButtonsHtml("provider", p.id, pIdx, enabledProviders.length, Boolean(q))}
             ${p.isCustom ? `<button class="wx-group-add-btn danger" data-delete-custom-provider="${escapeHtml(p.id)}" title="${tHtml("删除自定义站点「{0}」", escapeHtml(p.name))}" type="button">${ICON_TRASH}</button>` : ""}
             <button class="wx-group-add-btn" data-desktop-add-provider="${escapeHtml(p.id)}" title="${tHtml("新增 {0} 账号", escapeHtml(t(p.shortName)))}" type="button">${ICON_PLUS}</button>
           </div>
@@ -4176,7 +4178,7 @@ function renderDesktopContactsTab(
                         return `
                           <div class="wx-contact-row ${active ? "active" : ""}" data-desktop-ext-id="${escapeHtml(e.id)}">
                             <div class="wx-contact-avatar wx-ext-avatar">
-                              <span>${escapeHtml(Array.from(e.name.trim())[0] || "A")}</span>
+                              ${e.avatar ? `<img src="${escapeHtml(e.avatar)}" alt="" class="wx-avatar-img" draggable="false" />` : `<span>${escapeHtml(Array.from(e.name.trim())[0] || "A")}</span>`}
                               ${active ? `<span class="wx-online-pip"></span>` : ""}
                             </div>
                             <div class="wx-contact-meta">
@@ -4217,7 +4219,7 @@ function renderDesktopContactsTab(
                 matchedGroups.length === 0
                   ? `<div class="wx-contact-empty" data-desktop-quick-action="create-group">${tHtml("点击发起第一个多 AI 群聊")}</div>`
                   : matchedGroups
-                      .map((g) => {
+                      .map((g, gIdx) => {
                         const active = viewMode === "groups" && state.activeGroupId === g.id;
                         return `
                           <div class="wx-contact-row ${active ? "active" : ""}" data-select-group-id="${escapeHtml(g.id)}">
@@ -4230,6 +4232,7 @@ function renderDesktopContactsTab(
                               </div>
                               <div class="wx-contact-sub">${tHtml("{0} 个成员 · {1} 条消息", g.members.length, g.messages.length)}</div>
                             </div>
+                            <div class="wx-row-ops row-ops">${reorderButtonsHtml("group", g.id, gIdx, matchedGroups.length, Boolean(q))}</div>
                           </div>
                         `;
                       })
@@ -4471,7 +4474,7 @@ function renderDesktopDetailDrawer(
                   <button class="group-settings-member-main" ${memberAttr} title="${escapeHtml(`${displayAccountAlias(meta.alias)} (${meta.providerShort})${role ? ` · ${role}` : ""}`)}" type="button">
                     <span class="wx-drawer-grid-avatar">
                       ${(() => {
-                        const av = resolveAccountAvatarUrl(accRec);
+                        const av = resolveAccountAvatarUrl(accRec) || meta.ext?.avatar || null;
                         return av ? `<img src="${escapeHtml(av)}" alt="" class="wx-avatar-img" />` : `<span>${escapeHtml(ch.toUpperCase())}</span>`;
                       })()}
                       ${mPresence ? renderPresencePip(mPresence) : ""}
@@ -4544,6 +4547,7 @@ function renderDesktopDetailDrawer(
         <div class="wx-drawer-body">
           <div class="wx-drawer-card">
             <div class="wx-drawer-title-row">
+              ${renderExtAvatarHtml(ext.name, "mini", ext.avatar)}
               <span class="wx-drawer-name">${escapeHtml(ext.name)}</span>
               ${extBadgeHtml(ext)}
             </div>
@@ -5783,12 +5787,13 @@ function renderMemberAvatarNode(
   acc: AccountRecord | undefined,
   fallbackName: string,
   extraClass = "",
-  externalKind?: ExternalAgentKind
+  externalKind?: ExternalAgentKind,
+  externalAvatar?: string | null
 ): string {
   if (externalKind) {
-    // Stack v0.5.43 (B6-kosmetik): initial via the single ext identity
-    // path (was "API"/"CLI" text in two colors).
-    return renderExtAvatarHtml(fallbackName, extraClass);
+    // Stack v0.5.43 (B6-kosmetik) + v0.5.44 (A2/B8): photo when set,
+    // initial otherwise — one identity path for every surface.
+    return renderExtAvatarHtml(fallbackName, extraClass, externalAvatar);
   }
   const avUrl = resolveAccountAvatarUrl(acc);
   if (avUrl) {
@@ -6807,7 +6812,7 @@ async function callCommand(
       ((cmd === "create_group_chat" || cmd === "update_group_chat") && modal.kind === "group") ||
       ((cmd === "update_group_knowledge" || cmd === "reset_group_thread_binding") &&
         modal.kind === "group-knowledge") ||
-      ((cmd === "upsert_external_agent" || cmd === "delete_external_agent") &&
+      ((cmd === "upsert_external_agent" || cmd === "delete_external_agent" || cmd === "set_external_agent_avatar") &&
         (modal.kind === "external-agents" ||
           (modal.kind === "wizard" && modal.extForm))) ||
       (cmd === "update_app_settings" && modal.kind === "settings")
@@ -6816,7 +6821,7 @@ async function callCommand(
       // Stack v0.5.43: backend error (already localized id/en) also
       // lands on the shared ext form so wizard step 2 shows it inline.
       const extForm = currentExtForm();
-      if (extForm && (cmd === "upsert_external_agent" || cmd === "delete_external_agent")) {
+      if (extForm && (cmd === "upsert_external_agent" || cmd === "delete_external_agent" || cmd === "set_external_agent_avatar")) {
         extForm.error = String(err);
       }
     } else if (snapshot) {
@@ -8284,8 +8289,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   const checked = gModal.selectedMembers.some(
                     (m) => m.providerId === pid && m.uuid === ext.id
                   );
-                  const sub =
-                    ext.kind === "openai_api"
+                  const cliBlocked =
+                    ext.kind === "local_cli" && isMobilePlatform(state.platform);
+                  const sub = cliBlocked
+                    ? `${ext.command} · ${t("Desktop only")}`
+                    : ext.kind === "openai_api"
                       ? ext.model
                       : ext.command;
                   return `
@@ -8295,10 +8303,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                       data-member-provider="${pid}"
                       data-member-uuid="${escapeHtml(ext.id)}"
                       type="button"
-                      ${saving ? "disabled" : ""}
+                      ${saving || (cliBlocked && !checked) ? "disabled" : ""}
                     >
                       <span class="group-check-box">${checked ? "✓" : ""}</span>
-                      ${renderMemberAvatarNode(state, undefined, ext.name, "mini", ext.kind)}
+                      ${renderMemberAvatarNode(state, undefined, ext.name, "mini", ext.kind, ext.avatar)}
                       <span class="group-option-meta">
                         <span class="group-option-name">${escapeHtml(ext.name)}</span>
                         <span class="group-option-sub">${escapeHtml(sub)}</span>
@@ -8505,7 +8513,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           return `
             <div class="role-row">
               <div class="role-member-meta">
-                ${renderMemberAvatarNode(state, meta.acc, meta.alias, "mini", meta.ext?.kind)}
+                ${renderMemberAvatarNode(state, meta.acc, meta.alias, "mini", meta.ext?.kind, meta.ext?.avatar)}
                 <span class="role-member-name">${escapeHtml(meta.alias)}</span>
                 <span class="group-provider-tag">${escapeHtml(meta.providerShort)}</span>
               </div>
@@ -8600,7 +8608,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               return `
                 <div class="ext-member-row ${eModal.editingId === ext.id ? "editing" : ""} ${eModal.savedId === ext.id ? "saved" : ""}">
                   <button class="ext-member-main" data-edit-ext-id="${escapeHtml(ext.id)}" type="button" ${saving ? "disabled" : ""}>
-                    ${renderExtAvatarHtml(ext.name)}
+                    ${renderExtAvatarHtml(ext.name, "", ext.avatar)}
                     <span class="ext-agent-meta">
                       <span class="ext-agent-name">${escapeHtml(ext.name)} ${extBadgeHtml(ext)}</span>
                       <span class="ext-agent-sub">${escapeHtml(extSubLabel(ext))} · ${escapeHtml(extHealthLabel(ext))}</span>
@@ -9895,7 +9903,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       html: `
         <div class="wx-chat-row wx-mob-chat-row ${extPinned ? "pinned" : ""}" data-mobile-ext-chat-id="${escapeHtml(ext.id)}">
           <div class="wx-chat-avatar wx-ext-avatar">
-            <span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>
+            ${ext.avatar ? `<img src="${escapeHtml(ext.avatar)}" alt="" class="wx-avatar-img" draggable="false" />` : `<span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>`}
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
@@ -10041,7 +10049,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                 filteredGroups.length === 0
                   ? `<div class="qq-empty-hint">${query ? t("无匹配群聊") : t("暂无群聊，点击右侧 + 创建")}</div>`
                   : filteredGroups
-                      .map((g) => {
+                      .map((g, gIdx) => {
                         const active = state.activeGroupId === g.id;
                         const hasNeedsAuth = groupHasNeedsAuth(g);
                         const avatarStack = g.members
@@ -10053,7 +10061,8 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                               meta.acc,
                               meta.alias || t("成员"),
                               "group-mini-avatar",
-                              meta.ext?.kind
+                              meta.ext?.kind,
+                              meta.ext?.avatar
                             );
                           })
                           .join("");
@@ -10070,6 +10079,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                               </div>
                             </div>
                             <div class="row-ops">
+                              ${reorderButtonsHtml("group", g.id, gIdx, filteredGroups.length, Boolean(query))}
                               <button class="action-icon-btn" data-edit-group-id="${escapeHtml(g.id)}" title="${tHtml("编辑群成员与名称")}" type="button">${ICON_EDIT}</button>
                               <button class="action-icon-btn danger" data-delete-group-id="${escapeHtml(g.id)}" title="${tHtml("删除群聊")}" type="button">${ICON_TRASH}</button>
                             </div>
@@ -10084,7 +10094,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
   `;
 
   const providerSectionsHtml = enabledProviders
-    .map((p) => {
+    .map((p, pIdx) => {
       const groupKey = `provider:${p.id}`;
       const allProviderAccs = state.accounts.filter((a) => a.providerId === p.id);
       const filteredAccs = query
@@ -10106,6 +10116,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
             <span class="qq-section-logo">${renderProviderLogo(p, "qq-logo-img")}</span>
             <span class="qq-section-title">${escapeHtml(p.name)}</span>
             <span class="qq-section-count">${countText}</span>
+            ${reorderButtonsHtml("provider", p.id, pIdx, enabledProviders.length, Boolean(query))}
             ${p.isCustom ? `<button class="qq-head-add-btn" data-delete-custom-provider="${escapeHtml(p.id)}" type="button" title="${tHtml("删除自定义站点")}">${ICON_TRASH}</button>` : ""}
             <button class="qq-head-add-btn" data-quick-add-provider="${escapeHtml(p.id)}" type="button" title="${tHtml("新增 {0} 账号", escapeHtml(t(p.shortName)))}" aria-label="${tHtml("新增账号")}">${ICON_PLUS}</button>
           </div>
@@ -10170,7 +10181,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                           .map(
                             (ext) => `
                             <div class="im-chat-row qq-ext-item" data-mobile-ext-chat-id="${escapeHtml(ext.id)}">
-                              <div class="avatar-wrap">${renderMemberAvatarNode(state, undefined, ext.name, "", ext.kind)}</div>
+                              <div class="avatar-wrap">${renderMemberAvatarNode(state, undefined, ext.name, "", ext.kind, ext.avatar)}</div>
                               <div class="im-chat-main">
                                 <div class="im-chat-top">
                                   <span class="im-chat-name">${escapeHtml(ext.name)}</span>
@@ -10566,6 +10577,35 @@ let cueRoleNameDraft = "";
 let cueRoleSessionDraft = "";
 let cueRolePromptDraft = "";
 
+/** Stack v0.5.44 (A1/B11): split stored direct user content into
+ * typed text + inline text-file names. The picker composes text
+ * files as trailing "[Lampiran: name]" fenced blocks (all UI
+ * locales); the bubble shows compact cards for them instead of
+ * dumping the file body. Mirrors strip_direct_inline_file_blocks
+ * in session_manager.rs. */
+function splitDirectInlineAttachments(content: string): {
+  text: string;
+  names: string[];
+} {
+  const re = /(?:^|\n)\[(?:Lampiran|Attachment|附件): ([^\]\n]+)\]\n```/g;
+  let first = -1;
+  const names: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(content)) !== null) {
+    if (first < 0) first = m.index;
+    const name = m[1].trim();
+    if (name && !names.includes(name)) names.push(name);
+  }
+  if (first < 0) return { text: content, names: [] };
+  return { text: content.slice(0, first).trim(), names };
+}
+
+/** Compact file card (group card classes, span not anchor — the
+ * bytes are not a tappable media item; preview is a later stage). */
+function renderDirectFileCard(name: string, meta: string): string {
+  return `<span class="group-media-file direct-file-card"><span class="group-media-file-icon">${ICON_FILE}</span><span class="group-media-file-body"><span class="group-media-file-name">${escapeHtml(name)}</span>${meta ? `<span class="group-media-file-meta">${escapeHtml(meta)}</span>` : ""}</span></span>`;
+}
+
 function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): string {
   const directChat: CueDirectChatRecord | undefined = (state.cueDirectChats ?? []).find(
     (c) => (c.providerId ?? "cue") === cfg.providerId && c.accountUuid === cfg.uuid
@@ -10624,19 +10664,45 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                           .map((m, mediaIndex) =>
                             m.kind === "image" && m.url
                               ? `<button class="group-media-img-btn" type="button" data-media-lightbox-url="${escapeHtml(m.url)}" data-media-lightbox-name="${escapeHtml(m.name || t("图片"))}" title="${escapeHtml(m.name || t("点击查看大图"))}" aria-label="${escapeHtml(m.name || t("点击查看大图"))}"${mediaImageButtonAttrs(m, msg.id, mediaIndex)}><img class="direct-user-img" src="${escapeHtml(m.url)}" alt="${escapeHtml(m.name || t("图片"))}" loading="lazy" /></button>`
-                              : `<span class="direct-user-file-pill">${escapeHtml(m.name || t("附件"))}</span>`
+                              : renderDirectFileCard(m.name || t("附件"), groupMediaFileMeta(m))
                           )
                           .join("")}
                       </div>`
                     : "";
+                // Stack v0.5.44 (A1/B11): text-file bodies stay in
+                // content for the provider; the bubble shows the
+                // typed text + compact cards (metadata when the
+                // send recorded it, legacy parse otherwise).
+                const split = splitDirectInlineAttachments(msg.content);
+                const textMetas = msg.attachments ?? [];
+                const fileCardsHtml =
+                  textMetas.length > 0
+                    ? `<div class="direct-file-cards">${textMetas
+                        .map((a) => renderDirectFileCard(a.name, formatBytes(a.size)))
+                        .join("")}</div>`
+                    : split.names.length > 0
+                      ? `<div class="direct-file-cards">${split.names
+                          .map((n) =>
+                            renderDirectFileCard(
+                              n,
+                              groupMediaFileMeta({ kind: "file", url: "", name: n })
+                            )
+                          )
+                          .join("")}</div>`
+                      : "";
+                const displayText =
+                  textMetas.length > 0 || split.names.length > 0
+                    ? split.text
+                    : msg.content;
                 return `
                   ${timeDividerHtml}
                   <div class="group-msg user" data-msg-id="${escapeHtml(msg.id)}">
                     <div class="group-msg-user-col">
                       <div class="group-bubble user">
                         ${userMediaHtml}
+                        ${fileCardsHtml}
                         ${renderGroupReplyQuote(msg)}
-                        ${msg.content.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, [])}</div>` : ""}
+                        ${displayText.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(displayText, [])}</div>` : ""}
                         ${bubbleTimeHtml(msg)}
                       </div>
                       ${msg.content.trim() ? `<div class="chat-msg-actions user"><button class="mini-link-btn" data-copy-direct-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("复制")}</button></div>` : ""}
@@ -10998,7 +11064,7 @@ function renderExternalDirectStageCard(
   // Stack v0.5.43 (B5/B6): neutral health-aware badge (was a permanent
   // green pill), subtitle is model · host (never the full URL).
   const badgeHtml = extBadgeHtml(ext);
-  const avatarHtml = renderExtAvatarHtml(ext.name, "mini");
+  const avatarHtml = renderExtAvatarHtml(ext.name, "mini", ext.avatar);
   return renderDirectChatShell(state, {
     providerId: pid,
     uuid: ext.id,
@@ -11007,7 +11073,7 @@ function renderExternalDirectStageCard(
     badgeHtml,
     subHtml: `<span>${escapeHtml(extSubLabel(ext))}</span>`,
     extraHeaderActionsHtml: "",
-    headerAvatarHtml: renderExtAvatarHtml(ext.name),
+    headerAvatarHtml: renderExtAvatarHtml(ext.name, "", ext.avatar),
     externalAgent: ext,
     emptyTitle: t("{0} 单聊已就绪", ext.name),
     // Stack v0.5.43 (B2): empty state matches real capability — no
@@ -11708,7 +11774,7 @@ function renderGroupRolesSection(
       );
       return `
         <div class="group-role-row">
-          ${renderMemberAvatarNode(state, meta.acc, alias, "mini", meta.ext?.kind)}
+          ${renderMemberAvatarNode(state, meta.acc, alias, "mini", meta.ext?.kind, meta.ext?.avatar)}
           <span class="group-role-name">${escapeHtml(shortMemberDisplayName(alias))}</span>
           <button class="group-role-btn ${isLeader ? "active" : ""}" data-set-leader-provider="${escapeHtml(m.providerId)}" data-set-leader-uuid="${escapeHtml(m.uuid)}" title="${escapeHtml(isLeader ? t("取消 leader") : t("设为 leader"))}" type="button">${ICON_CROWN}</button>
           <button class="group-role-btn ${sumIdx >= 0 ? "active" : ""}" data-toggle-summarizer-provider="${escapeHtml(m.providerId)}" data-toggle-summarizer-uuid="${escapeHtml(m.uuid)}" title="${escapeHtml(sumIdx >= 0 ? t("取消总结人") : t("设为总结人"))}" type="button">${sumIdx >= 0 ? `<span class="group-role-order">${sumIdx + 1}</span>` : ""}<span>${tHtml("总结人")}</span></button>
@@ -11987,10 +12053,14 @@ function extSubLabel(ext: ExternalAgentRecord): string {
  * auth/other failure. Replaces the three old badge colors. */
 function extBadgeHtml(ext: ExternalAgentRecord): string {
   const state = extHealthState(ext);
+  const cliDesktopOnly =
+    ext.kind === "local_cli" &&
+    snapshot !== null &&
+    isMobilePlatform(snapshot.platform);
   const label =
     ext.kind === "openai_api"
       ? `API${ext.model.trim() ? ` · ${ext.model.trim()}` : ""}`
-      : `CLI${ext.command.trim() ? ` · ${ext.command.trim()}` : ""}`;
+      : `CLI${ext.command.trim() ? ` · ${ext.command.trim()}` : ""}${cliDesktopOnly ? ` · ${t("Desktop only")}` : ""}`;
   const title = [extHealthLabel(ext), (ext.healthDetail ?? "").trim()]
     .filter(Boolean)
     .join(" — ");
@@ -12022,6 +12092,22 @@ function renderExtAvatarHtml(
   return `<div class="avatar ext-member ${escapeHtml(extraClass)}">${escapeHtml(initial)}</div>`;
 }
 
+/** Stack v0.5.44 (A4/U-sort): up/down reorder buttons mirroring the
+ * account reorder stack. kind: "group" | "provider". */
+function reorderButtonsHtml(
+  kind: string,
+  id: string,
+  idx: number,
+  total: number,
+  disabled: boolean
+): string {
+  if (total <= 1) return "";
+  return `<span class="reorder-stack">
+    <button class="reorder-btn" data-move-${kind}-id="${escapeHtml(id)}" data-move-dir="up" title="${tHtml("上移")}" aria-label="${tHtml("上移")}" type="button" ${disabled || idx === 0 ? "disabled" : ""}>▲</button>
+    <button class="reorder-btn" data-move-${kind}-id="${escapeHtml(id)}" data-move-dir="down" title="${tHtml("下移")}" aria-label="${tHtml("下移")}" type="button" ${disabled || idx === total - 1 ? "disabled" : ""}>▼</button>
+  </span>`;
+}
+
 function extFormSnapshotOf(form: ExtAgentFormState): string {
   return JSON.stringify([
     form.editingId,
@@ -12029,6 +12115,7 @@ function extFormSnapshotOf(form: ExtAgentFormState): string {
     form.nameDraft,
     form.baseUrlDraft,
     form.apiKeyDraft,
+    form.clearKeyDraft,
     form.modelDraft,
     form.commandDraft,
     form.argsDraft,
@@ -12047,7 +12134,10 @@ function newExtAgentForm(editAgent?: ExternalAgentRecord): ExtAgentFormState {
     formKind: editAgent?.kind ?? "openai_api",
     nameDraft: editAgent?.name ?? "",
     baseUrlDraft: editAgent?.baseUrl ?? "",
-    apiKeyDraft: editAgent?.apiKey ?? "",
+    // Stack v0.5.44 (A3/B9): the snapshot never carries the full
+    // key; empty draft = keep saved key, clearKeyDraft = delete it.
+    apiKeyDraft: "",
+    clearKeyDraft: false,
     modelDraft: editAgent?.model ?? "",
     commandDraft: editAgent?.command ?? "",
     argsDraft: editAgent ? editAgent.args.join(" ") : "",
@@ -12149,6 +12239,7 @@ function extFormInvokeArgs(form: ExtAgentFormState): Record<string, unknown> {
     name: form.nameDraft.trim(),
     baseUrl: form.baseUrlDraft.trim(),
     apiKey: form.apiKeyDraft,
+    clearApiKey: form.clearKeyDraft,
     model: form.modelDraft.trim(),
     command: form.commandDraft.trim(),
     args: form.argsDraft.trim() ? form.argsDraft.trim().split(/\s+/) : [],
@@ -12209,11 +12300,25 @@ function renderExtAgentForm(state: ManagerSnapshot, form: ExtAgentFormState): st
       e.name.trim().toLowerCase() === form.nameDraft.trim().toLowerCase() &&
       form.nameDraft.trim() !== ""
   );
+  const editingExt = form.editingId
+    ? (state.externalAgents ?? []).find((e) => e.id === form.editingId)
+    : undefined;
   const kindFields =
     form.formKind === "openai_api"
       ? `
         ${field(t("Base URL"), `<input id="ext-agent-url-input" class="modal-input" maxlength="260" placeholder="${escapeHtml(t("e.g. https://api.deepseek.com/v1"))}" value="${escapeHtml(form.baseUrlDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />`, "baseUrl")}
-        ${field(t("API key"), `<input id="ext-agent-key-input" class="modal-input" maxlength="512" type="password" placeholder="${escapeHtml(t("Leave empty for local Ollama"))}" value="${escapeHtml(form.apiKeyDraft)}" autocomplete="off" ${saving ? "disabled" : ""} />`)}
+        ${field(t("API key"), `<input id="ext-agent-key-input" class="modal-input" maxlength="512" type="password" placeholder="${escapeHtml(editingExt?.hasApiKey ? t("Saved key {0} — leave empty to keep it", editingExt.apiKeyHint || "••••") : t("Leave empty for local Ollama"))}" value="${escapeHtml(form.apiKeyDraft)}" autocomplete="off" ${saving || form.clearKeyDraft ? "disabled" : ""} />`)}
+        ${
+          editingExt?.hasApiKey
+            ? `<label class="ext-toggle-row">
+                <input id="ext-agent-clear-key-toggle" type="checkbox" ${form.clearKeyDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
+                <span class="ext-toggle-text">
+                  <span class="ext-toggle-label">${escapeHtml(t("Remove saved API key"))}</span>
+                  <span class="ext-toggle-hint">${escapeHtml(t("Deletes the stored key when you save. Leave empty above to keep it."))}</span>
+                </span>
+              </label>`
+            : ""
+        }
         ${field(t("Model"), `<input id="ext-agent-model-input" class="modal-input" maxlength="120" placeholder="${escapeHtml(t("e.g. gpt-4o / deepseek-chat"))}" value="${escapeHtml(form.modelDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />`, "model")}
       `
       : `
@@ -12230,9 +12335,6 @@ function renderExtAgentForm(state: ManagerSnapshot, form: ExtAgentFormState): st
            ${test.detail?.trim() ? `<span class="ext-test-detail">${escapeHtml(test.detail.trim())}</span>` : ""}
          </div>`
       : "";
-  const editingExt = form.editingId
-    ? (state.externalAgents ?? []).find((e) => e.id === form.editingId)
-    : undefined;
   return `
     <div class="ext-form-box">
       <div class="ext-form-head">
@@ -12244,9 +12346,18 @@ function renderExtAgentForm(state: ManagerSnapshot, form: ExtAgentFormState): st
         </div>
       </div>
       <div class="ext-form-identity">
-        ${renderExtAvatarHtml(form.nameDraft || "A", "ext-form-avatar")}
+        ${renderExtAvatarHtml(form.nameDraft || "A", "ext-form-avatar", editingExt?.avatar)}
         <div class="ext-form-identity-fields">
           ${field(t("Member name"), `<input id="ext-agent-name-input" class="modal-input" maxlength="40" placeholder="${escapeHtml(t("e.g. noii"))}" value="${escapeHtml(form.nameDraft)}" autocomplete="off" ${saving ? "disabled" : ""} />`, "name")}
+          ${
+            form.editingId
+              ? `<div class="ext-avatar-actions">
+                  <label class="btn" for="ext-avatar-file-input">${escapeHtml(t("Change photo"))}</label>
+                  <input id="ext-avatar-file-input" type="file" accept="image/*" hidden />
+                  ${editingExt?.avatar ? `<button id="ext-avatar-remove-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${escapeHtml(t("Remove photo"))}</button>` : ""}
+                </div>`
+              : `<div class="modal-hint">${escapeHtml(t("Save the member first, then you can set a profile photo."))}</div>`
+          }
         </div>
       </div>
       ${dupName ? `<div class="ext-form-warning" role="alert">${escapeHtml(t("A member with this name already exists. Mentions use the name, so a duplicate can route to the wrong member."))}</div>` : ""}
@@ -13188,7 +13299,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   const emptyMembersHtml =
     emptyMembersVisible
       .map(
-        (m) => `<span class="group-empty-member">${renderMemberAvatarNode(state, m.acc, m.alias, "group-mini-avatar", m.ext?.kind)}<span>${escapeHtml(shortMemberDisplayName(m.alias))}</span>${m.isLeader ? `<span class="group-chip-crown" title="${tHtml("Leader")}">${ICON_CROWN}</span>` : ""}</span>`
+        (m) => `<span class="group-empty-member">${renderMemberAvatarNode(state, m.acc, m.alias, "group-mini-avatar", m.ext?.kind, m.ext?.avatar)}<span>${escapeHtml(shortMemberDisplayName(m.alias))}</span>${m.isLeader ? `<span class="group-chip-crown" title="${tHtml("Leader")}">${ICON_CROWN}</span>` : ""}</span>`
       )
       .join("") +
     (emptyMembersRemainder > 0
@@ -13352,7 +13463,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 ${timeDividerHtml}
                 <div class="group-msg assistant group-msg-collapsed" data-msg-id="${escapeHtml(msg.id)}">
                   <button class="group-stage-collapsed-row" data-expand-review-msg="${escapeHtml(msg.id)}" type="button">
-                    ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind)}
+                    ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind, meta?.ext?.avatar)}
                     <span class="group-msg-name">${escapeHtml(senderDisplayName)}</span>
                     <span class="group-stage-pill">${escapeHtml(msg.stageLabel ?? "")}</span>
                     <span class="group-stage-collapsed-preview">${escapeHtml(msg.content.trim().slice(0, 60))}</span>
@@ -13514,7 +13625,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               ${timeDividerHtml}
               <div class="group-msg assistant${isNewMsg ? " is-new" : ""}" data-msg-id="${escapeHtml(msg.id)}">
                 <button class="group-msg-avatar-btn" type="button" title="${meta?.isExternal ? t("点击编辑「{0}」配置", escapeHtml(senderDisplayName)) : t("点击切换到「{0}」原生会话页", escapeHtml(senderDisplayName))}" ${jumpAttrs}>
-                  ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind)}
+                  ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind, meta?.ext?.avatar)}
                 </button>
                 <div class="group-msg-col">
                   <div class="group-msg-head">
@@ -13602,7 +13713,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     ? `<img class="wx-mob-group-photo-img" src="${escapeHtml(activeGroup.avatar)}" alt="" />`
     : memberEntries
         .slice(0, 3)
-        .map((m) => renderMemberAvatarNode(state, m.acc, m.alias, "group-mini-avatar", m.ext?.kind))
+        .map((m) => renderMemberAvatarNode(state, m.acc, m.alias, "group-mini-avatar", m.ext?.kind, m.ext?.avatar))
         .join("");
   const headerModeLabel =
     workflowMode === "review" ? t("评审流") : workflowMode === "a2a_relay" ? t("A2A接力") : t("并行");
@@ -13654,7 +13765,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                             title="${m.isDeepSeekWeb ? escapeHtml(t("DeepSeek 网页版群聊已停用：自动访问有封号风险，请改用 API DeepSeek 成员。")) : chipTitle}"
                             type="button"
                           >
-                            ${renderMemberAvatarNode(state, m.acc, m.alias, "group-chip-avatar", m.ext?.kind)}
+                            ${renderMemberAvatarNode(state, m.acc, m.alias, "group-chip-avatar", m.ext?.kind, m.ext?.avatar)}
                             <span class="group-settings-member-name" title="${escapeHtml(m.alias)}">${escapeHtml(m.alias)}</span>
                             ${m.isMuted ? `<span class="group-chip-mute" title="${tHtml("已静音该成员")}">${ICON_MUTE}</span>` : ""}
                             ${m.isLeader ? `<span class="group-chip-crown" title="${tHtml("Leader")}">${ICON_CROWN}</span>` : ""}
@@ -19613,6 +19724,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           uuid: activeCueUuid,
           content: text,
           attachments: uploadAttachments.length > 0 ? uploadAttachments : undefined,
+          // Stack v0.5.44 (A1/B11): display metadata for the inline
+          // text files so the bubble renders cards, not bodies.
+          textAttachments:
+            textFiles.length > 0
+              ? textFiles.map((f) => ({
+                  name: f.name,
+                  mimeType: f.mimeType,
+                  size: f.size,
+                }))
+              : undefined,
         });
         forceChatScrollBottomKeys.add(directScrollKey);
         cueDirectDrafts[activeDraftKey] = "";
@@ -20469,6 +20590,40 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         providerId: provider.id,
         orderedUuids: ordered,
       });
+    });
+  });
+
+  // Stack v0.5.44 (A4/U-sort): group + provider reorder, same
+  // full-list contract as account reorder.
+  document.querySelectorAll<HTMLButtonElement>("[data-move-group-id]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      if (modal.kind !== "none") return;
+      const gid = btn.dataset.moveGroupId;
+      const dir = btn.dataset.moveDir;
+      if (!gid || (dir !== "up" && dir !== "down")) return;
+      const ordered = state.groupChats.map((g) => g.id);
+      const idx = ordered.indexOf(gid);
+      const targetIdx = dir === "up" ? idx - 1 : idx + 1;
+      if (idx === -1 || targetIdx < 0 || targetIdx >= ordered.length) return;
+      [ordered[idx], ordered[targetIdx]] = [ordered[targetIdx], ordered[idx]];
+      await callCommand("reorder_group_chats", { orderedIds: ordered });
+    });
+  });
+
+  document.querySelectorAll<HTMLButtonElement>("[data-move-provider-id]").forEach((btn) => {
+    btn.addEventListener("click", async (ev) => {
+      ev.stopPropagation();
+      if (modal.kind !== "none") return;
+      const pid = btn.dataset.moveProviderId;
+      const dir = btn.dataset.moveDir;
+      if (!pid || (dir !== "up" && dir !== "down")) return;
+      const ordered = state.providers.filter((p) => p.enabled).map((p) => p.id);
+      const idx = ordered.indexOf(pid);
+      const targetIdx = dir === "up" ? idx - 1 : idx + 1;
+      if (idx === -1 || targetIdx < 0 || targetIdx >= ordered.length) return;
+      [ordered[idx], ordered[targetIdx]] = [ordered[targetIdx], ordered[idx]];
+      await callCommand("reorder_providers", { orderedIds: ordered });
     });
   });
 
@@ -21492,6 +21647,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       form.testResult = null;
     });
 
+  document
+    .querySelector<HTMLInputElement>("#ext-agent-clear-key-toggle")
+    ?.addEventListener("change", (ev) => {
+      const form = currentExtForm();
+      if (!form) return;
+      form.clearKeyDraft = (ev.currentTarget as HTMLInputElement).checked;
+      if (form.clearKeyDraft) form.apiKeyDraft = "";
+      form.testResult = null;
+      render();
+    });
+
   // Stack v0.5.43 (B5): test the CURRENT form values, busy-debounced;
   // the result is shown honestly and never blocks saving.
   let extTestLastAt = 0;
@@ -21518,6 +21684,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         name: args.name,
         baseUrl: args.baseUrl,
         apiKey: args.apiKey,
+        clearApiKey: args.clearApiKey,
         model: args.model,
         command: args.command,
         args: args.args,
@@ -21657,6 +21824,40 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#group-avatar-remove-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "group" || !modal.group) return;
     await callCommand("set_group_avatar", { groupId: modal.group.id, avatar: null });
+  });
+
+  // Stack v0.5.44 (A2/B8): external member profile photo — same
+  // picker/crop as the group photo, own command + 128KB cap.
+  document.querySelector<HTMLInputElement>("#ext-avatar-file-input")?.addEventListener("change", async (ev) => {
+    const form = currentExtForm();
+    const input = ev.currentTarget as HTMLInputElement;
+    const file = input.files?.[0];
+    input.value = "";
+    if (!form?.editingId || !file) return;
+    if (!file.type.startsWith("image/")) {
+      form.error = t("Please choose an image file");
+      render();
+      return;
+    }
+    if (file.size > 8 * 1024 * 1024) {
+      form.error = t("图片过大，请选择更小的图片");
+      render();
+      return;
+    }
+    const dataUrl = await processGroupAvatarFile(file);
+    if (!dataUrl) {
+      form.error = t("无法读取图片");
+      render();
+      return;
+    }
+    form.error = undefined;
+    await callCommand("set_external_agent_avatar", { id: form.editingId, avatar: dataUrl });
+  });
+
+  document.querySelector("#ext-avatar-remove-btn")?.addEventListener("click", async () => {
+    const form = currentExtForm();
+    if (!form?.editingId) return;
+    await callCommand("set_external_agent_avatar", { id: form.editingId, avatar: null });
   });
 
   document.querySelector("#modal-cancel-btn")?.addEventListener("click", async () => {
@@ -22312,6 +22513,7 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
       e.name,
       e.model,
       e.command,
+      e.avatar?.length ?? 0,
     ]),
     groupChats: s.groupChats.map((g) => {
       const lastMsg = g.messages[g.messages.length - 1];

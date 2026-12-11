@@ -1444,4 +1444,12 @@ export const indonesian: Readonly<Record<string, string>> = {
   "Chat with this API member. Text/code files can be attached. Images work only when the model supports them and the image toggle is on in Configure.": "Chat dengan anggota API ini. File teks/kode bisa dilampirkan. Gambar hanya bisa kalau modelnya mendukung dan toggle gambar di Konfigurasi dinyalakan.",
   "Chat with this local CLI member. Text/code files can be attached.": "Chat dengan anggota CLI lokal ini. File teks/kode bisa dilampirkan.",
   "Session title is required": "Judul sesi wajib diisi",
+  "Change photo": "Ganti foto",
+  "Remove photo": "Hapus foto",
+  "Save the member first, then you can set a profile photo.": "Simpan anggota dulu, setelah itu foto profil bisa dipasang.",
+  "Please choose an image file": "Pilih file gambar ya",
+  "Desktop only": "Desktop saja",
+  "Saved key {0} — leave empty to keep it": "Key tersimpan {0} — kosongkan untuk tetap pakai",
+  "Remove saved API key": "Hapus API key tersimpan",
+  "Deletes the stored key when you save. Leave empty above to keep it.": "Key tersimpan dihapus saat kamu simpan. Kosongkan kolom di atas untuk tetap pakai.",
 };

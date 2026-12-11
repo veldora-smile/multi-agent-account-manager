@@ -92,6 +92,8 @@ export interface AppSettings {
   notifyOnlyWhenBackground?: boolean;
   relayProxy?: RelayProxyConfig;
   webdav?: WebDavConfig;
+  // Stack v0.5.44 (A4): user provider-section order.
+  providerOrder?: string[];
 }
 
 export interface AiReplyNotificationPayload {
@@ -247,6 +249,12 @@ export interface ExternalAgentRecord {
   healthStatus?: string | null;
   healthCheckedAtMs?: number;
   healthDetail?: string;
+  // Stack v0.5.44 (A2/B8): profile photo data URL (<=128KB).
+  avatar?: string | null;
+  // Stack v0.5.44 (A3/B9): snapshot carries key presence + last-4
+  // hint only; apiKey itself is always empty in snapshots.
+  hasApiKey?: boolean;
+  apiKeyHint?: string;
 }
 
 /** Stack v0.5.43 (B7): upsert_external_agent returns the saved id so
@@ -335,6 +343,14 @@ export interface GroupChatMessage {
   hopDepth?: number;
   autoRoutedChannel?: string | null;
   media?: GroupMediaAttachment[];
+  // Stack v0.5.44 (A1/B11): direct text-file display metadata
+  // (name+size); the file body stays inline in content.
+  attachments?: Array<{
+    uploadId: string;
+    name: string;
+    mimeType: string;
+    size: number;
+  }>;
   pendingApproval?: DirectApprovalRequest | null;
   // Stack v0.5.6 (item 6): swipe-to-reply quote stored on the user's message.
   replyToMsgId?: string | null;

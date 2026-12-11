@@ -1444,4 +1444,12 @@ export const english = {
   "Chat with this API member. Text/code files can be attached. Images work only when the model supports them and the image toggle is on in Configure.": "Chat with this API member. Text/code files can be attached. Images work only when the model supports them and the image toggle is on in Configure.",
   "Chat with this local CLI member. Text/code files can be attached.": "Chat with this local CLI member. Text/code files can be attached.",
   "Session title is required": "Session title is required",
+  "Change photo": "Change photo",
+  "Remove photo": "Remove photo",
+  "Save the member first, then you can set a profile photo.": "Save the member first, then you can set a profile photo.",
+  "Please choose an image file": "Please choose an image file",
+  "Desktop only": "Desktop only",
+  "Saved key {0} — leave empty to keep it": "Saved key {0} — leave empty to keep it",
+  "Remove saved API key": "Remove saved API key",
+  "Deletes the stored key when you save. Leave empty above to keep it.": "Deletes the stored key when you save. Leave empty above to keep it.",
 } as const;

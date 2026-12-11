@@ -3,6 +3,7 @@
   --rail-hover: #ececea;
   --rail-active: #e6ebe4;
   --list-bg: #ffffff;
+  --bg-panel: #ffffff;
   --stage-bg: #fafaf9;
   --card-hover: #f6f6f4;
   --card-active: #e9efe8;
@@ -2877,6 +2878,7 @@ body,
   --rail-hover: #1b2234;
   --rail-active: #223028;
   --list-bg: #151b28;
+  --bg-panel: #1a2233;
   --stage-bg: #0f141f;
   --card-hover: #1b2334;
   --card-active: #223028;
@@ -4427,11 +4429,32 @@ body,
 }
 
 .direct-user-img {
-  max-width: 180px;
-  max-height: 140px;
-  border-radius: 8px;
-  object-fit: cover;
-  border: 1px solid rgba(255, 255, 255, 0.25);
+  display: block;
+  max-width: 100%;
+  max-height: 420px;
+  width: auto;
+  border-radius: 10px;
+  object-fit: contain;
+}
+
+/* Stack v0.5.44 (A1/B11): compact file cards in the direct user
+   bubble — group card shape, readable on the green bubble. */
+.direct-file-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+.group-bubble.user .direct-file-card {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.25);
+  color: #ffffff;
+}
+.group-bubble.user .direct-file-card .group-media-file-icon {
+  color: #ffffff;
+}
+.group-bubble.user .direct-file-card .group-media-file-meta {
+  color: rgba(255, 255, 255, 0.75);
 }
 
 .direct-user-file-pill {
@@ -13674,6 +13697,13 @@ body.wx-col-resizing * {
   flex: 1;
   min-width: 0;
 }
+/* Stack v0.5.44 (A2/B8): profile photo actions in the ext form. */
+.ext-avatar-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
 .ext-field { min-width: 0; }
 .ext-form-warning {
   padding: 9px 11px;
@@ -13854,7 +13884,7 @@ body.wx-col-resizing * {
   bottom: 0;
   z-index: 2;
   padding: 10px 0 2px;
-  background: var(--bg-panel, var(--bg));
+  background: var(--wx-mob-surface, var(--wx-card-bg, var(--bg-panel)));
   border-top: 1px solid var(--border);
 }
 .ext-modal-footer .btn {
@@ -13874,7 +13904,7 @@ body.wx-col-resizing * {
   min-width: 230px;
   padding: 6px;
   border-radius: 14px;
-  background: var(--wx-card-bg, var(--bg-panel));
+  background: var(--wx-mob-surface, var(--wx-card-bg, var(--bg-panel)));
   border: 1px solid var(--wx-border, var(--border));
   box-shadow: 0 10px 28px rgba(29, 43, 31, 0.2);
   animation: maam-header-menu-in 0.15s ease-out;
@@ -13919,7 +13949,7 @@ body.wx-col-resizing * {
   gap: 10px;
   padding: 10px 14px calc(env(safe-area-inset-bottom, 0px) + 14px);
   border-radius: 20px 20px 0 0;
-  background: var(--bg-panel, var(--bg));
+  background: var(--wx-mob-surface, var(--wx-card-bg, var(--bg-panel)));
   box-shadow: 0 -8px 32px rgba(15, 23, 42, 0.25);
   animation: maam-header-menu-in 0.16s ease-out;
 }
