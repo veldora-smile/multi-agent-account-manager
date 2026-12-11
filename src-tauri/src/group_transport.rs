@@ -172,6 +172,111 @@ pub fn build_cli_args_and_stdin(args: &[String], prompt: &str) -> (Vec<String>, 
   }
 }
 
+/// Stack v0.5.41 (A1): delay before retrying an HTTP 429 from an
+/// OpenAI-compatible API member. Pure — shared by the retry loop in
+/// execute_openai_api_turn and the harness. `attempt` is 1-based: the
+/// attempt that JUST got the 429. Only 429 ever retries (any other
+/// status returns None); attempt 3 is the last allowed, so it also
+/// returns None. A present Retry-After wins (seconds, or an HTTP
+/// date); otherwise exponential backoff 5 s -> 15 s. A Retry-After
+/// delay is capped at 120 s so one header cannot eat the whole
+/// Review stage budget (270/630 s).
+pub fn api_429_retry_delay(
+  status: u16,
+  attempt: u32,
+  retry_after: Option<&str>,
+) -> Option<Duration> {
+  if status != 429 || attempt >= 3 {
+    return None;
+  }
+  if let Some(raw) = retry_after {
+    if let Some(secs) = parse_retry_after_secs(raw) {
+      return Some(Duration::from_secs(secs.min(120)));
+    }
+  }
+  Some(Duration::from_secs(if attempt == 1 { 5 } else { 15 }))
+}
+
+/// Stack v0.5.41 (A1): parse a Retry-After value into seconds to
+/// wait from now. Plain seconds ("5") pass through; an IMF-fixdate
+/// ("Wed, 21 Oct 2015 07:28:00 GMT") is converted to epoch seconds
+/// and measured against now (0 when the date is already past). Pure;
+/// no date crate lives in this tree, so the civil-date math is
+/// hand-rolled (days-from-civil). Anything unparsable returns None
+/// and the caller falls back to the backoff.
+pub fn parse_retry_after_secs(raw: &str) -> Option<u64> {
+  let t = raw.trim();
+  if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+    return t.parse::<u64>().ok();
+  }
+  // IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT".
+  let after_weekday = t.split_once(',').map(|(_, rest)| rest.trim()).unwrap_or(t);
+  let mut parts = after_weekday.split_whitespace();
+  let day: u32 = parts.next()?.parse().ok()?;
+  let month = match parts.next()? {
+    "Jan" => 1,
+    "Feb" => 2,
+    "Mar" => 3,
+    "Apr" => 4,
+    "May" => 5,
+    "Jun" => 6,
+    "Jul" => 7,
+    "Aug" => 8,
+    "Sep" => 9,
+    "Oct" => 10,
+    "Nov" => 11,
+    "Dec" => 12,
+    _ => return None,
+  };
+  let year: i64 = parts.next()?.parse().ok()?;
+  let time = parts.next()?;
+  if parts.next() != Some("GMT") {
+    return None;
+  }
+  // The date must be a real calendar day — "32 Oct" is not a date
+  // the provider can mean, and silently mapping it to 1 Nov would
+  // wait a day longer than intended.
+  let max_day = match month {
+    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+    4 | 6 | 9 | 11 => 30,
+    2 => {
+      if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+        29
+      } else {
+        28
+      }
+    }
+    _ => return None,
+  };
+  if day == 0 || day > max_day {
+    return None;
+  }
+  let mut time_parts = time.split(':');
+  let hour: u64 = time_parts.next()?.parse().ok()?;
+  let min: u64 = time_parts.next()?.parse().ok()?;
+  let sec: u64 = time_parts.next()?.parse().ok()?;
+  if time_parts.next().is_some() || hour > 23 || min > 59 || sec > 60 {
+    return None;
+  }
+  let days = days_from_civil(year, month, day);
+  let target = (days * 86_400 + (hour * 3600 + min * 60 + sec) as i64).max(0) as u64;
+  let now = std::time::SystemTime::now()
+    .duration_since(std::time::UNIX_EPOCH)
+    .map(|d| d.as_secs())
+    .unwrap_or(0);
+  Some(target.saturating_sub(now))
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+  let y_adj = if month <= 2 { year - 1 } else { year };
+  let era = if y_adj >= 0 { y_adj } else { y_adj - 399 } / 400;
+  let yoe = y_adj - era * 400;
+  let mp = ((month + 9) % 12) as i64;
+  let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+  let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+  era * 146_097 + doe - 719_468
+}
+
 pub async fn execute_openai_api_turn<F>(
   agent: &ExternalAgentRecord,
   system_prompt: &str,
@@ -207,18 +312,76 @@ where
   });
 
   let body_bytes = serde_json::to_vec(&body).map_err(|e| format!("Failed to serialize the API request: {e}"))?;
-  let mut req = client
-    .post(&endpoint)
-    .header(reqwest::header::CONTENT_TYPE, "application/json")
-    .body(body_bytes);
-  if !agent.api_key.trim().is_empty() {
-    req = req.bearer_auth(agent.api_key.trim());
+  // Stack v0.5.41 (A1): retry ONLY HTTP 429 (and only on the initial
+  // POST, before streaming starts — a 429 cannot appear mid-stream).
+  // Any other status, and any transport error, still fail exactly
+  // once, as before. Max 3 attempts total; the wait is Retry-After
+  // when the provider sends one, else backoff 5 s -> 15 s (see
+  // api_429_retry_delay). The sleep is async and the total backoff
+  // (~20 s) fits the Review stage budget (270/630 s); the 1-on-1
+  // path has no turn timeout around this call, only the 120 s
+  // per-request client timeout.
+  let mut resp: reqwest::Response;
+  let mut attempt: u32 = 0;
+  let mut last_wait_secs: u64 = 0;
+  loop {
+    attempt += 1;
+    let mut req = client
+      .post(&endpoint)
+      .header(reqwest::header::CONTENT_TYPE, "application/json")
+      .body(body_bytes.clone());
+    if !agent.api_key.trim().is_empty() {
+      req = req.bearer_auth(agent.api_key.trim());
+    }
+    resp = req
+      .send()
+      .await
+      .map_err(|e| format!("Failed to call the model API: {e}"))?;
+    if resp.status().as_u16() != 429 {
+      break;
+    }
+    let retry_after = resp
+      .headers()
+      .get(reqwest::header::RETRY_AFTER)
+      .and_then(|v| v.to_str().ok())
+      .map(|s| s.to_string());
+    let raw_err = resp.text().await.unwrap_or_default();
+    let msg = serde_json::from_str::<Value>(&raw_err)
+      .ok()
+      .and_then(|v| {
+        v.get("error")
+          .and_then(|e| e.get("message"))
+          .and_then(|m| m.as_str())
+          .map(|s| s.to_string())
+      })
+      .unwrap_or_else(|| raw_err.chars().take(240).collect());
+    match api_429_retry_delay(429, attempt, retry_after.as_deref()) {
+      Some(delay) => {
+        last_wait_secs = delay.as_secs();
+        crate::diag_log::diag_log(&format!(
+          "[api-429] {} attempt {attempt} got HTTP 429 — waiting {}s before retry",
+          agent.name,
+          delay.as_secs()
+        ));
+        on_progress(format!(
+          "Dibatasi provider (429) — menunggu {} detik lalu mencoba lagi…",
+          delay.as_secs()
+        ));
+        tokio::time::sleep(delay).await;
+      }
+      None => {
+        let wait_hint = retry_after
+          .as_deref()
+          .and_then(parse_retry_after_secs)
+          .unwrap_or_else(|| last_wait_secs.max(15));
+        return Err(format!(
+          "HTTP 429: {} (sudah retry 3x, masih dibatasi — coba lagi dalam {} detik)",
+          msg.trim(),
+          wait_hint
+        ));
+      }
+    }
   }
-
-  let mut resp = req
-    .send()
-    .await
-    .map_err(|e| format!("Failed to call the model API: {e}"))?;
 
   let status = resp.status();
   if !status.is_success() {
@@ -530,8 +693,9 @@ where
 #[cfg(test)]
 mod tests {
   use super::{
-    build_cli_args_and_stdin, build_openai_endpoint, extract_openai_sse_delta,
-    normalize_external_agent_input,
+    api_429_retry_delay, build_cli_args_and_stdin, build_openai_endpoint,
+    extract_openai_sse_delta, normalize_external_agent_input, parse_retry_after_secs,
+    Duration,
   };
   use crate::storage::ExternalAgentKind;
 
@@ -617,5 +781,52 @@ mod tests {
     .expect("cli agent should succeed");
     assert_eq!(cli_ok.command, "claude");
     assert_eq!(cli_ok.account_key().provider_id.as_str(), "cli");
+  }
+
+  #[test]
+  fn api_429_retry_delay_backoff_and_stop() {
+    // Stack v0.5.41 (A1): no header -> 5 s after attempt 1, 15 s
+    // after attempt 2, stop after attempt 3 (max 3 attempts total).
+    assert_eq!(api_429_retry_delay(429, 1, None), Some(Duration::from_secs(5)));
+    assert_eq!(api_429_retry_delay(429, 2, None), Some(Duration::from_secs(15)));
+    assert_eq!(api_429_retry_delay(429, 3, None), None);
+    assert_eq!(api_429_retry_delay(429, 4, None), None);
+  }
+
+  #[test]
+  fn api_429_retry_delay_non_429_never_retries() {
+    // 401/404/500/200 must never retry, on any attempt.
+    for status in [200u16, 400, 401, 403, 404, 500, 502, 503] {
+      assert_eq!(api_429_retry_delay(status, 1, None), None);
+      assert_eq!(api_429_retry_delay(status, 2, Some("5")), None);
+    }
+  }
+
+  #[test]
+  fn api_429_retry_delay_retry_after_wins() {
+    // Retry-After seconds override the backoff on both attempts.
+    assert_eq!(api_429_retry_delay(429, 1, Some("2")), Some(Duration::from_secs(2)));
+    assert_eq!(api_429_retry_delay(429, 2, Some("30")), Some(Duration::from_secs(30)));
+    // ...but a huge header cannot eat the whole stage budget.
+    assert_eq!(api_429_retry_delay(429, 1, Some("3600")), Some(Duration::from_secs(120)));
+    // An unparsable header falls back to the backoff, not to None.
+    assert_eq!(api_429_retry_delay(429, 1, Some("soon")), Some(Duration::from_secs(5)));
+  }
+
+  #[test]
+  fn parse_retry_after_secs_shapes() {
+    assert_eq!(parse_retry_after_secs("0"), Some(0));
+    assert_eq!(parse_retry_after_secs("  7  "), Some(7));
+    assert_eq!(parse_retry_after_secs(""), None);
+    assert_eq!(parse_retry_after_secs("soon"), None);
+    assert_eq!(parse_retry_after_secs("Wed, 32 Oct 2015 07:28:00 GMT"), None);
+    assert_eq!(parse_retry_after_secs("Wed, 21 Foo 2015 07:28:00 GMT"), None);
+    assert_eq!(parse_retry_after_secs("Sat, 29 Feb 2025 07:28:00 GMT"), None);
+    // A date far in the past waits 0 s; a date far in the future
+    // waits a positive number of seconds.
+    assert_eq!(parse_retry_after_secs("Wed, 21 Oct 2015 07:28:00 GMT"), Some(0));
+    let far_future = parse_retry_after_secs("Wed, 21 Oct 2035 07:28:00 GMT")
+      .expect("future HTTP date must parse");
+    assert!(far_future > 86_400);
   }
 }

@@ -4742,6 +4742,13 @@ struct InnerState {
   /// than 6 h are re-uploaded (guest links expire in ~10 days).
   /// Bounded: the map is cleared when it grows past 50 entries.
   review_fallback_link_cache: HashMap<String, (String, String, u64)>,
+  /// Stack v0.5.41 (D1+D2): one background long-budget download per
+  /// (group, message, media index) currently running — the single
+  /// coordination point so the turn attach, the sweep attach, the
+  /// Sync path and the Review hold never start a second download of
+  /// the same file. In-memory only, per app session; a failed retry
+  /// removes its key, so a later re-attach may try once again.
+  daemon_long_retry_in_flight: std::collections::HashSet<(String, String, usize)>,
   /// Stack v0.5.25 (F6): late-sweep generation per (group, member) —
   /// bumped every time a new turn starts for that member, so a sweep
   /// spawned by an older turn can tell its results are stale and drop
@@ -5651,6 +5658,7 @@ impl SessionManager {
         review_forwarded_staged: HashMap::new(),
         review_round_live: HashMap::new(),
         review_fallback_link_cache: HashMap::new(),
+        daemon_long_retry_in_flight: std::collections::HashSet::new(),
         sweep_generation: HashMap::new(),
         account_page_errors: HashMap::new(),
         cookie_identity_hints: HashMap::new(),
@@ -26656,6 +26664,12 @@ impl SessionManager {
       };
 
       self.emit_snapshot(app, &snap);
+      // Stack v0.5.41 (D1): Sync writes m.media directly (not via
+      // update_group_message_media), so fire the background long
+      // retry for any raw daemon URL it just attached.
+      self
+        .kick_off_unresolved_daemon_downloads(app, &group_id, &msg_id)
+        .await;
       Ok(snap)
     }
 
@@ -29221,6 +29235,9 @@ impl SessionManager {
   /// Stack v0.5.40 (F1): hold the next dispatch when the last
   /// stage's reply promises files but recorded 0 media — the files
   /// are probably still on their way (late sweep lands at +25 s).
+  /// Stack v0.5.41 (D2): "recorded 0 media" means NO RESOLVABLE
+  /// media (see review_media_item_resolvable) — a raw metaaivm URL
+  /// counts as nothing, since its bytes never landed.
   fn review_should_hold_for_late_media(reply_text: &str, recorded_media_empty: bool) -> bool {
     recorded_media_empty && Self::review_reply_promises_files(reply_text)
   }
@@ -29364,16 +29381,79 @@ impl SessionManager {
     Some(tail.to_string())
   }
 
+  /// Stack v0.5.41 (D2): the SINGLE definition of "this media item
+  /// has bytes available" — a cache file that exists on disk and is
+  /// non-empty, or a data: URL with a non-empty decodable payload.
+  /// A raw metaaivm/sandbox URL with neither is NOT resolvable (its
+  /// bytes never landed on this phone). Every decision in the Review
+  /// forwarder uses this one predicate: the hold, collect/stage, and
+  /// late-forward — so "has media" can no longer mean three different
+  /// things. Pure except for the one disk-existence check.
+  fn review_media_item_resolvable(
+    item: &crate::storage::GroupMediaAttachment,
+    media_dir: &std::path::Path,
+  ) -> bool {
+    if let Some(cf) = item.cache_file.as_deref() {
+      if !cf.is_empty() {
+        if let Ok(md) = std::fs::metadata(media_dir.join(cf)) {
+          if md.len() > 0 {
+            return true;
+          }
+        }
+      }
+    }
+    if let Some(rest) = item.url.strip_prefix("data:") {
+      if let Some(payload) = rest.split(',').nth(1) {
+        if !payload.is_empty() {
+          use base64::Engine;
+          if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(payload) {
+            return !bytes.is_empty();
+          }
+        }
+      }
+    }
+    false
+  }
+
+  /// Stack v0.5.41 (D2): is this unresolvable item a file that FAILED
+  /// to download (as opposed to a plain web link that was never meant
+  /// to be downloaded)? Only daemon-origin items count: a daemon ref
+  /// (sandbox://, /fs/raw/, /media/raw/), a metaaivm URL whose path
+  /// embeds a workspace rel-path, any metaaivm-host URL, or the same
+  /// shapes on origin_url. A plain https link to another host is
+  /// skipped silently, as before — it gets no "failed to download"
+  /// note. Pure.
+  fn review_media_item_is_failed_download(item: &crate::storage::GroupMediaAttachment) -> bool {
+    let daemon_origin = |url: &str| -> bool {
+      crate::protocol_client::muse_is_daemon_ref_str(url)
+        || crate::protocol_muse::muse_media_url_daemon_rel(url).is_some()
+        || crate::protocol_muse::muse_url_is_metaaivm_host(url)
+    };
+    daemon_origin(&item.url)
+      || item
+        .origin_url
+        .as_deref()
+        .map(daemon_origin)
+        .unwrap_or(false)
+  }
+
   /// Stack v0.5.38: resolve one forwarded media item to bytes. Same
   /// sources as the group media cache: the cached file first, then a
   /// data: URL payload. Origin URLs are NOT re-downloaded here — a
   /// stage bubble's media whose cache is gone and whose origin cannot
   /// be read from disk is skipped, never retried, so forwarding can
-  /// never stall a Review round on the network.
+  /// never stall a Review round on the network. The re-download
+  /// lives in the background D1 retry (kick_off_unresolved_daemon_
+  /// downloads, fired when the media first attaches); stage only
+  /// reads what is already resolvable (see
+  /// review_media_item_resolvable, the single predicate).
   fn review_forwarded_media_bytes(
     item: &crate::storage::GroupMediaAttachment,
     media_dir: &std::path::Path,
   ) -> Option<Vec<u8>> {
+    if !Self::review_media_item_resolvable(item, media_dir) {
+      return None;
+    }
     if let Some(cf) = item.cache_file.as_deref() {
       if !cf.is_empty() {
         if let Ok(bytes) = std::fs::read(media_dir.join(cf)) {
@@ -29526,9 +29606,14 @@ impl SessionManager {
   ) -> (
     Vec<(String, crate::storage::StagedAttachment)>,
     Vec<(String, String, u64, String)>,
+    Vec<(String, String)>,
   ) {
     let mut staged: Vec<(String, crate::storage::StagedAttachment)> = Vec::new();
     let mut links: Vec<(String, String, u64, String)> = Vec::new();
+    // Stack v0.5.41 (D2): (author, name) of items whose bytes never
+    // landed AND whose origin is a daemon file — the next member gets
+    // a "failed to download" note for these instead of silence.
+    let mut failed: Vec<(String, String)> = Vec::new();
     let mut guest_token = {
       let locked = self.inner.lock().await;
       locked.store.settings.gofile_guest_token.clone()
@@ -29543,9 +29628,20 @@ impl SessionManager {
         continue;
       };
       let Some(bytes) = Self::review_forwarded_media_bytes(item, media_dir) else {
-        crate::diag_log::diag_log(&format!(
-          "[review-forward] skip unresolvable media from {author}: {name}"
-        ));
+        // Stack v0.5.41 (D2): never silently skip a daemon file that
+        // failed to download — record it for the failed-download note
+        // (prepare builds it). A plain web link is still skipped
+        // silently, as before: it was never a download.
+        if Self::review_media_item_is_failed_download(item) {
+          crate::diag_log::diag_log(&format!(
+            "[review-forward] unresolvable daemon media from {author}: {name} (noted as failed download, not silently skipped)"
+          ));
+          failed.push((author.clone(), name));
+        } else {
+          crate::diag_log::diag_log(&format!(
+            "[review-forward] skip unresolvable media from {author}: {name}"
+          ));
+        }
         continue;
       };
       let size = bytes.len() as u64;
@@ -29643,7 +29739,7 @@ impl SessionManager {
         },
       ));
     }
-    (staged, links)
+    (staged, links, failed)
   }
 
   /// Stack v0.5.38: prepare the media forwarding for one Review stage
@@ -29669,6 +29765,12 @@ impl SessionManager {
   /// media is there. Oversize files (>50 MB) are forwarded as
   /// public Gofile links (see stage_review_forwarded_media) and
   /// named in a second note line after the staged-files note.
+  /// Stack v0.5.41 (D2): "0 media" now means 0 RESOLVABLE media —
+  /// a raw metaaivm URL no longer counts — and files that still do
+  /// not resolve after the hold are named in a third note line
+  /// (review_forwarded_failed_fmt) instead of being silently
+  /// skipped. The signature of this fn is FROZEN (R17 in 0.5.42
+  /// builds on it): only the body changed.
   async fn prepare_review_forwarded_media(
     &self,
     prompts: &'static GroupPromptStrings,
@@ -29694,17 +29796,28 @@ impl SessionManager {
         .collect()
     };
     // Stack v0.5.40 (F1): hold the dispatch when the last stage's
-    // reply promises files but the store still shows 0 media.
+    // reply promises files but the store still shows no RESOLVABLE
+    // media. Stack v0.5.41 (D2): a raw metaaivm URL counts as NO
+    // media — the 0.5.40 hold never fired for it (media recorded 1),
+    // so Miller was dispatched while the file was still missing.
+    // During the hold the background D1 retry (fired when the media
+    // first attached) may resolve the file; the loop breaks early
+    // the moment any item becomes resolvable. The hold itself never
+    // downloads — it only polls the store, max 35 s.
+    let media_dir = self.media_cache_dir();
     let mut held = false;
     if let Some((last_mid, _, last_text)) = completed.last() {
-      let last_empty = completed_media
+      let last_has_resolvable = completed_media
         .last()
-        .map(|(_, m)| m.is_empty())
-        .unwrap_or(true);
-      if Self::review_should_hold_for_late_media(last_text, last_empty) {
+        .map(|(_, m)| {
+          m.iter()
+            .any(|it| Self::review_media_item_resolvable(it, &media_dir))
+        })
+        .unwrap_or(false);
+      if Self::review_should_hold_for_late_media(last_text, !last_has_resolvable) {
         held = true;
         crate::diag_log::diag_log(&format!(
-          "[review-forward] hold dispatch group={group_id} stage={last_mid} (reply promises files, 0 media — waiting for late sweep, max {}s)",
+          "[review-forward] hold dispatch group={group_id} stage={last_mid} (reply promises files, 0 resolvable media — waiting for late sweep / D1 retry, max {}s)",
           Self::REVIEW_LATE_MEDIA_HOLD_MAX_SECS
         ));
         let mut waited_secs = 0u64;
@@ -29715,7 +29828,7 @@ impl SessionManager {
           ))
           .await;
           waited_secs += Self::REVIEW_LATE_MEDIA_HOLD_POLL_SECS;
-          let has_media = {
+          let has_resolvable = {
             let locked = self.inner.lock().await;
             locked
               .store
@@ -29723,10 +29836,14 @@ impl SessionManager {
               .iter()
               .find(|g| g.id == group_id)
               .and_then(|g| g.messages.iter().find(|m| m.id == *last_mid))
-              .map(|m| !m.media.is_empty())
+              .map(|m| {
+                m.media
+                  .iter()
+                  .any(|it| Self::review_media_item_resolvable(it, &media_dir))
+              })
               .unwrap_or(false)
           };
-          if has_media {
+          if has_resolvable {
             arrived = true;
             break;
           }
@@ -29766,8 +29883,7 @@ impl SessionManager {
         .unwrap_or_else(|| member_key.uuid.chars().take(6).collect())
     };
     let staging_dir = self.staging_dir().await;
-    let media_dir = self.media_cache_dir();
-    let (staged_pairs, link_items) = self
+    let (staged_pairs, link_items, failed_items) = self
       .stage_review_forwarded_media(&staging_dir, &media_dir, &member_key.uuid, &forwarded)
       .await;
     if !staged_pairs.is_empty() {
@@ -29794,6 +29910,17 @@ impl SessionManager {
       notes.push(GroupPromptStrings::fill(
         prompts.review_forwarded_link_fmt,
         &link_str,
+      ));
+    }
+    // Stack v0.5.41 (D2): files that were in an earlier stage's
+    // message but never resolved are NAMED here, never silently
+    // dropped — the next member (and the Final draft, per Review rule
+    // 0.5.25 no. 7) must know that part is missing.
+    let failed_str = Self::review_forwarded_media_note_list(&failed_items);
+    if !failed_str.is_empty() {
+      notes.push(GroupPromptStrings::fill(
+        prompts.review_forwarded_failed_fmt,
+        &failed_str,
       ));
     }
     notes.join("\n")
@@ -29884,11 +30011,26 @@ impl SessionManager {
     };
     let staging_dir = self.staging_dir().await;
     let media_dir = self.media_cache_dir();
+    // Stack v0.5.41 (D2): the same "resolvable" definition as the
+    // hold and the stage — an item that finally resolved (cache file
+    // landed via the D1 retry) is forwarded onward; an item that is
+    // still unresolvable is left to the next stage's prepare, which
+    // names it in the failed-download note instead of dropping it.
     let items: Vec<(String, crate::storage::GroupMediaAttachment)> = added
       .iter()
+      .filter(|a| Self::review_media_item_resolvable(a, &media_dir))
       .map(|a| (source_alias.clone(), a.clone()))
       .collect();
-    let (staged_pairs, link_items) = self
+    if items.len() != added.len() {
+      crate::diag_log::diag_log(&format!(
+        "[review-forward] late media for pending stage {target_alias} has {} still-unresolvable item(s) — left to its prepare failed note",
+        added.len() - items.len()
+      ));
+    }
+    if items.is_empty() {
+      return;
+    }
+    let (staged_pairs, link_items, _failed_items) = self
       .stage_review_forwarded_media(&staging_dir, &media_dir, &target_uuid, &items)
       .await;
     if !link_items.is_empty() {
@@ -30415,6 +30557,267 @@ impl SessionManager {
     ("ok", Some(new_file))
   }
 
+  /// Stack v0.5.41 (D1+D2): fire ONE background long-budget download
+  /// for every media item on this message whose bytes never landed
+  /// (raw metaaivm/sandbox URL, no cache file, no data: payload) and
+  /// whose origin is a daemon file. This is the single trigger for
+  /// the D1 retry — the turn attach, the sweep attach and the Sync
+  /// path all funnel through here (or call this directly), so the
+  /// retry is never started twice for the same file: the
+  /// daemon_long_retry_in_flight set (group, msg, index) is the
+  /// coordination point, and the Review hold only POLLS the store
+  /// while the retry runs. A retry that succeeds writes the file
+  /// into the media cache and points the attachment at it (same
+  /// shape as repair_media_attachment); the next prepare / sweep /
+  /// late-forward then sees a resolvable item. A retry that fails
+  /// removes its key and logs — it never fails the round, never
+  /// blocks a dispatch, and never retries again until the item is
+  /// re-attached. Plain web links are never retried (not daemon
+  /// origin), and an item with no sender account is skipped (no
+  /// cookie/proxy to download with).
+  async fn kick_off_unresolved_daemon_downloads(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+  ) {
+    let media_dir = self.media_cache_dir();
+    let (sender, jobs): (Option<AccountKey>, Vec<(usize, String, String)>) = {
+      let mut locked = self.inner.lock().await;
+      // Clone the sender + media out first: the message borrows
+      // `locked`, and the in-flight insert below needs `locked`
+      // mutably — the two borrows cannot overlap.
+      let Some((sender, media)) = locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+        .map(|m| (m.sender.clone(), m.media.clone()))
+      else {
+        return;
+      };
+      let mut jobs = Vec::new();
+      for (index, item) in media.iter().enumerate() {
+        if Self::review_media_item_resolvable(item, &media_dir) {
+          continue;
+        }
+        if !Self::review_media_item_is_failed_download(item) {
+          continue;
+        }
+        let key = (group_id.to_string(), msg_id.to_string(), index);
+        if !locked.daemon_long_retry_in_flight.insert(key) {
+          continue;
+        }
+        let origin = item
+          .origin_url
+          .clone()
+          .filter(|u| {
+            crate::protocol_client::muse_is_daemon_ref_str(u)
+              || crate::protocol_muse::muse_media_url_daemon_rel(u).is_some()
+          })
+          .unwrap_or_else(|| item.url.clone());
+        let name =
+          Self::media_item_filename(item).unwrap_or_else(|| "file".to_string());
+        jobs.push((index, origin, name));
+      }
+      (sender, jobs)
+    };
+    let Some(sender) = sender else {
+      for (index, _, _) in &jobs {
+        let mut locked = self.inner.lock().await;
+        locked
+          .daemon_long_retry_in_flight
+          .remove(&(group_id.to_string(), msg_id.to_string(), *index));
+      }
+      return;
+    };
+    for (index, origin, name) in jobs {
+      let mgr = Arc::clone(self);
+      let app = app.clone();
+      let group_id = group_id.to_string();
+      let msg_id = msg_id.to_string();
+      let sender = sender.clone();
+      tauri::async_runtime::spawn(async move {
+        mgr
+          .run_daemon_long_retry(app, group_id, msg_id, index, origin, name, sender)
+          .await;
+      });
+    }
+  }
+
+  /// Stack v0.5.41 (D1): one background long retry (see
+  /// kick_off_unresolved_daemon_downloads). Opens a fresh Noise
+  /// connection as the sender, streams the file to the media cache
+  /// with the ~120 s shared budget, and — on success — points the
+  /// attachment at the cache file via update_group_message_media
+  /// (which re-runs the kick-off check, but this item's key is still
+  /// in flight, so it cannot respawn itself). The key is removed
+  /// when the task ends, success or failure. A partial download is
+  /// removed, never left as a cache file.
+  async fn run_daemon_long_retry(
+    self: &Arc<Self>,
+    app: AppHandle,
+    group_id: String,
+    msg_id: String,
+    index: usize,
+    origin: String,
+    name: String,
+    sender: AccountKey,
+  ) {
+    let key = (group_id.clone(), msg_id.clone(), index);
+    // The key is ALWAYS removed here, success or failure — the
+    // inner fn owns every early return, so no failure path can
+    // leak the key and block a later retry forever.
+    self
+      .run_daemon_long_retry_inner(&app, &group_id, &msg_id, index, &origin, &name, &sender)
+      .await;
+    let mut locked = self.inner.lock().await;
+    locked.daemon_long_retry_in_flight.remove(&key);
+  }
+
+  /// Stack v0.5.41 (D1): the retry itself (see
+  /// kick_off_unresolved_daemon_downloads). Opens a fresh Noise
+  /// connection as the sender, streams the file to the media cache
+  /// with the ~120 s shared budget, and — on success — points the
+  /// attachment at the cache file. The store update is done INLINE
+  /// under the lock (never via update_group_message_media): that fn
+  /// re-enters kick_off, which would close a spawn cycle
+  /// (retry -> update -> kick_off -> spawn retry) and make this
+  /// task's future !Send. A partial download is removed, never
+  /// left as a cache file. Returns the cache file name on success.
+  async fn run_daemon_long_retry_inner(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    index: usize,
+    origin: &str,
+    name: &str,
+    sender: &AccountKey,
+  ) -> Option<String> {
+    let started_ms = now_ms();
+    let media_dir = self.media_cache_dir();
+    let proxy_url = {
+      let locked = self.inner.lock().await;
+      locked
+        .store
+        .accounts
+        .iter()
+        .find(|a| a.provider_id == sender.provider_id && a.uuid == sender.uuid)
+        .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok())
+        .flatten()
+    };
+    let Ok(client) =
+      crate::protocol_client::build_protocol_http_client(proxy_url.as_ref(), 20)
+    else {
+      crate::diag_log::diag_log(&format!(
+        "[muse-media] long retry: no HTTP client for {origin}"
+      ));
+      return None;
+    };
+    let cookie = match self
+      .read_protocol_cookie_header_for_key(app, sender)
+      .await
+    {
+      Ok(c) => c,
+      Err(e) => {
+        crate::diag_log::diag_log(&format!(
+          "[muse-media] long retry: no cookie for {origin}: {e}"
+        ));
+        return None;
+      }
+    };
+    if std::fs::create_dir_all(&media_dir).is_err() {
+      return None;
+    }
+    let short = &sender.uuid[..sender.uuid.len().min(8)];
+    let dest_name = format!(
+      "dl-{}-{}-{}",
+      short,
+      now_ms(),
+      crate::storage::sanitize_media_cache_name(name)
+    );
+    let dest_path = media_dir.join(&dest_name);
+    let budget =
+      std::time::Duration::from_secs(crate::protocol_muse::MUSE_DAEMON_LONG_RETRY_BUDGET_SECS);
+    let res = crate::protocol_muse::fetch_muse_daemon_file_to_disk_via_noise(
+      &client,
+      proxy_url.as_ref(),
+      &cookie,
+      origin,
+      &dest_path,
+      budget,
+    )
+    .await;
+    let Some((size, _mime)) = res else {
+      let _ = std::fs::remove_file(&dest_path);
+      crate::diag_log::diag_log(&format!(
+        "[muse-media] long retry failed for {origin} ({} ms)",
+        now_ms().saturating_sub(started_ms)
+      ));
+      return None;
+    };
+    crate::storage::prune_media_dir(&media_dir, crate::storage::MEDIA_DIR_MAX_BYTES);
+    // Adopt the download under the store lock: re-find the slot
+    // (a sweep may have merged media since the kick-off) and only
+    // point it at the cache file when it still holds the same
+    // unresolved file. Index-based (no live borrow crosses the
+    // save), and on a save failure the pointer rolls back (same
+    // rule as update_group_message_media, E7).
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let gi = locked
+        .store
+        .group_chats
+        .iter()
+        .position(|g| g.id == group_id);
+      let mi = gi.and_then(|gi| {
+        locked.store.group_chats[gi]
+          .messages
+          .iter()
+          .position(|m| m.id == msg_id)
+      });
+      let Some((gi, mi)) = gi.zip(mi) else {
+        let _ = std::fs::remove_file(&dest_path);
+        return None;
+      };
+      let adoptable = {
+        let Some(item) = locked.store.group_chats[gi].messages[mi]
+          .media
+          .get(index)
+        else {
+          let _ = std::fs::remove_file(&dest_path);
+          return None;
+        };
+        (item.url == origin || item.origin_url.as_deref() == Some(origin))
+          && !Self::review_media_item_resolvable(item, &media_dir)
+      };
+      if !adoptable {
+        let _ = std::fs::remove_file(&dest_path);
+        return None;
+      }
+      locked.store.group_chats[gi].messages[mi].media[index].cache_file =
+        Some(dest_name.clone());
+      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+        locked.store.group_chats[gi].messages[mi].media[index].cache_file = None;
+        let _ = std::fs::remove_file(&dest_path);
+        crate::diag_log::diag_log(&format!(
+          "[muse-media] long retry save failed for {origin}, rolled back: {err}"
+        ));
+        return None;
+      }
+      self.mark_store_dirty();
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    crate::diag_log::diag_log(&format!(
+      "[muse-media] long retry resolved {origin} -> {dest_name} ({size} bytes, {} ms)",
+      now_ms().saturating_sub(started_ms)
+    ));
+    Some(dest_name)
+  }
+
   async fn update_group_message_media(
     self: &Arc<Self>,
     app: &AppHandle,
@@ -30461,6 +30864,12 @@ impl SessionManager {
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);
+    // Stack v0.5.41 (D1): media that just attached as a raw daemon
+    // URL (bytes never landed) gets its one background long retry
+    // now — the Review hold polls for exactly this.
+    self
+      .kick_off_unresolved_daemon_downloads(app, group_id, msg_id)
+      .await;
   }
 
   /// JS snapshot of the visible media in a member webview page: returns

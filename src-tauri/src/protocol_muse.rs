@@ -27,6 +27,20 @@ const MUSE_FS_CHUNK_BYTES: usize = 524_288;
 /// or POST /fs/read) — the group file cap (50 MB), not upstream's
 /// 12 MiB image / 25 MiB other limits.
 pub(crate) const MUSE_DAEMON_DOWNLOAD_MAX_BYTES: usize = 50 * 1024 * 1024;
+/// Stack v0.5.41 (D1): total budget for the ONE long retry of a
+/// daemon download that timed out on the fast path (15 s / 60 s per
+/// leg). A 51 MB file over Noise needs far more than 15 s; the retry
+/// shares this single deadline across ALL its legs (GET /fs/raw +
+/// POST /fs/read variants), so the worst case is bounded at ~120 s.
+/// It must fit the Review hold (35 s is only the poll window — the
+/// retry runs in the background and may land after it) and the
+/// Review stage timeout (270/630 s).
+pub(crate) const MUSE_DAEMON_LONG_RETRY_BUDGET_SECS: u64 = 120;
+/// Stack v0.5.41 (D1): max bytes the long retry streams to disk.
+/// Disk-bound, not Vec-bound — the fast path's 50 MB in-memory cap
+/// does NOT apply here (a 51 MB file must be downloadable at all);
+/// the bound is disk space + the media-dir prune cap (500 MB).
+pub(crate) const MUSE_DAEMON_LONG_RETRY_MAX_BYTES: u64 = 512 * 1024 * 1024;
 /// Stack v0.5.24 (F7): adaptive poll deadline — a turn carrying
 /// >= 10 MB of attachments gets 600 s (Muse is slow processing big
 /// files; phone-proven: 10 MB+ replies arrive, just late), anything
@@ -990,6 +1004,58 @@ struct MuseNoiseConn {
   queued_sub_lines: VecDeque<(u64, String)>,
 }
 
+/// Stack v0.5.41 (D1): the payload half of fetch_daemon_file_bytes_
+/// timeout, factored out verbatim so the harness can test it. A leg's
+/// raw response bytes become (file bytes, detected mime), or None
+/// when the payload is over max_bytes. A 0-byte file is a file
+/// (v0.5.37 M13). A JSON envelope ({...} with data_base64 /
+/// content_base64 / content / data) is decoded first; anything else
+/// is the raw file bytes. Pure.
+fn muse_extract_daemon_payload_bytes(
+  bytes: Vec<u8>,
+  max_bytes: usize,
+) -> Option<(Vec<u8>, Option<String>)> {
+  if bytes.is_empty() {
+    return Some((Vec::new(), None));
+  }
+  if bytes.first().copied() == Some(0x7B) {
+    if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
+      let mime_opt = val
+        .get("mime_type")
+        .or_else(|| val.get("content_type"))
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+      if let Some(b64) = val
+        .get("data_base64")
+        .or_else(|| val.get("content_base64"))
+        .or_else(|| val.get("content"))
+        .or_else(|| val.get("data"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+      {
+        let pure_b64 = b64
+          .strip_prefix("data:")
+          .and_then(|rest| rest.split_once(',').map(|(_, p)| p))
+          .unwrap_or(b64);
+        if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(pure_b64) {
+          if !decoded.is_empty() && decoded.len() <= max_bytes {
+            let detected = detect_mime_from_magic(&decoded)
+              .map(ToString::to_string)
+              .or(mime_opt);
+            return Some((decoded, detected));
+          }
+        }
+      }
+    }
+  }
+  if bytes.len() <= max_bytes {
+    let detected = detect_mime_from_magic(&bytes).map(ToString::to_string);
+    return Some((bytes, detected));
+  }
+  None
+}
+
 impl MuseNoiseConn {
   fn alloc_stream_id(&mut self) -> u64 {
     let id = self.next_stream_id;
@@ -1271,6 +1337,84 @@ impl MuseNoiseConn {
     Ok((resp_status, resp_bytes))
   }
 
+  // Stack v0.5.41 (D1): unary_raw's loop verbatim, but the response
+  // body streams into `dest` chunk by chunk instead of accumulating
+  // in a Vec — a 51 MB (or bigger) file must never sit whole in
+  // memory on this path. `deadline` is SHARED with the other legs of
+  // the same long retry (not a fresh per-leg timeout), and `max_bytes`
+  // aborts the leg when the file exceeds the long-retry cap. Returns
+  // (status, bytes written). A partial file is left on disk for the
+  // caller to remove; nothing is returned on error.
+  async fn unary_raw_to_file(
+    &mut self,
+    service: u64,
+    verb: &str,
+    path: &str,
+    body: &[u8],
+    deadline: tokio::time::Instant,
+    dest: &mut std::fs::File,
+    max_bytes: u64,
+  ) -> Result<(u64, u64), String> {
+    use std::io::Write;
+    let target_sid = self.alloc_stream_id();
+    self.send_request_with_id(target_sid, service, verb, path, body).await?;
+
+    let mut resp_status = 200u64;
+    let mut written: u64 = 0;
+    loop {
+      let now = tokio::time::Instant::now();
+      if now >= deadline {
+        return Err(format!("Muse Noise request {path} timed out"));
+      }
+      let ev = self.read_next_event(deadline - now).await.map_err(|e| match e {
+        MuseReadErr::Timeout => format!("Muse Noise request {path} timed out"),
+        MuseReadErr::Fatal(msg) => msg,
+      })?;
+      match ev {
+        MuseStreamEvent::Response { stream_id, status, body, end_body } => {
+          if stream_id == target_sid {
+            resp_status = status;
+            written += body.len() as u64;
+            if written > max_bytes {
+              return Err(format!("Muse Noise request {path} over long-retry cap"));
+            }
+            dest.write_all(&body).map_err(|e| {
+              format!("Muse Noise request {path} file write failed: {e}")
+            })?;
+            if end_body {
+              break;
+            }
+          } else {
+            self.push_sub_bytes(stream_id, &body);
+          }
+        }
+        MuseStreamEvent::BodyChunk { stream_id, data, end_body } => {
+          if stream_id == target_sid {
+            written += data.len() as u64;
+            if written > max_bytes {
+              return Err(format!("Muse Noise request {path} over long-retry cap"));
+            }
+            dest.write_all(&data).map_err(|e| {
+              format!("Muse Noise request {path} file write failed: {e}")
+            })?;
+            if end_body {
+              break;
+            }
+          } else {
+            self.push_sub_bytes(stream_id, &data);
+          }
+        }
+        MuseStreamEvent::Reset { stream_id, code, reason } => {
+          if stream_id == target_sid {
+            return Err(format!("Muse Noise {path} reset ({code}): {reason}"));
+          }
+        }
+      }
+    }
+
+    Ok((resp_status, written))
+  }
+
   async fn unary_json(
     &mut self,
     service: u64,
@@ -1327,51 +1471,12 @@ impl MuseNoiseConn {
     let mut seen = std::collections::HashSet::new();
     cand_paths.retain(|p| seen.insert(p.clone()));
 
-    let extract_payload_bytes = |bytes: Vec<u8>| -> Option<(Vec<u8>, Option<String>)> {
-      // Stack v0.5.37 (M13): a 0-byte file is a file — let it through
-      // (the HTTP leg already keeps the card; the daemon leg used to
-      // drop it entirely). cache_media_bytes writes empty files fine
-      // and dedup treats them correctly.
-      if bytes.is_empty() {
-        return Some((Vec::new(), None));
-      }
-      if bytes.first().copied() == Some(b'{') {
-        if let Ok(val) = serde_json::from_slice::<Value>(&bytes) {
-          let mime_opt = val
-            .get("mime_type")
-            .or_else(|| val.get("content_type"))
-            .and_then(|v| v.as_str())
-            .map(ToString::to_string);
-          if let Some(b64) = val
-            .get("data_base64")
-            .or_else(|| val.get("content_base64"))
-            .or_else(|| val.get("content"))
-            .or_else(|| val.get("data"))
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-          {
-            let pure_b64 = b64
-              .strip_prefix("data:")
-              .and_then(|rest| rest.split_once(',').map(|(_, p)| p))
-              .unwrap_or(b64);
-            if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(pure_b64) {
-              if !decoded.is_empty() && decoded.len() <= max_bytes {
-                let detected = detect_mime_from_magic(&decoded)
-                  .map(ToString::to_string)
-                  .or(mime_opt);
-                return Some((decoded, detected));
-              }
-            }
-          }
-        }
-      }
-      if bytes.len() <= max_bytes {
-        let detected = detect_mime_from_magic(&bytes).map(ToString::to_string);
-        return Some((bytes, detected));
-      }
-      None
-    };
+    // Stack v0.5.41 (D1): payload decoding lives in
+    // muse_extract_daemon_payload_bytes (free fn, harness-tested);
+    // this method only runs the legs. The fast path itself is
+    // UNCHANGED: same legs, same per-leg timeout, same 50 MB cap.
+    let extract_payload_bytes =
+      |bytes: Vec<u8>| muse_extract_daemon_payload_bytes(bytes, max_bytes);
 
     for cand_rel in &cand_paths {
       let encoded_rel = cand_rel
@@ -1476,6 +1581,266 @@ impl MuseNoiseConn {
     self
       .fetch_daemon_file_bytes_timeout(raw_path, max_bytes, Duration::from_secs(15))
       .await
+  }
+
+  // Stack v0.5.41 (D1): the ONE long retry for a daemon download
+  // whose fast path timed out (the 2026-12-11 05:47 case: a 51 MB
+  // .bin died at 15 s per leg on GET /fs/raw, then the /fs/read legs
+  // 422'd). Same legs as the fast path (GET /fs/raw, then POST
+  // /fs/read with both path spellings), but ONE shared budget
+  // (MUSE_DAEMON_LONG_RETRY_BUDGET_SECS, ~120 s) across all legs —
+  // not 120 s per leg — and the bytes STREAM to `dest_path` chunk by
+  // chunk instead of accumulating in a Vec (the fast path's 50 MB
+  // in-memory cap does not apply; the bound is the long-retry cap +
+  // disk space). A .part temp file is used per leg and renamed to
+  // dest only on success, so a failed leg never leaves a truncated
+  // file behind as the download. Returns (bytes, detected mime).
+  // Logs every leg + the final outcome to Diagnosis, so the next
+  // phone log proves whether the retry finished, and how fast.
+  // A /fs/read leg answers with a JSON envelope (base64 payload);
+  // that leg transiently holds the base64 string while decoding it
+  // to dest — the GET leg (the expected success path for real files)
+  // is fully streaming. Callers: the background retry in
+  // session_manager.rs (kick_off_unresolved_daemon_downloads), NOT
+  // the turn extractor — the extractor has no cache dir to write to
+  // (see cache_media_attachments in session_manager.rs).
+  async fn fetch_daemon_file_to_disk(
+    &mut self,
+    raw_path: &str,
+    dest_path: &std::path::Path,
+    budget: Duration,
+  ) -> Option<(u64, Option<String>)> {
+    use std::io::Read;
+    let started = tokio::time::Instant::now();
+    let deadline = started + budget;
+    let Some(rel) = normalize_muse_daemon_rel_path(raw_path) else {
+      return None;
+    };
+    let mut cand_paths = vec![rel.clone()];
+    if !rel.starts_with("workspace/") {
+      cand_paths.push(format!("workspace/{rel}"));
+    } else if let Some(stripped) = rel.strip_prefix("workspace/") {
+      if !stripped.is_empty() {
+        cand_paths.push(stripped.to_string());
+      }
+    }
+    let mut seen = std::collections::HashSet::new();
+    cand_paths.retain(|p| seen.insert(p.clone()));
+    let part_path = dest_path.with_extension("part");
+    let _ = std::fs::remove_file(&part_path);
+
+    // Mime from the first bytes of a finished file (same detector
+    // as the fast path) — reads at most 512 bytes, never the file.
+    let mime_of_file = |p: &std::path::Path| -> Option<String> {
+      let mut f = std::fs::File::open(p).ok()?;
+      let mut head = [0u8; 512];
+      let n = f.read(&mut head).ok()?;
+      detect_mime_from_magic(&head[..n]).map(ToString::to_string)
+    };
+    // A /fs/read leg's temp file becomes the download when it holds
+    // raw bytes; when it holds a JSON envelope, the base64 payload
+    // inside is stream-decoded to dest instead.
+    let finish_read_leg =
+      |tmp: &std::path::Path, dest: &std::path::Path| -> Option<(u64, Option<String>)> {
+        let mut first = [0u8; 1];
+        {
+          let mut f = std::fs::File::open(tmp).ok()?;
+          // Empty temp file: an empty download is still a file (M13).
+          if f.read(&mut first).ok()? == 0 {
+            std::fs::rename(tmp, dest).ok()?;
+            return Some((0, None));
+          }
+        }
+        if first[0] != 0x7B {
+          let size = std::fs::metadata(tmp).ok()?.len();
+          let mime = mime_of_file(tmp);
+          std::fs::rename(tmp, dest).ok()?;
+          return Some((size, mime));
+        }
+        let file = std::fs::File::open(tmp).ok()?;
+        let val: Value = serde_json::from_reader(file).ok()?;
+        let mime_opt = val
+          .get("mime_type")
+          .or_else(|| val.get("content_type"))
+          .and_then(|v| v.as_str())
+          .map(ToString::to_string);
+        let b64 = val
+          .get("data_base64")
+          .or_else(|| val.get("content_base64"))
+          .or_else(|| val.get("content"))
+          .or_else(|| val.get("data"))
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())?;
+        let pure_b64 = b64
+          .strip_prefix("data:")
+          .and_then(|rest| rest.split_once(',').map(|(_, p)| p))
+          .unwrap_or(b64);
+        let mut dest_file = std::fs::File::create(dest).ok()?;
+        let cursor = std::io::Cursor::new(pure_b64.as_bytes());
+        let mut decoder = base64::read::DecoderReader::new(
+          cursor,
+          &base64::engine::general_purpose::STANDARD,
+        );
+        let decoded_len = match std::io::copy(&mut decoder, &mut dest_file) {
+          Ok(n) => n,
+          Err(_) => {
+            drop(dest_file);
+            let _ = std::fs::remove_file(dest);
+            return None;
+          }
+        };
+        dest_file.sync_all().ok();
+        drop(dest_file);
+        let _ = std::fs::remove_file(tmp);
+        if decoded_len == 0 {
+          let _ = std::fs::remove_file(dest);
+          return None;
+        }
+        let mime = mime_of_file(dest).or(mime_opt);
+        Some((decoded_len, mime))
+      };
+
+    for cand_rel in &cand_paths {
+      if tokio::time::Instant::now() >= deadline {
+        break;
+      }
+      let encoded_rel = cand_rel
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .map(muse_percent_encode_path_segment)
+        .collect::<Vec<_>>()
+        .join("/");
+      if encoded_rel.is_empty() {
+        continue;
+      }
+      let raw_endpoint = format!("/fs/raw/{encoded_rel}");
+      let abs_fs_path = format!("/{cand_rel}");
+      let mut part_file = match std::fs::File::create(&part_path) {
+        Ok(f) => f,
+        Err(e) => {
+          crate::diag_log::diag_log(&format!(
+            "[muse-media] long retry: cannot create temp file {}: {e}",
+            part_path.display()
+          ));
+          return None;
+        }
+      };
+      match self
+        .unary_raw_to_file(
+          SERVICE_DAEMON,
+          "GET",
+          &raw_endpoint,
+          &[],
+          deadline,
+          &mut part_file,
+          MUSE_DAEMON_LONG_RETRY_MAX_BYTES,
+        )
+        .await
+      {
+        Ok((st, written)) if (200..300).contains(&st) => {
+          drop(part_file);
+          let mime = mime_of_file(&part_path);
+          if std::fs::rename(&part_path, dest_path).is_ok() {
+            crate::diag_log::diag_log(&format!(
+              "[muse-media] long retry fetched GET {} ({} bytes, {} ms)",
+              raw_endpoint,
+              written,
+              started.elapsed().as_millis()
+            ));
+            return Some((written, mime));
+          }
+          crate::diag_log::diag_log(&format!(
+            "[muse-media] long retry: rename failed for GET {raw_endpoint}"
+          ));
+          let _ = std::fs::remove_file(&part_path);
+        }
+        Ok((st, _)) => {
+          drop(part_file);
+          let _ = std::fs::remove_file(&part_path);
+          crate::diag_log::diag_log(&format!(
+            "[muse-media] long retry GET {} HTTP {}",
+            raw_endpoint, st
+          ));
+        }
+        Err(err) => {
+          drop(part_file);
+          let _ = std::fs::remove_file(&part_path);
+          crate::diag_log::diag_log(&format!(
+            "[muse-media] long retry GET {} err: {}",
+            raw_endpoint, err
+          ));
+        }
+      }
+
+      for candidate_path in [&abs_fs_path, cand_rel] {
+        if tokio::time::Instant::now() >= deadline {
+          break;
+        }
+        let read_body = serde_json::json!({ "path": candidate_path }).to_string();
+        let mut part_file = match std::fs::File::create(&part_path) {
+          Ok(f) => f,
+          Err(_) => {
+            let _ = std::fs::remove_file(&part_path);
+            return None;
+          }
+        };
+        match self
+          .unary_raw_to_file(
+            SERVICE_DAEMON,
+            "POST",
+            "/fs/read",
+            read_body.as_bytes(),
+            deadline,
+            &mut part_file,
+            MUSE_DAEMON_LONG_RETRY_MAX_BYTES,
+          )
+          .await
+        {
+          Ok((st, _)) if (200..300).contains(&st) => {
+            drop(part_file);
+            if let Some(res) = finish_read_leg(&part_path, dest_path) {
+              crate::diag_log::diag_log(&format!(
+                "[muse-media] long retry fetched POST /fs/read {} ({} bytes, {} ms)",
+                candidate_path,
+                res.0,
+                started.elapsed().as_millis()
+              ));
+              return Some(res);
+            }
+            let _ = std::fs::remove_file(&part_path);
+            crate::diag_log::diag_log(&format!(
+              "[muse-media] long retry POST /fs/read {} payload unusable",
+              candidate_path
+            ));
+          }
+          Ok((st, _)) => {
+            drop(part_file);
+            let _ = std::fs::remove_file(&part_path);
+            crate::diag_log::diag_log(&format!(
+              "[muse-media] long retry POST /fs/read {} HTTP {}",
+              candidate_path, st
+            ));
+          }
+          Err(err) => {
+            drop(part_file);
+            let _ = std::fs::remove_file(&part_path);
+            crate::diag_log::diag_log(&format!(
+              "[muse-media] long retry POST /fs/read {} err: {}",
+              candidate_path, err
+            ));
+          }
+        }
+      }
+    }
+
+    let _ = std::fs::remove_file(&part_path);
+    crate::diag_log::diag_log(&format!(
+      "[muse-media] long retry gave up after {} ms: {}",
+      started.elapsed().as_millis(),
+      raw_path.chars().take(200).collect::<String>()
+    ));
+    None
   }
 
   // Stack v0.5.21 (F4): the raw GET /approvals, split out so the
@@ -2223,6 +2588,29 @@ pub(crate) async fn fetch_muse_daemon_bytes_via_noise(
   conn
     .fetch_daemon_file_bytes_timeout(raw_path, max_bytes, timeout)
     .await
+}
+
+/// Stack v0.5.41 (D1): the long-retry twin of
+/// fetch_muse_daemon_bytes_via_noise — one-shot /fs/raw fetch over a
+/// fresh Noise connection, streaming to `dest_path` instead of a
+/// Vec. The repair path (fetch_muse_daemon_bytes_via_noise) CANNOT
+/// be reused for this: it runs the fast path with the same 15/60 s
+/// timeout and the repair caller's 16 MB file cap, so a 51 MB file
+/// fails there exactly as it failed in the turn. This wrapper is
+/// what the background retry in session_manager.rs calls.
+pub(crate) async fn fetch_muse_daemon_file_to_disk_via_noise(
+  client: &reqwest::Client,
+  proxy_url: Option<&url::Url>,
+  cookie_header: &str,
+  raw_path: &str,
+  dest_path: &std::path::Path,
+  budget: std::time::Duration,
+) -> Option<(u64, Option<String>)> {
+  let mut conn = match connect_muse_noise(client, proxy_url, cookie_header).await {
+    ProtocolOutcome::Ok(c) => c,
+    _ => return None,
+  };
+  conn.fetch_daemon_file_to_disk(raw_path, dest_path, budget).await
 }
 
 async fn connect_muse_noise(
@@ -8684,9 +9072,17 @@ async fn extract_muse_media_from_parts(
       let fallback_mime = mime
         .clone()
         .unwrap_or_else(|| "application/octet-stream".to_string());
+      // Stack v0.5.41 (D1): the /fs/raw leg uses the full
+      // 50 MB download cap, not 16 MB — the old 16 MB cap rejected
+      // a 17–50 MB file here even when the download would have
+      // succeeded (a third blocker the plan missed: the 05:47
+      // 51 MB .bin took this branch, since its URL is https, not a
+      // daemon ref). The fast path itself is unchanged (15 s per
+      // leg, 50 MB in-memory); anything bigger or slower is the
+      // background long retry's job, not this leg's.
       let daemon_file = if muse_media_url_daemon_rel(&url).is_some() {
         match conn
-          .fetch_daemon_file_bytes(&url, 16 * 1024 * 1024)
+          .fetch_daemon_file_bytes(&url, MUSE_DAEMON_DOWNLOAD_MAX_BYTES)
           .await
         {
           Some((bytes, detected_mime)) => {
