@@ -1217,6 +1217,18 @@ let secondPress: {
 } | null = null;
 let suppressSelectClickUntilMs = 0;
 let selectToolbarBound = false;
+/** Stack v0.5.49: last toolbar action handled via pointerup, so the
+ * compatibility click that follows the same tap is deduped instead
+ * of running the action twice. */
+let lastSelectToolbarAction = "";
+let lastSelectToolbarActionAtMs = 0;
+/** Stack v0.5.49: while a toolbar tap is in flight (pointerdown on
+ * a toolbar button, +1200ms), a native-selection collapse must not
+ * exit select mode before pointerup runs the action — the HP log
+ * showed exit reason=collapse on toolbar taps, and exit clears
+ * lastTextSelectSelection. The action reads the tracked selection,
+ * so it works even when the native selection has collapsed. */
+let selectToolbarTapGuardUntilMs = 0;
 let directSheetClickBound = false;
 let directTextSelectOutsideBound = false;
 
@@ -9142,7 +9154,7 @@ function bindSecondPressOnce(): void {
       }
       const touch = e.touches[0];
       if (!touch) return;
-      holdSnapshotRenders(650); // 0.5.48 (A): clone not rebuilt mid-press
+      holdSnapshotRenders(500); // 0.5.48 (A): clone not rebuilt mid-press
       if (secondPress?.timer) window.clearTimeout(secondPress.timer);
       const press = {
         kind,
@@ -9157,7 +9169,7 @@ function bindSecondPressOnce(): void {
         logDiag(`[text-select] second-press detected kind=${kind}`);
         if (kind === "group") enterGroupTextSelect({ x: press.x, y: press.y }, "long-press");
         else enterDirectTextSelect({ x: press.x, y: press.y }, "long-press");
-      }, 450);
+      }, 300); // v0.5.49: selection + handles start without delay
       secondPress = press;
     },
     { passive: true }
@@ -9223,38 +9235,68 @@ function bindSecondPressOnce(): void {
   );
 }
 
+/** Stack v0.5.49: pure — is this toolbar tap the compatibility
+ * click trailing the pointerup that already handled the same tap?
+ * Node-tested verbatim. */
+function selectToolbarTapIsDuplicate(lastAction: string, lastAtMs: number, action: string, nowMs: number): boolean {
+  return action !== "" && action === lastAction && nowMs - lastAtMs >= 0 && nowMs - lastAtMs < 400;
+}
+
+/** Stack v0.5.49: pure — suppress the tracker collapse-exit while a
+ * toolbar tap is in flight. Node-tested verbatim. */
+function textSelectCollapseSuppressed(nowMs: number, guardUntilMs: number): boolean {
+  return guardUntilMs > 0 && nowMs < guardUntilMs;
+}
+
 /** Stack v0.5.48 (B): toolbar actions, document-level once.
- * Pointer-down on a button must not kill the selection. */
+ * Stack v0.5.49 fix: the v0.5.48 pointerdown/touchstart
+ * preventDefault on toolbar buttons suppressed the compatibility
+ * click in Android WebView, so Copy/Quote/Select all were dead on
+ * the phone (toolbar shown, taps did nothing). The selection is
+ * already protected by lastTextSelectSelection, so no
+ * preventDefault is needed. Actions now run on pointerup (which
+ * also survives a snapshot render swapping the button node
+ * mid-tap), with click as fallback (keyboard/desktop) deduped
+ * against the pointerup of the same tap. Passive probes log every
+ * touch/pointer/click on a toolbar button (action only, no text)
+ * so a dead tap is distinguishable in the Diagnosis log. */
 function bindSelectToolbarOnce(): void {
   if (selectToolbarBound) return;
   selectToolbarBound = true;
-  document.addEventListener("pointerdown", (e) => {
-    const btn = (e.target as HTMLElement | null)?.closest?.("[data-select-action]");
-    if (btn) e.preventDefault();
-  });
-  document.addEventListener("touchstart", (e) => {
-    const btn = (e.target as HTMLElement | null)?.closest?.("[data-select-action]");
-    if (btn) e.preventDefault();
-  }, { passive: false });
-  document.addEventListener("click", async (e) => {
-    const btn = (e.target as HTMLElement | null)?.closest?.(
-      "[data-select-action]"
-    ) as HTMLElement | null;
+  const probe = (probeKind: string) => (e: Event) => {
+    const btn = (e.target as HTMLElement | null)?.closest?.("[data-select-action]") as HTMLElement | null;
     if (!btn) return;
-    const action = btn.dataset.selectAction;
+    if (probeKind === "pointerdown" || probeKind === "touchstart") {
+      selectToolbarTapGuardUntilMs = Date.now() + 1200;
+    }
+    logDiag(`[text-select] probe ${probeKind} action=${btn.dataset.selectAction ?? "?"} t=${Date.now()}`);
+  };
+  document.addEventListener("touchstart", probe("touchstart"), { passive: true });
+  document.addEventListener("touchend", probe("touchend"), { passive: true });
+  document.addEventListener("pointerdown", probe("pointerdown"), { passive: true });
+  const handle = async (btn: HTMLElement, via: string) => {
+    const action = btn.dataset.selectAction ?? "";
     const kind = textSelectMode ? "group" : directTextSelectMode ? "direct" : null;
-    if (!kind) return;
-    const mode = kind === "group" ? textSelectMode! : directTextSelectMode!;
-    const clone = cloneTextEl(kind);
+    const mode = kind === "group" ? textSelectMode! : kind === "direct" ? directTextSelectMode! : null;
+    const clone = kind ? cloneTextEl(kind) : null;
     const sel = window.getSelection();
     const live =
       sel && clone && sel.rangeCount > 0 && clone.contains(sel.anchorNode)
         ? sel.toString()
         : "";
     const text = selectCopyText(live, lastTextSelectSelection);
+    // Log BEFORE the kind early-return (v0.5.49): a tap that is
+    // rejected must still leave a trace in the Diagnosis log.
     logDiag(
-      `[text-select] toolbar tap action=${action ?? "?"} kind=${kind} selLen=${text.length} live=${Boolean(live.trim())}`
+      `[text-select] toolbar tap action=${action || "?"} via=${via} kind=${kind ?? "none"} selLen=${text.length} live=${Boolean(live.trim())}`
     );
+    if (selectToolbarTapIsDuplicate(lastSelectToolbarAction, lastSelectToolbarActionAtMs, action, Date.now())) {
+      logDiag(`[text-select] toolbar tap deduped action=${action} via=${via}`);
+      return;
+    }
+    lastSelectToolbarAction = action;
+    lastSelectToolbarActionAtMs = Date.now();
+    if (!kind || !mode) return;
     if (action === "select-all") {
       if (!clone) return;
       const len = clone.textContent?.length ?? 0;
@@ -9301,6 +9343,19 @@ function bindSelectToolbarOnce(): void {
         else render();
       }
     }
+  };
+  document.addEventListener("pointerup", (e) => {
+    if (e.button !== 0) return;
+    const btn = (e.target as HTMLElement | null)?.closest?.(
+      "[data-select-action]"
+    ) as HTMLElement | null;
+    if (btn) void handle(btn, "pointerup");
+  });
+  document.addEventListener("click", (e) => {
+    const btn = (e.target as HTMLElement | null)?.closest?.(
+      "[data-select-action]"
+    ) as HTMLElement | null;
+    if (btn) void handle(btn, "click");
   });
 }
 
@@ -9464,6 +9519,10 @@ function bindTextSelectTrackerOnce(): void {
     if (textSelectRestoring) return;
     if (pendingTextSelectMsgId || pendingDirectTextSelectMsgId) return;
     if (Date.now() - textSelectArmedAtMs < 700) return;
+    if (textSelectCollapseSuppressed(Date.now(), selectToolbarTapGuardUntilMs)) {
+      logDiag(`[text-select] collapse suppressed (toolbar tap in flight) kind=${kind}`);
+      return;
+    }
     logDiag(
       `[text-select] selection ${text.trim() ? "outside-clone" : "collapsed"} kind=${kind} msgId=${mode.msgId}`
     );
@@ -9502,7 +9561,7 @@ function syncTextSelectMode(state: ManagerSnapshot): boolean {
       textSelectRestoring = false;
       positionSelectToolbar();
       logDiag(
-        `[text-select] applied group msgId=${msgId} initial=${init.kind} selLen=${lastTextSelectSelection.length} toolbar=${Boolean(document.querySelector("#text-select-toolbar"))} side=${selectToolbarPos?.side ?? "?"}`
+        `[text-select] applied group msgId=${msgId} initial=${init.kind} selLen=${lastTextSelectSelection.length} toolbar=${Boolean(document.querySelector("#text-select-toolbar"))} side=${selectToolbarPos?.side ?? "?"} applyMs=${Date.now() - textSelectArmedAtMs}`
       );
     } else {
       logDiag(`[text-select] applied group target null msgId=${msgId}`);
@@ -9792,7 +9851,7 @@ function syncDirectTextSelectMode(): boolean {
       textSelectRestoring = false;
       positionSelectToolbar();
       logDiag(
-        `[text-select] applied direct msgId=${msgId} initial=${init.kind} selLen=${lastTextSelectSelection.length} toolbar=${Boolean(document.querySelector("#text-select-toolbar"))} side=${selectToolbarPos?.side ?? "?"}`
+        `[text-select] applied direct msgId=${msgId} initial=${init.kind} selLen=${lastTextSelectSelection.length} toolbar=${Boolean(document.querySelector("#text-select-toolbar"))} side=${selectToolbarPos?.side ?? "?"} applyMs=${Date.now() - textSelectArmedAtMs}`
       );
     } else {
       logDiag(`[text-select] applied direct target null msgId=${msgId}`);
