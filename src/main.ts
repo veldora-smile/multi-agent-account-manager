@@ -1,3 +1,4 @@
+/// <reference types="vite/client" />
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tHtml } from "./i18n";
@@ -25,6 +26,7 @@ import type {
   InstallUpdateOutcome,
   LanSyncShareInfo,
   ManagerSnapshot,
+  MediaPreviewResult,
   NotificationClickTarget,
   PromptTemplate,
   ProviderId,
@@ -202,6 +204,8 @@ type ExtAgentFormState = {
   argsDraft: string;
   workdirDraft: string;
   supportsImagesDraft: boolean;
+  // Stack v0.5.45 (B3): group context budget draft (chars); "" = default.
+  contextBudgetDraft: string;
   baseline: string;
   fieldErrors?: Record<string, string>;
   error?: string;
@@ -5724,6 +5728,642 @@ async function openGroupMediaFile(msgId: string, mediaIndex: number): Promise<vo
   setSnapshotNotice(t("附件尚未就绪"));
 }
 
+/** Stack v0.5.45 (B10): file preview sheet — tap a file card (group,
+ * 1-on-1 Muse, API/CLI; one handler) to preview in-app instead of
+ * jumping straight to the native open. The exceptions keep the OLD
+ * behavior exactly (legacy): web-reference HTML, plain links, Gofile
+ * links, http-only/URL-only files (no local bytes — the old tap opened
+ * them externally) and non-file kinds (image lightbox / video poster
+ * never reach this handler). A file whose bytes are not local yet
+ * (legacy data:/sandbox: attachment, no cache file) opens a status
+ * sheet with a "download first" button — nothing is downloaded or
+ * materialized automatically on tap. Pure decision, unit-tested. */
+function filePreviewTapDecision(input: { kind: string; url: string; cacheFile: string | null; isWebReference: boolean; isPlainLink: boolean }): "legacy" | "preview" | "not-local" {
+  if (input.kind !== "file") return "legacy";
+  if (input.isWebReference || input.isPlainLink) return "legacy";
+  const url = (input.url || "").trim();
+  if (/^https?:\/\//i.test(url)) {
+    let host = "";
+    try {
+      host = new URL(url).hostname.toLowerCase();
+    } catch {
+      host = "";
+    }
+    if (host === "gofile.io" || host.endsWith(".gofile.io")) return "legacy";
+    // http-only: no local bytes to preview — old external open, exactly.
+    if (!input.cacheFile) return "legacy";
+  }
+  if (input.cacheFile) return "preview";
+  return "not-local";
+}
+
+/** Stack v0.5.45 (B10): which renderer a read_media_preview result
+ * gets. The backend sniffs content (not the extension), so a zip
+ * renamed .txt lands in "info", never in the text renderer. .md/.json
+ * are raw monospace (kind "text") in v1. Pure, unit-tested. */
+function filePreviewRenderer(input: { kind: string; isText: boolean; hasText: boolean; hasBytes: boolean; tooLargeForBytes: boolean }): "text" | "pdf" | "image" | "info" {
+  if (input.kind === "text" && input.isText && input.hasText) return "text";
+  if (input.kind === "pdf" && input.hasBytes && !input.tooLargeForBytes) return "pdf";
+  if (input.kind === "image") return "image";
+  return "info";
+}
+
+/** Stack v0.5.45 (fix NUL picker): strip NUL/control characters from
+ * picked text (keeping tab/newline/carriage-return) instead of
+ * rejecting the whole file as binary — a Stack diagnosis log carries
+ * a few NUL bytes from SELinux context strings and must attach.
+ * Pure, unit-tested. */
+function sanitizeDirectTextContent(text: string): string {
+  return text.replace(/^\uFEFF/, "").replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, "");
+}
+
+/** Stack v0.5.45 (fix NUL picker): decode picked bytes as text when
+ * they really are text. Binary threshold (documented): a known binary
+ * signature at the head (PNG/JPEG/GIF/PDF/ZIP/gzip/ELF/MZ/RIFF/OggS/
+ * wasm/7z/Rar/xz/zstd/Java class/MP4 ftyp) is always binary; otherwise
+ * the file is binary only when bad characters (NUL + other controls +
+ * U+FFFD from invalid UTF-8) number MORE than 16 AND exceed 2% of the
+ * decoded text. A log with a handful of NULs passes and is cleaned by
+ * sanitizeDirectTextContent; a renamed png/zip/exe still fails.
+ * UTF-16 with a BOM decodes as text. Pure, unit-tested. */
+function decodeDirectTextBytes(bytes: Uint8Array): { text: string; binary: boolean; strippedControls: number } {
+  const signatures = [
+    [0x89, 0x50, 0x4e, 0x47], // PNG
+    [0xff, 0xd8, 0xff], // JPEG
+    [0x47, 0x49, 0x46, 0x38], // GIF8
+    [0x25, 0x50, 0x44, 0x46], // %PDF
+    [0x50, 0x4b, 0x03, 0x04], // ZIP
+    [0x1f, 0x8b], // gzip
+    [0x7f, 0x45, 0x4c, 0x46], // ELF
+    [0x4d, 0x5a], // MZ (exe/dll)
+    [0x52, 0x49, 0x46, 0x46], // RIFF (wav/webp/avi)
+    [0x4f, 0x67, 0x67, 0x53], // OggS
+    [0x00, 0x61, 0x73, 0x6d], // wasm
+    [0x37, 0x7a, 0xbc, 0xaf], // 7z
+    [0x52, 0x61, 0x72, 0x21], // Rar!
+    [0xfd, 0x37, 0x7a, 0x58], // xz
+    [0x28, 0xb5, 0x2f, 0xfd], // zstd
+    [0xca, 0xfe, 0xba, 0xbe], // Java class
+  ];
+  for (const sig of signatures) {
+    let match = bytes.length >= sig.length;
+    for (let i = 0; match && i < sig.length; i += 1) {
+      if (bytes[i] !== sig[i]) match = false;
+    }
+    if (match) return { text: "", binary: true, strippedControls: 0 };
+  }
+  // MP4/MOV family: "ftyp" box type at offset 4.
+  if (
+    bytes.length >= 8 &&
+    bytes[4] === 0x66 && bytes[5] === 0x74 && bytes[6] === 0x79 && bytes[7] === 0x70
+  ) {
+    return { text: "", binary: true, strippedControls: 0 };
+  }
+  let text = "";
+  if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    text = new TextDecoder("utf-16le").decode(bytes);
+  } else if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    text = new TextDecoder("utf-16be").decode(bytes);
+  } else {
+    text = new TextDecoder("utf-8").decode(bytes);
+  }
+  let bad = 0;
+  let controls = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x08 || code === 0x0b || code === 0x0c || (code >= 0x0e && code <= 0x1f) || code === 0x7f) {
+      bad += 1;
+      controls += 1;
+    } else if (code === 0xfffd) {
+      bad += 1;
+    }
+  }
+  const binary = bad > 16 && text.length > 0 && bad / text.length > 0.02;
+  return { text: binary ? "" : sanitizeDirectTextContent(text), binary, strippedControls: controls };
+}
+
+type FilePreviewState = {
+  ref: MediaRef;
+  status: "loading" | "ready" | "not-local" | "error";
+  result: MediaPreviewResult | null;
+  /** Localized status/error line for not-local and error states. */
+  message: string;
+  /** Asset URL for the image renderer (kind "image" file cards). */
+  imageUrl: string | null;
+  /** Inline direct text attachment: no local file, text-only preview. */
+  inlineText: string | null;
+  busy: boolean;
+};
+let filePreview: FilePreviewState | null = null;
+let filePreviewSeq = 0;
+let filePreviewScrollTop = 0;
+
+/** Stack v0.5.45 (B10): PDF pages render lazily (IntersectionObserver
+ * in bindEvents) up to this many pages; the backend caps PDF bytes at
+ * 20 MB (tooLargeForBytes above it → info + Open with). One document
+ * is cached at a time so blob URLs / the pdfjs doc stay bounded. */
+const FILE_PREVIEW_PDF_MAX_PAGES = 50;
+type PdfPreviewCache = {
+  key: string;
+  pageCount: number;
+  pages: Array<string | null>;
+  rendering: Set<number>;
+  failed: boolean;
+  // pdfjs handles, kept opaque here; destroyed when replaced.
+  docPromise: Promise<unknown> | null;
+  destroy: (() => Promise<void>) | null;
+};
+let pdfPreviewCache: PdfPreviewCache | null = null;
+let pdfWorkerConfigured = false;
+
+function base64ToUint8Array(dataBase64: string): Uint8Array {
+  const bin = atob(dataBase64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function dropPdfPreviewCache(): void {
+  const old = pdfPreviewCache;
+  pdfPreviewCache = null;
+  if (!old) return;
+  for (const p of old.pages) {
+    if (p && p.startsWith("blob:")) URL.revokeObjectURL(p);
+  }
+  if (old.destroy) void old.destroy().catch(() => {});
+}
+
+/** Load (once) the pdfjs document for the current preview. The worker
+ * is a bundled local asset (?url) — never a CDN, works offline in the
+ * Tauri WebView. Any failure marks the cache failed; the sheet then
+ * falls back to file info + Open with instead of crashing. */
+function ensurePdfPreviewDoc(cache: PdfPreviewCache, bytesBase64: string): void {
+  if (cache.docPromise || cache.failed) return;
+  cache.docPromise = (async () => {
+    const [pdfjs, workerMod] = await Promise.all([
+      import("pdfjs-dist"),
+      import("pdfjs-dist/build/pdf.worker.min.mjs?url"),
+    ]);
+    if (!pdfWorkerConfigured) {
+      pdfjs.GlobalWorkerOptions.workerSrc = workerMod.default;
+      pdfWorkerConfigured = true;
+    }
+    const loadingTask = pdfjs.getDocument({ data: base64ToUint8Array(bytesBase64) });
+    cache.destroy = () => loadingTask.destroy();
+    const pdf = await loadingTask.promise;
+    cache.pageCount = pdf.numPages;
+    const shown = Math.min(pdf.numPages, FILE_PREVIEW_PDF_MAX_PAGES);
+    if (cache.pages.length < shown) {
+      cache.pages = Array.from({ length: shown }, (_, i) => cache.pages[i] ?? null);
+    }
+    return pdf;
+  })().catch((err) => {
+    cache.failed = true;
+    logFeatureFailure("file-preview-pdf", `load threw: ${String(err)}`);
+    if (filePreview && pdfPreviewCache === cache) render();
+    return null;
+  });
+}
+
+async function renderPdfPreviewPage(cache: PdfPreviewCache, pageNum: number): Promise<void> {
+  if (cache.failed || pageNum < 1 || pageNum > cache.pages.length) return;
+  if (cache.pages[pageNum - 1] || cache.rendering.has(pageNum)) return;
+  cache.rendering.add(pageNum);
+  try {
+    const pdf = (await cache.docPromise) as {
+      getPage: (n: number) => Promise<{
+        getViewport: (o: { scale: number }) => { width: number; height: number };
+        render: (o: { canvas: HTMLCanvasElement; viewport: unknown }) => { promise: Promise<void> };
+        cleanup: () => void;
+      }>;
+    } | null;
+    if (!pdf || pdfPreviewCache !== cache) return;
+    const page = await pdf.getPage(pageNum);
+    try {
+      const baseVp = page.getViewport({ scale: 1 });
+      let scale = Math.min(2.2, Math.max(1, 1000 / Math.max(baseVp.width, 1)));
+      // Bound canvas memory for very tall pages.
+      const pixels = baseVp.width * scale * (baseVp.height * scale);
+      if (pixels > 12_000_000) scale *= Math.sqrt(12_000_000 / pixels);
+      const viewport = page.getViewport({ scale });
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(viewport.width));
+      canvas.height = Math.max(1, Math.round(viewport.height));
+      await page.render({ canvas, viewport }).promise;
+      const url = await new Promise<string>((resolve) => {
+        canvas.toBlob(
+          (blob) => resolve(blob ? URL.createObjectURL(blob) : canvas.toDataURL("image/png")),
+          "image/png"
+        );
+      });
+      if (pdfPreviewCache !== cache) {
+        if (url.startsWith("blob:")) URL.revokeObjectURL(url);
+        return;
+      }
+      cache.pages[pageNum - 1] = url;
+      // Swap the placeholder in place — a full render() would reset
+      // the sheet scroll while the user is reading.
+      const slot = document.querySelector<HTMLElement>(
+        `[data-file-preview-pdf-page="${pageNum}"]`
+      );
+      if (slot) {
+        const img = document.createElement("img");
+        img.className = "file-preview-pdf-img";
+        img.alt = t("Page {0}", String(pageNum));
+        img.src = url;
+        slot.replaceChildren(img);
+      }
+    } finally {
+      page.cleanup();
+    }
+  } catch (err) {
+    logFeatureFailure("file-preview-pdf", `page ${pageNum} threw: ${String(err)}`);
+    if (!cache.pages.some(Boolean)) {
+      cache.failed = true;
+      if (filePreview && pdfPreviewCache === cache) render();
+    }
+  } finally {
+    cache.rendering.delete(pageNum);
+  }
+}
+
+function closeFilePreview(): void {
+  filePreview = null;
+  filePreviewSeq += 1;
+  filePreviewScrollTop = 0;
+  render();
+}
+
+/** Stack v0.5.45 (B10): read the local bytes for the open preview.
+ * A missing cache file triggers the SAME repair self-heal the old
+ * tap path ran (repair_media_attachment, then retry once) — preview
+ * sits in front of the proven path, it does not replace its healing. */
+async function loadFilePreview(state: FilePreviewState): Promise<void> {
+  const seq = filePreviewSeq;
+  const file = state.ref.cacheFile;
+  if (!file) return;
+  let result: MediaPreviewResult | null = null;
+  try {
+    result = await invoke<MediaPreviewResult>("read_media_preview", { fileName: file });
+  } catch (err) {
+    logFeatureFailure("file-preview", `${file} threw: ${String(err)}`);
+  }
+  if (seq !== filePreviewSeq || filePreview !== state) return;
+  if (!result?.ok) {
+    // Cache file gone (Clear cache / eviction): repair like the old
+    // open path did, then read once more.
+    if (state.ref.groupId && state.ref.msgId && state.ref.mediaIndex !== null) {
+      const rep = await repairCachedMedia(state.ref.groupId, state.ref.msgId, state.ref.mediaIndex);
+      if (seq !== filePreviewSeq || filePreview !== state) return;
+      if (rep.status === "ok" && rep.cacheFile) {
+        state.ref = { ...state.ref, cacheFile: rep.cacheFile };
+        try {
+          result = await invoke<MediaPreviewResult>("read_media_preview", {
+            fileName: rep.cacheFile,
+          });
+        } catch (err) {
+          logFeatureFailure("file-preview", `${rep.cacheFile} retry threw: ${String(err)}`);
+        }
+        if (seq !== filePreviewSeq || filePreview !== state) return;
+      } else if (rep.status === "gone") {
+        state.status = "error";
+        state.message = t("文件已丢失且无法重建");
+        render();
+        return;
+      }
+    }
+  }
+  if (!result?.ok) {
+    state.status = "error";
+    state.message =
+      result?.message?.trim() ||
+      (state.ref.groupId
+        ? t("This file is not on this device yet.")
+        : t("This file is not stored on this device, so it cannot be previewed here."));
+    logFeatureFailure("file-preview", `${file} ok=false: ${state.message}`);
+    render();
+    return;
+  }
+  state.result = result;
+  state.ref = {
+    ...state.ref,
+    cacheFile: result.fileName || state.ref.cacheFile,
+    mimeType: result.mimeType || state.ref.mimeType,
+  };
+  state.status = "ready";
+  const renderer = filePreviewRenderer({
+    kind: result.kind,
+    isText: result.isText,
+    hasText: result.text !== null,
+    hasBytes: Boolean(result.bytesBase64),
+    tooLargeForBytes: result.tooLargeForBytes,
+  });
+  if (renderer === "pdf" && result.bytesBase64) {
+    const key = `${state.ref.cacheFile}:${result.sizeBytes}`;
+    if (!pdfPreviewCache || pdfPreviewCache.key !== key) {
+      dropPdfPreviewCache();
+      pdfPreviewCache = {
+        key,
+        pageCount: 0,
+        pages: [],
+        rendering: new Set(),
+        failed: false,
+        docPromise: null,
+        destroy: null,
+      };
+    }
+    ensurePdfPreviewDoc(pdfPreviewCache, result.bytesBase64);
+    // Free the base64 payload (up to ~27 MB of string) once pdfjs has
+    // its copy; the sheet only needs the metadata from here on.
+    state.result = { ...result, bytesBase64: null };
+    void pdfPreviewCache.docPromise?.then(() => {
+      if (seq === filePreviewSeq && filePreview === state) render();
+    });
+  } else if (renderer === "image") {
+    const probe: GroupMediaAttachment = {
+      kind: "image",
+      url: state.ref.url,
+      mimeType: state.ref.mimeType,
+      name: state.ref.name,
+    };
+    (probe as MediaWithCache).cache_file = state.ref.cacheFile;
+    state.imageUrl = await resolveMediaAssetUrl(probe);
+    if (seq !== filePreviewSeq || filePreview !== state) return;
+  }
+  render();
+}
+
+/** Stack v0.5.45 (B10): the one file-card tap handler for group,
+ * 1-on-1 Muse and API/CLI cards. Exceptions delegate to the old
+ * openGroupMediaFile untouched. */
+async function openFilePreview(msgId: string, mediaIndex: number): Promise<void> {
+  if (!snapshot) {
+    setSnapshotNotice(t("文件无法打开"));
+    return;
+  }
+  const found = findMediaAttachment(snapshot, msgId, mediaIndex);
+  if (!found) {
+    setSnapshotNotice(t("文件无法打开"));
+    return;
+  }
+  const { m, groupId } = found;
+  const decision = filePreviewTapDecision({
+    kind: m.kind,
+    url: m.url,
+    cacheFile: mediaCacheFile(m),
+    isWebReference: mediaIsWebReference(m),
+    isPlainLink: mediaIsPlainLinkCard(m),
+  });
+  if (decision === "legacy") {
+    await openGroupMediaFile(msgId, mediaIndex);
+    return;
+  }
+  const state: FilePreviewState = {
+    ref: {
+      cacheFile: mediaCacheFile(m),
+      mimeType: m.mimeType ?? null,
+      name: m.name || t("查看附件"),
+      groupId,
+      msgId,
+      mediaIndex,
+      url: m.url,
+    },
+    status: decision === "preview" ? "loading" : "not-local",
+    result: null,
+    message:
+      decision === "not-local"
+        ? groupId
+          ? t("This file has not been downloaded to this device yet.")
+          : t("This file is not stored on this device, so it cannot be previewed here.")
+        : "",
+    imageUrl: null,
+    inlineText: null,
+    busy: false,
+  };
+  filePreview = state;
+  filePreviewSeq += 1;
+  filePreviewScrollTop = 0;
+  render();
+  if (decision === "preview") await loadFilePreview(state);
+}
+
+/** Stack v0.5.45 (B10): preview a direct inline text attachment (the
+ * bytes live in the stored message, not the media cache) — text only,
+ * no download/share/open-with because there is no local file. */
+function openInlineTextPreview(name: string, text: string): void {
+  filePreview = {
+    ref: {
+      cacheFile: null,
+      mimeType: "text/plain",
+      name,
+      groupId: null,
+      msgId: null,
+      mediaIndex: null,
+      url: "",
+    },
+    status: "ready",
+    result: null,
+    message: "",
+    imageUrl: null,
+    inlineText: text,
+    busy: false,
+  };
+  filePreviewSeq += 1;
+  filePreviewScrollTop = 0;
+  render();
+}
+
+/** "Download first" on the not-local status sheet: the user asked
+ * explicitly, so now materialize (legacy data: URL) and load the
+ * preview in place. Direct chats have no group to materialize in —
+ * say so plainly instead of failing silently. */
+async function filePreviewDownloadFirst(state: FilePreviewState): Promise<void> {
+  if (state.busy) return;
+  state.busy = true;
+  render();
+  const file = await resolveMediaCacheFile(state.ref);
+  if (filePreview !== state) return;
+  state.busy = false;
+  if (file) {
+    state.ref = { ...state.ref, cacheFile: file };
+    state.status = "loading";
+    state.message = "";
+    render();
+    await loadFilePreview(state);
+    return;
+  }
+  state.message = state.ref.groupId
+    ? t("This file could not be downloaded to this device.")
+    : t("This file is not stored on this device, so it cannot be previewed here.");
+  render();
+}
+
+/** Unduh/Bagikan from the preview — the same native save/share the
+ * old file path used (saveOrShareGroupFile). */
+async function filePreviewSaveOrShare(
+  state: FilePreviewState,
+  mode: "save" | "share"
+): Promise<void> {
+  const file = state.ref.cacheFile ?? (await resolveMediaCacheFile(state.ref));
+  if (!file) {
+    setSnapshotNotice(t("附件尚未就绪"));
+    return;
+  }
+  state.ref = { ...state.ref, cacheFile: file };
+  await saveOrShareGroupFile(file, state.ref, mode);
+}
+
+/** "Buka dengan…" — native chooser (open_media_file chooser:true).
+ * A missing cache file gets the same repair + one retry as the old
+ * tap path; no-app / other failures end in a notice, never silence. */
+async function filePreviewOpenWith(state: FilePreviewState): Promise<void> {
+  const file = state.ref.cacheFile ?? (await resolveMediaCacheFile(state.ref));
+  if (!file) {
+    setSnapshotNotice(
+      state.ref.groupId ? t("附件尚未就绪") : t("This file is not stored on this device, so it cannot be previewed here.")
+    );
+    return;
+  }
+  state.ref = { ...state.ref, cacheFile: file };
+  const mime = state.ref.mimeType || "application/octet-stream";
+  try {
+    let res = await invoke<{ ok: boolean; message?: string | null }>("open_media_file", {
+      fileName: file,
+      mimeType: mime,
+      chooser: true,
+    });
+    if (!res?.ok && /not found/i.test(res?.message ?? "")) {
+      const rep =
+        state.ref.msgId && state.ref.mediaIndex !== null
+          ? await repairCachedMedia(state.ref.groupId, state.ref.msgId, state.ref.mediaIndex)
+          : { status: "failed" as const, cacheFile: null };
+      if (rep.status === "ok" && rep.cacheFile) {
+        state.ref = { ...state.ref, cacheFile: rep.cacheFile };
+        res = await invoke<{ ok: boolean; message?: string | null }>("open_media_file", {
+          fileName: rep.cacheFile,
+          mimeType: mime,
+          chooser: true,
+        });
+      } else if (rep.status === "gone") {
+        setSnapshotNotice(t("文件已丢失且无法重建"));
+        return;
+      }
+    }
+    if (!res?.ok) {
+      const msg = res?.message ?? "";
+      logFeatureFailure("file-preview-open", `${file} ok=false${msg ? `: ${msg}` : ""}`);
+      setSnapshotNotice(msg ? `${t("文件无法打开")}：${msg}` : t("文件无法打开"));
+    }
+  } catch (err) {
+    logFeatureFailure("file-preview-open", `${file} threw: ${String(err)}`);
+    setSnapshotNotice(t("文件无法打开"));
+  }
+}
+
+/** Stack v0.5.45 (B10): the preview sheet (lightbox pattern — fixed
+ * overlay, × / tap-outside / Android back closes without downloading
+ * anything). File content is only ever assigned via textContent in
+ * bindEvents or escaped here; never innerHTML. */
+function renderFilePreview(): string {
+  const fp = filePreview;
+  if (!fp) return "";
+  const result = fp.result;
+  const sizeLabel = result
+    ? formatBytes(result.sizeBytes)
+    : fp.inlineText !== null
+      ? formatBytes(new Blob([fp.inlineText]).size)
+      : "";
+  const typeLabel =
+    result?.mimeType || fp.ref.mimeType || groupMediaFileMeta({ kind: "file", url: fp.ref.url, name: fp.ref.name, mimeType: fp.ref.mimeType });
+  const meta = [sizeLabel, typeLabel].filter(Boolean).join(" · ");
+  let body = "";
+  if (fp.status === "loading") {
+    body = `<div class="file-preview-status">${escapeHtml(t("Loading preview…"))}</div>`;
+  } else if (fp.status === "not-local" || fp.status === "error") {
+    body = `<div class="file-preview-status">
+      <span class="file-preview-status-icon">${ICON_FILE}</span>
+      <span>${escapeHtml(fp.message)}</span>
+    </div>`;
+  } else if (fp.inlineText !== null) {
+    body = `<pre class="file-preview-text" id="file-preview-text"></pre>`;
+  } else if (result) {
+    const renderer = filePreviewRenderer({
+      kind: result.kind,
+      isText: result.isText,
+      hasText: result.text !== null,
+      hasBytes: Boolean(result.bytesBase64) || Boolean(pdfPreviewCache && !pdfPreviewCache.failed),
+      tooLargeForBytes: result.tooLargeForBytes,
+    });
+    if (renderer === "text") {
+      body = `<pre class="file-preview-text" id="file-preview-text"></pre>${
+        result.truncated
+          ? `<div class="file-preview-note">${escapeHtml(t("Preview truncated — download the file to see all of it."))}</div>`
+          : ""
+      }`;
+    } else if (renderer === "pdf" && pdfPreviewCache && !pdfPreviewCache.failed) {
+      const cache = pdfPreviewCache;
+      if (cache.pageCount === 0) {
+        body = `<div class="file-preview-status">${escapeHtml(t("Loading preview…"))}</div>`;
+      } else {
+        const slots = cache.pages
+          .map((url, i) =>
+            url
+              ? `<div class="file-preview-pdf-page" data-file-preview-pdf-page="${i + 1}"><img class="file-preview-pdf-img" alt="${escapeHtml(t("Page {0}", String(i + 1)))}" src="${escapeHtml(url)}" /></div>`
+              : `<div class="file-preview-pdf-page is-pending" data-file-preview-pdf-page="${i + 1}"><span>${escapeHtml(t("Page {0}", String(i + 1)))}</span></div>`
+          )
+          .join("");
+        body = `<div class="file-preview-pdf" id="file-preview-pdf">${slots}</div>${
+          cache.pageCount > cache.pages.length
+            ? `<div class="file-preview-note">${escapeHtml(t("Showing the first {0} of {1} pages — open the file to see the rest.", String(cache.pages.length), String(cache.pageCount)))}</div>`
+            : ""
+        }`;
+      }
+    } else if (renderer === "image" && fp.imageUrl) {
+      body = `<div class="file-preview-image-wrap"><img class="file-preview-image" src="${escapeHtml(fp.imageUrl)}" alt="${escapeHtml(fp.ref.name)}" /></div>`;
+    } else {
+      const note =
+        result.kind === "empty"
+          ? t("This file is empty.")
+          : result.kind === "pdf" && result.tooLargeForBytes
+            ? t("This PDF is too large to preview here. Open it with another app instead.")
+            : result.kind === "pdf"
+              ? t("This PDF could not be previewed here. Open it with another app instead.")
+              : t("No preview for this file type. Open it with another app instead.");
+      body = `<div class="file-preview-status">
+        <span class="file-preview-status-icon">${ICON_FILE}</span>
+        <span>${escapeHtml(note)}</span>
+      </div>`;
+    }
+  }
+  const footer =
+    fp.inlineText !== null
+      ? ""
+      : fp.status === "not-local"
+        ? `<div class="file-preview-actions">
+            <button class="file-preview-action-btn primary" id="file-preview-download-first-btn" type="button" ${fp.busy ? "disabled" : ""}>${escapeHtml(fp.busy ? t("Loading preview…") : t("Download first"))}</button>
+          </div>`
+        : `<div class="file-preview-actions">
+            <button class="file-preview-action-btn" id="file-preview-download-btn" type="button">${escapeHtml(t("Download"))}</button>
+            <button class="file-preview-action-btn" id="file-preview-share-btn" type="button">${escapeHtml(t("Share"))}</button>
+            <button class="file-preview-action-btn" id="file-preview-open-with-btn" type="button">${escapeHtml(t("Open with…"))}</button>
+          </div>`;
+  return `
+    <div class="file-preview-overlay" id="file-preview-overlay" role="dialog" aria-modal="true" aria-label="${escapeHtml(fp.ref.name)}">
+      <div class="file-preview-sheet">
+        <div class="file-preview-head">
+          <span class="file-preview-head-icon">${ICON_FILE}</span>
+          <span class="file-preview-head-body">
+            <span class="file-preview-name">${escapeHtml(fp.ref.name)}</span>
+            ${meta ? `<span class="file-preview-meta">${escapeHtml(meta)}</span>` : ""}
+          </span>
+          <button class="file-preview-close" id="file-preview-close-btn" type="button" aria-label="${tHtml("关闭")}">×</button>
+        </div>
+        <div class="file-preview-body" id="file-preview-body">${body}</div>
+        ${footer}
+      </div>
+    </div>`;
+}
+
 /** Stack v0.5.27 (V9): the A3 recover/discard banner in Me/settings.
  * "Pulihkan" unblocks saves (clear_store_load_failed) — the .bak was
  * already tried automatically at startup, so if the flag is still set
@@ -10600,10 +11240,40 @@ function splitDirectInlineAttachments(content: string): {
   return { text: content.slice(0, first).trim(), names };
 }
 
-/** Compact file card (group card classes, span not anchor — the
- * bytes are not a tappable media item; preview is a later stage). */
-function renderDirectFileCard(name: string, meta: string): string {
-  return `<span class="group-media-file direct-file-card"><span class="group-media-file-icon">${ICON_FILE}</span><span class="group-media-file-body"><span class="group-media-file-name">${escapeHtml(name)}</span>${meta ? `<span class="group-media-file-meta">${escapeHtml(meta)}</span>` : ""}</span></span>`;
+/** Stack v0.5.45 (B10): body of one inline text attachment inside a
+ * stored direct user message (the fenced block the picker composed).
+ * Bounded by the next attachment marker so a body containing fence
+ * lines still extracts whole. Null when the block is not found. */
+function extractDirectInlineAttachmentText(content: string, name: string): string | null {
+  const markers = [`[Lampiran: ${name}]`, `[Attachment: ${name}]`, `[附件: ${name}]`];
+  for (const marker of markers) {
+    const at = content.indexOf(marker);
+    if (at < 0) continue;
+    const fenceAt = content.indexOf("\n```", at + marker.length);
+    if (fenceAt < 0) continue;
+    const bodyStart = content.indexOf("\n", fenceAt + 4);
+    if (bodyStart < 0) continue;
+    let end = content.length;
+    for (const next of ["\n[Lampiran: ", "\n[Attachment: ", "\n[附件: "]) {
+      const n = content.indexOf(next, bodyStart);
+      if (n >= 0 && n < end) end = n;
+    }
+    let body = content.slice(bodyStart + 1, end);
+    const closeAt = body.lastIndexOf("\n```");
+    if (closeAt >= 0) body = body.slice(0, closeAt);
+    return body;
+  }
+  return null;
+}
+
+/** Compact file card (group card classes). Stack v0.5.45 (B10): with
+ * a msgId the card is a button opening the inline-text preview. */
+function renderDirectFileCard(name: string, meta: string, msgId?: string): string {
+  const inner = `<span class="group-media-file-icon">${ICON_FILE}</span><span class="group-media-file-body"><span class="group-media-file-name">${escapeHtml(name)}</span>${meta ? `<span class="group-media-file-meta">${escapeHtml(meta)}</span>` : ""}</span>`;
+  if (msgId) {
+    return `<button class="group-media-file direct-file-card direct-file-card-btn" type="button" data-direct-text-preview-msg="${escapeHtml(msgId)}" data-direct-text-preview-name="${escapeHtml(name)}">${inner}</button>`;
+  }
+  return `<span class="group-media-file direct-file-card">${inner}</span>`;
 }
 
 function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): string {
@@ -10664,7 +11334,9 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                           .map((m, mediaIndex) =>
                             m.kind === "image" && m.url
                               ? `<button class="group-media-img-btn" type="button" data-media-lightbox-url="${escapeHtml(m.url)}" data-media-lightbox-name="${escapeHtml(m.name || t("图片"))}" title="${escapeHtml(m.name || t("点击查看大图"))}" aria-label="${escapeHtml(m.name || t("点击查看大图"))}"${mediaImageButtonAttrs(m, msg.id, mediaIndex)}><img class="direct-user-img" src="${escapeHtml(m.url)}" alt="${escapeHtml(m.name || t("图片"))}" loading="lazy" /></button>`
-                              : renderDirectFileCard(m.name || t("附件"), groupMediaFileMeta(m))
+                              : m.kind === "file"
+                                ? `<a class="group-media-file direct-file-card" href="#" title="${escapeHtml(m.name || t("附件"))}" data-media-msg-id="${escapeHtml(msg.id)}" data-media-index="${mediaIndex}"><span class="group-media-file-icon">${ICON_FILE}</span><span class="group-media-file-body"><span class="group-media-file-name">${escapeHtml(m.name || t("附件"))}</span>${groupMediaFileMeta(m) ? `<span class="group-media-file-meta">${escapeHtml(groupMediaFileMeta(m))}</span>` : ""}</span></a>`
+                                : renderDirectFileCard(m.name || t("附件"), groupMediaFileMeta(m))
                           )
                           .join("")}
                       </div>`
@@ -10678,14 +11350,15 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                 const fileCardsHtml =
                   textMetas.length > 0
                     ? `<div class="direct-file-cards">${textMetas
-                        .map((a) => renderDirectFileCard(a.name, formatBytes(a.size)))
+                        .map((a) => renderDirectFileCard(a.name, formatBytes(a.size), msg.id))
                         .join("")}</div>`
                     : split.names.length > 0
                       ? `<div class="direct-file-cards">${split.names
                           .map((n) =>
                             renderDirectFileCard(
                               n,
-                              groupMediaFileMeta({ kind: "file", url: "", name: n })
+                              groupMediaFileMeta({ kind: "file", url: "", name: n }),
+                              msg.id
                             )
                           )
                           .join("")}</div>`
@@ -12121,6 +12794,7 @@ function extFormSnapshotOf(form: ExtAgentFormState): string {
     form.argsDraft,
     form.workdirDraft,
     form.supportsImagesDraft,
+    form.contextBudgetDraft,
   ]);
 }
 
@@ -12143,6 +12817,8 @@ function newExtAgentForm(editAgent?: ExternalAgentRecord): ExtAgentFormState {
     argsDraft: editAgent ? editAgent.args.join(" ") : "",
     workdirDraft: editAgent?.workdir ?? "",
     supportsImagesDraft: editAgent?.supportsImages ?? false,
+    contextBudgetDraft:
+      editAgent?.contextBudgetChars != null ? String(editAgent.contextBudgetChars) : "",
     baseline: "",
     testResult: null,
     savedId: null,
@@ -12229,6 +12905,12 @@ function validateExtForm(form: ExtAgentFormState): Record<string, string> {
   } else if (!form.commandDraft.trim()) {
     errors.command = t("Command is required");
   }
+  // Stack v0.5.45 (B3): empty/0 = backend default (48000); anything
+  // else must be a plain non-negative integer.
+  const budget = form.contextBudgetDraft.trim();
+  if (budget && !/^\d+$/.test(budget)) {
+    errors.contextBudget = t("Enter a whole number of characters, or leave empty for the default");
+  }
   return errors;
 }
 
@@ -12245,6 +12927,11 @@ function extFormInvokeArgs(form: ExtAgentFormState): Record<string, unknown> {
     args: form.argsDraft.trim() ? form.argsDraft.trim().split(/\s+/) : [],
     workdir: form.workdirDraft.trim() || null,
     supportsImages: form.supportsImagesDraft,
+    // Stack v0.5.45 (B3): always sent from the form — empty/0 clears
+    // to the backend default, a number stores that budget.
+    contextBudgetChars: form.contextBudgetDraft.trim()
+      ? Number(form.contextBudgetDraft.trim())
+      : 0,
   };
 }
 
@@ -12369,6 +13056,8 @@ function renderExtAgentForm(state: ManagerSnapshot, form: ExtAgentFormState): st
           <span class="ext-toggle-hint">${escapeHtml(t("Turn this on only if the model supports image input. Attached images are then sent with your message."))}</span>
         </span>
       </label>
+      ${field(t("Group context budget (characters)"), `<input id="ext-agent-budget-input" class="modal-input" inputmode="numeric" maxlength="9" placeholder="48000" value="${escapeHtml(form.contextBudgetDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />`, "contextBudget")}
+      <div class="modal-hint">${escapeHtml(t("How much group discussion this member receives each turn. Leave empty or 0 for the default (48000)."))}</div>
       <div class="ext-form-actions">
         <button id="ext-agent-test-btn" class="btn" type="button" ${saving || form.testBusy ? "disabled" : ""}>${form.testBusy ? escapeHtml(t("Testing…")) : escapeHtml(t("Test connection"))}</button>
         ${form.editingId ? `<button id="ext-agent-cancel-edit-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${escapeHtml(t("Cancel editing"))}</button>` : ""}
@@ -14238,6 +14927,7 @@ function render(): void {
     "ext-agent-cmd-input",
     "ext-agent-args-input",
     "ext-agent-workdir-input",
+    "ext-agent-budget-input",
     "group-chat-input",
     "group-search-input",
     "cue-direct-input",
@@ -14295,6 +14985,7 @@ function render(): void {
           ${renderGroupActionSheet()}
           ${renderTextSelectBar()}
           ${renderMediaLightbox()}
+          ${renderFilePreview()}
           ${renderVideoFullscreenOverlay()}
         </div>
       `;
@@ -14328,6 +15019,7 @@ function render(): void {
           ${renderGroupActionSheet()}
           ${renderTextSelectBar()}
           ${renderMediaLightbox()}
+          ${renderFilePreview()}
           ${renderVideoFullscreenOverlay()}
         </div>
       `;
@@ -14345,6 +15037,7 @@ function render(): void {
         ${renderGroupActionSheet()}
         ${renderTextSelectBar()}
         ${renderMediaLightbox()}
+          ${renderFilePreview()}
         ${renderVideoFullscreenOverlay()}
       </div>
     `;
@@ -16240,6 +16933,99 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const ref = lightboxImageRef();
     if (ref) await saveOrShareImage(ref, "share");
   });
+
+  // Stack v0.5.45 (B10): file preview sheet binds. Text content is
+  // assigned via textContent only — file bytes never become HTML.
+  document.querySelector("#file-preview-close-btn")?.addEventListener("click", () => {
+    closeFilePreview();
+  });
+  document.querySelector("#file-preview-overlay")?.addEventListener("click", (e) => {
+    if ((e.target as HTMLElement).id === "file-preview-overlay") {
+      closeFilePreview();
+    }
+  });
+  document.querySelector("#file-preview-download-btn")?.addEventListener("click", () => {
+    if (filePreview) void filePreviewSaveOrShare(filePreview, "save");
+  });
+  document.querySelector("#file-preview-share-btn")?.addEventListener("click", () => {
+    if (filePreview) void filePreviewSaveOrShare(filePreview, "share");
+  });
+  document.querySelector("#file-preview-open-with-btn")?.addEventListener("click", () => {
+    if (filePreview) void filePreviewOpenWith(filePreview);
+  });
+  document.querySelector("#file-preview-download-first-btn")?.addEventListener("click", () => {
+    if (filePreview) void filePreviewDownloadFirst(filePreview);
+  });
+  const fpTextEl = document.querySelector<HTMLElement>("#file-preview-text");
+  if (fpTextEl && filePreview) {
+    const txt = filePreview.inlineText ?? filePreview.result?.text ?? "";
+    if (fpTextEl.textContent !== txt) fpTextEl.textContent = txt;
+  }
+  const fpBodyEl = document.querySelector<HTMLElement>("#file-preview-body");
+  if (fpBodyEl && filePreview) {
+    // render() rebuilds the sheet on snapshot bursts; keep the read
+    // position instead of jumping back to the top.
+    fpBodyEl.scrollTop = filePreviewScrollTop;
+    fpBodyEl.addEventListener(
+      "scroll",
+      () => {
+        filePreviewScrollTop = fpBodyEl.scrollTop;
+      },
+      { passive: true }
+    );
+    // Lazy PDF pages: render a page when it nears the viewport.
+    const cache = pdfPreviewCache;
+    if (cache && !cache.failed && cache.pages.length > 0) {
+      const pending = [
+        ...fpBodyEl.querySelectorAll<HTMLElement>(".file-preview-pdf-page.is-pending"),
+      ];
+      if (pending.length > 0 && "IntersectionObserver" in window) {
+        const io = new IntersectionObserver(
+          (entries) => {
+            for (const entry of entries) {
+              if (!entry.isIntersecting) continue;
+              const pageNum = Number(
+                (entry.target as HTMLElement).dataset.filePreviewPdfPage ?? "0"
+              );
+              io.unobserve(entry.target);
+              if (pageNum > 0) void renderPdfPreviewPage(cache, pageNum);
+            }
+          },
+          { root: fpBodyEl, rootMargin: "600px 0px" }
+        );
+        pending.forEach((el) => io.observe(el));
+      } else if (pending.length > 0) {
+        // No IntersectionObserver (old WebView): first pages only,
+        // the rest stay labelled placeholders rather than decoding
+        // the whole document up front.
+        for (let n = 1; n <= Math.min(3, cache.pages.length); n += 1) {
+          void renderPdfPreviewPage(cache, n);
+        }
+      }
+    }
+  }
+  // Direct inline text attachment cards → text preview from the
+  // stored message body.
+  document
+    .querySelectorAll<HTMLButtonElement>("[data-direct-text-preview-msg]")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const msgId = btn.dataset.directTextPreviewMsg ?? "";
+        const name = btn.dataset.directTextPreviewName ?? "";
+        for (const dc of state.cueDirectChats ?? []) {
+          const msg = dc.messages.find((x) => x.id === msgId);
+          if (!msg) continue;
+          const text = extractDirectInlineAttachmentText(msg.content, name);
+          if (text !== null) {
+            openInlineTextPreview(name, text);
+          } else {
+            setSnapshotNotice(t("This file is not stored on this device, so it cannot be previewed here."));
+          }
+          return;
+        }
+        setSnapshotNotice(t("文件无法打开"));
+      });
+    });
   const lbStage = document.querySelector<HTMLElement>("#media-lightbox-stage");
   if (lbStage) {
     let lbStartX = 0;
@@ -19230,8 +20016,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             continue;
           }
           if (file.size <= DIRECT_TEXT_ATTACHMENT_READ_MAX_BYTES) {
-            const text = await file.text();
-            if (!text.includes("\u0000")) {
+            // Stack v0.5.45 (fix NUL): decode from bytes — a text file
+            // with a few NUL/control bytes (Stack diagnosis log) is
+            // cleaned and attached instead of rejected as binary;
+            // real binaries (signature / high bad-char ratio) still
+            // fall through to the binary path / error below. When
+            // controls had to be stripped and this member has a real
+            // binary upload path (Muse/Hark), keep that proven path
+            // so the member receives the exact original bytes.
+            const decoded = decodeDirectTextBytes(
+              new Uint8Array(await file.arrayBuffer())
+            );
+            const text = decoded.text;
+            if (!decoded.binary && !(canBinary && decoded.strippedControls > 0)) {
               if (canBinary && file.size > 60 * 1024) {
                 // Hark/Muse keep the binary upload path for big files.
               } else {
@@ -21609,7 +22406,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   let extNameWarnTimer: ReturnType<typeof setTimeout> | undefined;
   document
     .querySelectorAll<HTMLInputElement>(
-      "#ext-agent-name-input, #ext-agent-url-input, #ext-agent-key-input, #ext-agent-model-input, #ext-agent-cmd-input, #ext-agent-args-input, #ext-agent-workdir-input"
+      "#ext-agent-name-input, #ext-agent-url-input, #ext-agent-key-input, #ext-agent-model-input, #ext-agent-cmd-input, #ext-agent-args-input, #ext-agent-workdir-input, #ext-agent-budget-input"
     )
     .forEach((input) => {
       input.addEventListener("input", () => {
@@ -21622,6 +22419,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         else if (input.id === "ext-agent-cmd-input") form.commandDraft = input.value;
         else if (input.id === "ext-agent-args-input") form.argsDraft = input.value;
         else if (input.id === "ext-agent-workdir-input") form.workdirDraft = input.value;
+        else if (input.id === "ext-agent-budget-input") form.contextBudgetDraft = input.value;
         if (form.error) {
           form.error = undefined;
           document.querySelector("#modal-error-box")?.remove();
@@ -22557,6 +23355,12 @@ function handleAndroidBackPress(): "handled" | "exit" {
     render();
     return "handled";
   }
+  // Stack v0.5.45 (B10): back closes the file preview sheet (same
+  // layer as the lightbox, right after it; nothing else reordered).
+  if (filePreview) {
+    closeFilePreview();
+    return "handled";
+  }
   // Stack v0.5.30 (D4): back closes the video fullscreen overlay.
   if (videoFullscreen) {
     videoFullscreen = null;
@@ -22868,7 +23672,9 @@ async function bootstrap(): Promise<void> {
       const msgId = anchor.dataset.mediaMsgId;
       const idx = anchor.dataset.mediaIndex ? Number(anchor.dataset.mediaIndex) : NaN;
       if (msgId && Number.isFinite(idx)) {
-        void openGroupMediaFile(msgId, idx);
+        // Stack v0.5.45 (B10): preview sheet first; exceptions inside
+        // openFilePreview delegate to the old open path exactly.
+        void openFilePreview(msgId, idx);
       } else if (/^https?:\/\//i.test(href)) {
         void invoke("open_external_url", { url: href });
       } else {
