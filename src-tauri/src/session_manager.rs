@@ -23723,6 +23723,7 @@ impl SessionManager {
       GroupWorkflowMode::Parallel => 0,
       GroupWorkflowMode::Review => 1,
       GroupWorkflowMode::A2aRelay => 2,
+      GroupWorkflowMode::Ngobrol => 3,
     };
     mode_disc.hash(&mut hasher);
     group.max_relay_hops.hash(&mut hasher);
@@ -23804,6 +23805,7 @@ impl SessionManager {
         GroupWorkflowMode::Parallel => "parallel",
         GroupWorkflowMode::Review => "review",
         GroupWorkflowMode::A2aRelay => "a2a_relay",
+        GroupWorkflowMode::Ngobrol => "ngobrol",
       },
       "shared_context_hash": shared_context_hash,
       "memory_hash": memory_hash,
@@ -24332,6 +24334,7 @@ impl SessionManager {
         workflow_mode: GroupWorkflowMode::Parallel,
         // Stack v0.5.50 (B5): 0 = auto (members + 1) for new groups.
         max_relay_hops: 0,
+        max_chat_replies: crate::ngobrol::DEFAULT_MAX_CHAT_REPLIES,
         muted: false,
         muted_members: Vec::new(),
         avatar: None,
@@ -30806,6 +30809,7 @@ impl SessionManager {
         GroupWorkflowMode::Parallel => prompts.side_ctx_mode_name_parallel,
         GroupWorkflowMode::Review => prompts.side_ctx_mode_name_review,
         GroupWorkflowMode::A2aRelay => prompts.side_ctx_mode_name_relay,
+        GroupWorkflowMode::Ngobrol => "Ngobrol",
       };
       let leader_header = group
         .leader
@@ -41538,6 +41542,7 @@ mod tests {
       }],
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
+      max_chat_replies: crate::ngobrol::DEFAULT_MAX_CHAT_REPLIES,
       muted: false,
       avatar: None,
       leader: None,
@@ -41847,6 +41852,7 @@ mod tests {
       member_roles: Vec::new(),
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
+      max_chat_replies: crate::ngobrol::DEFAULT_MAX_CHAT_REPLIES,
       muted: false,
       muted_members: Vec::new(),
       avatar: None,
@@ -41996,6 +42002,7 @@ mod tests {
         member_roles: vec![],
         workflow_mode: GroupWorkflowMode::A2aRelay,
         max_relay_hops: 2,
+        max_chat_replies: crate::ngobrol::DEFAULT_MAX_CHAT_REPLIES,
         muted: false,
         muted_members: vec![],
         avatar: None,
@@ -42174,6 +42181,7 @@ mod tests {
       member_roles: Vec::new(),
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
+      max_chat_replies: crate::ngobrol::DEFAULT_MAX_CHAT_REPLIES,
       muted: false,
       muted_members: Vec::new(),
       avatar: None,
@@ -42311,6 +42319,7 @@ mod tests {
       member_roles: Vec::new(),
       workflow_mode: GroupWorkflowMode::Parallel,
       max_relay_hops: 2,
+      max_chat_replies: crate::ngobrol::DEFAULT_MAX_CHAT_REPLIES,
       muted: false,
       muted_members: Vec::new(),
       avatar: None,
@@ -42450,6 +42459,7 @@ mod tests {
         member_roles: vec![],
         workflow_mode: GroupWorkflowMode::Parallel,
         max_relay_hops: 2,
+        max_chat_replies: crate::ngobrol::DEFAULT_MAX_CHAT_REPLIES,
         muted: false,
         muted_members: vec![],
         avatar: None,

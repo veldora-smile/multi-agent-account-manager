@@ -220,7 +220,7 @@ export interface GroupMemberRole {
   cueAgentUid?: string | null;
 }
 
-export type GroupWorkflowMode = "parallel" | "review" | "a2a_relay";
+export type GroupWorkflowMode = "parallel" | "review" | "a2a_relay" | "ngobrol";
 
 export interface GroupThreadBinding {
   member: AccountKey;
@@ -377,6 +377,8 @@ export interface GroupChatRecord {
   memberRoles: GroupMemberRole[];
   workflowMode?: GroupWorkflowMode;
   maxRelayHops?: number;
+  // Stack v0.5.54 (Ngobrol Tahap 1): total replies per Ngobrol round.
+  maxChatReplies?: number;
   muted?: boolean;
   // Stack v0.5.8 (item E): members whose replies stay silent.
   mutedMembers?: AccountKey[];

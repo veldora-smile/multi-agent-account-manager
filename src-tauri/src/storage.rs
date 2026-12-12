@@ -30,6 +30,12 @@ fn default_relay_hops() -> u8 {
   0
 }
 
+/// Stack v0.5.54 (Ngobrol Tahap 1): default total successful replies
+/// per Ngobrol round. Separate field/sentinel from max_relay_hops.
+fn default_chat_replies() -> u8 {
+  crate::ngobrol::DEFAULT_MAX_CHAT_REPLIES
+}
+
 fn default_silent_sync_interval_mins() -> u16 {
   15
 }
@@ -445,6 +451,11 @@ pub enum GroupWorkflowMode {
   Parallel,
   Review,
   A2aRelay,
+  /// Stack v0.5.54: Ngobrol (free discussion). Foundation only in
+  /// Tahap 1 — dispatch wiring lands in Tahap 2; until then a group
+  /// carrying this mode (e.g. synced from a newer build) answers
+  /// through the Parallel path. Old builds read it as Parallel.
+  Ngobrol,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1411,6 +1422,11 @@ pub struct GroupChatRecord {
   pub workflow_mode: GroupWorkflowMode,
   #[serde(default = "default_relay_hops")]
   pub max_relay_hops: u8,
+  /// Stack v0.5.54 (Ngobrol Tahap 1): total successful replies per
+  /// Ngobrol round (closing turn excluded). UI choices 6/10/20/30,
+  /// clamp 1-30, no AUTO sentinel. Old stores default to 10.
+  #[serde(default = "default_chat_replies")]
+  pub max_chat_replies: u8,
   /// Muted groups stay silent: no sound/banner/vibration on new replies.
   /// Unread counts are unaffected. Default false (old groups stay unmuted).
   #[serde(default)]
@@ -2882,8 +2898,17 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .get("maxRelayHops")
         .or_else(|| item_obj.get("max_relay_hops"))
         .and_then(|v| v.as_u64())
-        .map(|n| n.clamp(1, 100) as u8)
+        // Stack v0.5.54: clamp(0, 100) — 0 is the explicit AUTO
+        // choice (B5) and must survive a restart; the old clamp(1, 100)
+        // silently turned a stored Auto into 1 hop on reload.
+        .map(|n| n.clamp(0, 100) as u8)
         .unwrap_or_else(default_relay_hops);
+      let max_chat_replies = item_obj
+        .get("maxChatReplies")
+        .or_else(|| item_obj.get("max_chat_replies"))
+        .and_then(|v| v.as_u64())
+        .map(crate::ngobrol::clamp_chat_replies)
+        .unwrap_or_else(default_chat_replies);
       let muted = item_obj
         .get("muted")
         .and_then(|v| v.as_bool())
@@ -3102,6 +3127,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         member_roles,
         workflow_mode,
         max_relay_hops,
+        max_chat_replies,
         muted,
         muted_members,
         avatar,
@@ -3841,6 +3867,35 @@ mod tests {
     assert_eq!(g.messages[1].status, GroupReplyStatus::Error);
     assert!(g.messages[1].error.is_some());
     assert_eq!(g.messages[2].status, GroupReplyStatus::Error);
+  }
+
+  #[test]
+  fn ngobrol_fields_and_relay_auto_survive_loader() {
+    use super::GroupWorkflowMode;
+    // Explicit Auto (0) + Ngobrol mode + chat limit round-trip.
+    let raw = json!({
+      "version": 3,
+      "accounts": [],
+      "groupChats": [
+        { "id": "g1", "name": "Ngobrol", "members": [],
+          "workflowMode": "ngobrol", "maxRelayHops": 0, "maxChatReplies": 20 },
+        { "id": "g2", "name": "Lama", "members": [] },
+        { "id": "g3", "name": "Clamp", "members": [], "maxChatReplies": 99 }
+      ]
+    });
+    let (store, _) = migrate_from_value(raw).expect("migrate ngobrol store");
+    assert_eq!(store.group_chats[0].workflow_mode, GroupWorkflowMode::Ngobrol);
+    assert_eq!(store.group_chats[0].max_relay_hops, 0);
+    assert_eq!(store.group_chats[0].max_chat_replies, 20);
+    // Old group without the new keys: defaults, no fake change.
+    assert_eq!(store.group_chats[1].workflow_mode, GroupWorkflowMode::Parallel);
+    assert_eq!(store.group_chats[1].max_chat_replies, 10);
+    assert_eq!(store.group_chats[2].max_chat_replies, 30);
+    let reserialized = serde_json::to_value(&store).expect("serialize store");
+    let (roundtrip, _) = migrate_from_value(reserialized).expect("roundtrip migrate");
+    assert_eq!(roundtrip.group_chats[0].workflow_mode, GroupWorkflowMode::Ngobrol);
+    assert_eq!(roundtrip.group_chats[0].max_relay_hops, 0);
+    assert_eq!(roundtrip.group_chats[0].max_chat_replies, 20);
   }
 
   #[test]
