@@ -38958,9 +38958,9 @@ impl SessionManager {
     // one-backstop flag, carried into the persisted chain state.
     chain_opener_msg_id: Option<String>,
     ordinary_backstop_used: bool,
-  ) {
+  ) -> bool {
     if members.is_empty() || prompt.trim().is_empty() {
-      return;
+      return false;
     }
     let (snap, spawned) = {
       let mut locked = self.inner.lock().await;
@@ -38970,10 +38970,19 @@ impl SessionManager {
         .iter()
         .position(|g| g.id == group_id)
       else {
-        return;
+        return false;
       };
-      if locked.store.group_chats[g_idx].workflow_mode != GroupWorkflowMode::A2aRelay {
-        return;
+      // Stack v0.5.50 (A2): a chain that is already running under its frozen
+      // mode may ALWAYS continue, even after the user switched the group's
+      // live mode. Before this, the live-mode gate below turned every
+      // backstop of a frozen chain into a silent no-op: the chain died with
+      // no closing turn and no notice (the "mode live bocor" bug). A fresh
+      // chain (frozen_mode None) still requires the live mode to be Relay.
+      let chain_continues = frozen_mode == Some(GroupWorkflowMode::A2aRelay);
+      if !chain_continues
+        && locked.store.group_chats[g_idx].workflow_mode != GroupWorkflowMode::A2aRelay
+      {
+        return false;
       }
       let ts = now_ms();
       let mut spawned = Vec::new();
@@ -39005,7 +39014,7 @@ impl SessionManager {
         spawned.push((target_key, reply_msg_id));
       }
       if save_store_atomic(&locked.store_path, &locked.store).is_err() {
-        return;
+        return false;
       }
       // Stack v0.5.26 (E11): mark the store dirty on a successful
       // group save so WebDAV auto-push picks the change up.
@@ -39063,6 +39072,10 @@ impl SessionManager {
         relay_gen,
       ));
     }
+    // Stack v0.5.50 (A2): report whether the round actually spawned — the
+    // failure paths use this to close the chain (or post a notice) instead
+    // of returning silently.
+    true
   }
 
   /// Stack v0.5.42 (item 5): shared post-turn continuation for a
