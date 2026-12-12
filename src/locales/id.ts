@@ -1491,4 +1491,12 @@ export const indonesian: Readonly<Record<string, string>> = {
   "Site rules apply to ALL groups, not just this one, and only affect web members. Warning: an override with the same id replaces the whole built-in rule — fields you leave out become empty.": "Aturan situs berlaku untuk SEMUA grup, bukan cuma grup ini, dan hanya memengaruhi anggota web. Peringatan: override dengan id yang sama mengganti seluruh aturan bawaan — field yang tidak ditulis jadi kosong.",
   "Optional: JSON array of full site-rule overrides. Include every field you want to keep — an override replaces the whole built-in rule.": "Opsional: array JSON override aturan situs lengkap. Tulis semua field yang mau dipertahankan — override mengganti seluruh aturan bawaan.",
   "Save settings saves all five tabs together.": "Simpan pengaturan menyimpan kelima tab sekaligus.",
+  "归档": "Arsipkan",
+  "取消归档": "Keluarkan dari arsip",
+  "已归档": "Diarsipkan",
+  "标为已读": "Tandai sudah dibaca",
+  "标为未读": "Tandai belum dibaca",
+  "删除对话": "Hapus percakapan",
+  "删除对话「{0}」的本地记录？账号本身不会被删除。": "Hapus riwayat lokal percakapan \u201c{0}\u201d? Akunnya sendiri tidak ikut terhapus.",
+  "会话操作": "Aksi percakapan",
 };

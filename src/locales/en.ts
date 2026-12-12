@@ -1491,4 +1491,12 @@ export const english = {
   "Site rules apply to ALL groups, not just this one, and only affect web members. Warning: an override with the same id replaces the whole built-in rule — fields you leave out become empty.": "Site rules apply to ALL groups, not just this one, and only affect web members. Warning: an override with the same id replaces the whole built-in rule — fields you leave out become empty.",
   "Optional: JSON array of full site-rule overrides. Include every field you want to keep — an override replaces the whole built-in rule.": "Optional: JSON array of full site-rule overrides. Include every field you want to keep — an override replaces the whole built-in rule.",
   "Save settings saves all five tabs together.": "Save settings saves all five tabs together.",
+  "归档": "Archive",
+  "取消归档": "Unarchive",
+  "已归档": "Archived",
+  "标为已读": "Mark as read",
+  "标为未读": "Mark as unread",
+  "删除对话": "Delete chat",
+  "删除对话「{0}」的本地记录？账号本身不会被删除。": "Delete the local history of chat \u201c{0}\u201d? The account itself is not deleted.",
+  "会话操作": "Chat actions",
 } as const;

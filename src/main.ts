@@ -825,6 +825,8 @@ const ICON_SORT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" s
 const ICON_GROUP = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/><path d="M8 10h.01"/><path d="M12 10h.01"/><path d="M16 10h.01"/></svg>`;
 const ICON_PIN = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m19 21-7-4-7 4V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v16z"/><line x1="12" x2="12" y1="7" y2="13"/><line x1="15" x2="9" y1="10" y2="10"/></svg>`;
 const ICON_MUTE = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.7 21a2 2 0 0 1-3.4 0"/><line x1="2" y1="2" x2="22" y2="22"/></svg>`;
+const ICON_ARCHIVE = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="5" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/></svg>`;
+const ICON_READ = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 12.5 6.5 17 11 12.5"/><path d="M8.5 12.5 13 17 22 8"/></svg>`;
 const ICON_CROWN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2.5 18.5h19"/><path d="M3.5 17.5 2 8l5.5 3.5L12 5l4.5 6.5L22 8l-1.5 9.5z"/></svg>`;
 /** Stack v0.5.18 (F6): file icon for the group-message file card. */
 const ICON_FILE = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="9" y1="13" x2="15" y2="13"/><line x1="9" y1="17" x2="15" y2="17"/></svg>`;
@@ -2530,6 +2532,23 @@ let desktopDrawerOpen = false;
 let groupTargetPopoverOpen = false;
 const desktopCollapsedGroups = new Set<string>(loadStringSetStorage(DESKTOP_COLLAPSED_GROUPS_KEY));
 const desktopPinnedIds = new Set<string>(loadStringSetStorage(DESKTOP_PINNED_IDS_KEY));
+// Stack v0.5.52: chat-row long-press shortcuts. Archive + account/ext
+// mute are frontend-only sets like pin/unread (localStorage), so old
+// devices and sync bundles never see unknown fields. Group mute keeps
+// using the backend flag (set_group_muted).
+const ARCHIVED_CHAT_IDS_KEY = "maam.archivedChatIds";
+const MUTED_CHAT_IDS_KEY = "maam.mutedChatIds";
+const archivedChatIds = new Set<string>(loadStringSetStorage(ARCHIVED_CHAT_IDS_KEY));
+const mutedChatIds = new Set<string>(loadStringSetStorage(MUTED_CHAT_IDS_KEY));
+let showArchivedChats = false;
+type ChatRowMenuState = {
+  id: string;
+  title: string;
+  rect: { left: number; top: number; width: number; height: number };
+  cloneHtml: string;
+};
+let chatRowMenu: ChatRowMenuState | null = null;
+let chatRowMenuSuppressClickUntil = 0;
 
 function canShowDesktopDrawer(): boolean {
   return (
@@ -3835,6 +3854,221 @@ function toggleDesktopPin(itemId: string): void {
   saveStringSetStorage(DESKTOP_PINNED_IDS_KEY, desktopPinnedIds);
 }
 
+/** Stack v0.5.52: pure — chat-row menu placement: below the row when
+ * it fits, above when the row sits low, clamped in the viewport.
+ * Node-tested verbatim. */
+function computeChatRowMenuPlacement(
+  rect: { left: number; top: number; width: number; height: number },
+  menu: { width: number; height: number },
+  view: { width: number; height: number }
+): { top: number; left: number; side: string } {
+  const gap = 8;
+  const margin = 8;
+  const belowTop = rect.top + rect.height + gap;
+  const aboveTop = rect.top - gap - menu.height;
+  const side = belowTop + menu.height <= view.height - margin ? "below" : "above";
+  const rawTop = side === "below" ? belowTop : aboveTop;
+  const maxTop = Math.max(margin, view.height - margin - menu.height);
+  const top = Math.max(margin, Math.min(rawTop, maxTop));
+  const maxLeft = Math.max(margin, view.width - margin - menu.width);
+  const left = Math.max(margin, Math.min(rect.left, maxLeft));
+  return { top, left, side };
+}
+
+function chatRowUnreadKey(id: string): string {
+  if (id.startsWith("ext:")) {
+    const extId = id.slice(4);
+    const ext = (snapshot?.externalAgents ?? []).find((e) => e.id === extId);
+    return unreadKeyForAccount(ext?.kind === "openai_api" ? "api" : "cli", extId);
+  }
+  return id;
+}
+
+function chatRowIsMuted(id: string): boolean {
+  if (id.startsWith("group:")) {
+    const g = snapshot?.groupChats.find((x) => x.id === id.slice(6));
+    return Boolean(g?.muted);
+  }
+  return mutedChatIds.has(id);
+}
+
+function toggleArchivedChat(id: string): void {
+  if (archivedChatIds.has(id)) archivedChatIds.delete(id);
+  else archivedChatIds.add(id);
+  saveStringSetStorage(ARCHIVED_CHAT_IDS_KEY, archivedChatIds);
+}
+
+function toggleMutedChat(id: string): void {
+  if (mutedChatIds.has(id)) mutedChatIds.delete(id);
+  else mutedChatIds.add(id);
+  saveStringSetStorage(MUTED_CHAT_IDS_KEY, mutedChatIds);
+}
+
+function renderChatRowMenu(): string {
+  const menu = chatRowMenu;
+  if (!menu) return "";
+  const pinned = desktopPinnedIds.has(menu.id);
+  const muted = chatRowIsMuted(menu.id);
+  const archived = archivedChatIds.has(menu.id);
+  const unread = getUnreadCount(chatRowUnreadKey(menu.id));
+  const placement = computeChatRowMenuPlacement(
+    menu.rect,
+    { width: 240, height: 340 },
+    { width: window.innerWidth, height: window.innerHeight }
+  );
+  const item = (action: string, icon: string, label: string, danger = false) => `
+      <button class="group-action-sheet-btn${danger ? " chat-row-menu-danger" : ""}" data-chat-row-action="${action}" type="button" role="menuitem">
+        <span class="group-action-sheet-icon" aria-hidden="true">${icon}</span>
+        <span>${escapeHtml(label)}</span>
+      </button>`;
+  return `
+    <div class="group-action-sheet-overlay animate-in" id="chat-row-menu-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("会话操作")}">
+      <div class="group-action-sheet-spotlight animate-in" style="left:${menu.rect.left}px;top:${menu.rect.top}px;width:${menu.rect.width}px;height:${menu.rect.height}px;" aria-hidden="true">${menu.cloneHtml}</div>
+    </div>
+    <div class="group-action-menu animate-in" role="menu" style="top:${placement.top}px;left:${placement.left}px;">
+      <div class="group-action-sheet-title">${escapeHtml(menu.title)}</div>
+      ${item("pin", ICON_PIN, pinned ? t("取消置顶") : t("置顶会话"))}
+      ${item("mute", ICON_MUTE, muted ? t("取消静音") : t("静音"))}
+      ${item("read", ICON_READ, unread > 0 ? t("标为已读") : t("标为未读"))}
+      ${item("archive", ICON_ARCHIVE, archived ? t("取消归档") : t("归档"))}
+      ${item("delete", ICON_TRASH, menu.id.startsWith("group:") ? t("删除群聊") : t("删除对话"), true)}
+      <button class="group-action-sheet-btn cancel" id="chat-row-menu-cancel-btn" type="button">${tHtml("取消")}</button>
+    </div>`;
+}
+
+async function runChatRowAction(action: string): Promise<void> {
+  const menu = chatRowMenu;
+  if (!menu) return;
+  const id = menu.id;
+  chatRowMenu = null;
+  if (action === "pin") {
+    toggleDesktopPin(id);
+    rerenderPreservingScroll();
+  } else if (action === "mute") {
+    if (id.startsWith("group:")) {
+      await callCommand("set_group_muted", { groupId: id.slice(6), muted: !chatRowIsMuted(id) });
+    } else {
+      toggleMutedChat(id);
+      rerenderPreservingScroll();
+    }
+  } else if (action === "read") {
+    const key = chatRowUnreadKey(id);
+    if (getUnreadCount(key) > 0) clearUnreadForTarget(key);
+    else {
+      unreadCountsMap[key] = 1;
+      saveUnreadCountsMap();
+    }
+    rerenderPreservingScroll();
+  } else if (action === "archive") {
+    toggleArchivedChat(id);
+    rerenderPreservingScroll();
+  } else if (action === "delete") {
+    if (id.startsWith("group:")) {
+      const g = snapshot?.groupChats.find((x) => x.id === id.slice(6));
+      if (g) await setModal({ kind: "delete-group", group: g });
+    } else if (window.confirm(t("删除对话「{0}」的本地记录？账号本身不会被删除。", menu.title))) {
+      let pid = "";
+      let uuid = "";
+      if (id.startsWith("acc:")) {
+        const rest = id.slice(4);
+        const sep = rest.indexOf(":");
+        pid = rest.slice(0, sep);
+        uuid = rest.slice(sep + 1);
+      } else if (id.startsWith("ext:")) {
+        uuid = id.slice(4);
+        const ext = (snapshot?.externalAgents ?? []).find((e) => e.id === uuid);
+        pid = ext?.kind === "openai_api" ? "api" : "cli";
+      }
+      if (pid && uuid) {
+        clearUnreadForTarget(chatRowUnreadKey(id));
+        await callCommand("clear_direct_chat", { providerId: pid, uuid });
+      }
+    } else {
+      rerenderPreservingScroll();
+    }
+  }
+}
+
+let chatRowMenuBoundOnce = false;
+function bindChatRowMenuOnce(): void {
+  if (chatRowMenuBoundOnce) return;
+  chatRowMenuBoundOnce = true;
+  let timer: number | null = null;
+  let startX = 0;
+  let startY = 0;
+  const cancel = () => {
+    if (timer !== null) window.clearTimeout(timer);
+    timer = null;
+  };
+  const openForRow = (row: HTMLElement) => {
+    const id = row.dataset.chatRowId;
+    if (!id || modal.kind !== "none" || chatRowMenu) return;
+    const rect = row.getBoundingClientRect();
+    const title =
+      row.querySelector(".wx-chat-name")?.textContent?.trim() || id;
+    const clone = row.cloneNode(true) as HTMLElement;
+    clone.querySelectorAll("button").forEach((b) => b.remove());
+    chatRowMenu = {
+      id,
+      title,
+      rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+      cloneHtml: clone.outerHTML,
+    };
+    chatRowMenuSuppressClickUntil = Date.now() + 700;
+    if (navigator.vibrate) navigator.vibrate(10);
+    rerenderPreservingScroll();
+  };
+  document.addEventListener("pointerdown", (e) => {
+    if (chatRowMenu) return;
+    const target = e.target as HTMLElement;
+    if (target.closest("button")) return;
+    const row = target.closest<HTMLElement>(".wx-chat-row[data-chat-row-id]");
+    if (!row) return;
+    startX = e.clientX;
+    startY = e.clientY;
+    cancel();
+    timer = window.setTimeout(() => openForRow(row), 450);
+  });
+  document.addEventListener("pointermove", (e) => {
+    if (timer !== null && Math.hypot(e.clientX - startX, e.clientY - startY) > 12) cancel();
+  });
+  document.addEventListener("pointerup", cancel);
+  document.addEventListener("pointercancel", cancel);
+  document.addEventListener("contextmenu", (e) => {
+    const target = e.target as HTMLElement;
+    const row = target.closest<HTMLElement>(".wx-chat-row[data-chat-row-id]");
+    if (!row || target.closest("button")) return;
+    e.preventDefault();
+    cancel();
+    openForRow(row);
+  });
+  document.addEventListener(
+    "click",
+    (e) => {
+      const target = e.target as HTMLElement;
+      const actionBtn = target.closest<HTMLElement>("[data-chat-row-action]");
+      if (actionBtn?.dataset.chatRowAction) {
+        e.preventDefault();
+        e.stopPropagation();
+        void runChatRowAction(actionBtn.dataset.chatRowAction);
+        return;
+      }
+      if (target.closest("#chat-row-menu-cancel-btn") || target.id === "chat-row-menu-overlay") {
+        e.preventDefault();
+        e.stopPropagation();
+        chatRowMenu = null;
+        rerenderPreservingScroll();
+        return;
+      }
+      if (Date.now() < chatRowMenuSuppressClickUntil && target.closest(".wx-chat-row")) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    },
+    true
+  );
+}
+
 function toggleDesktopCollapsedGroup(groupKey: string): void {
   if (desktopCollapsedGroups.has(groupKey)) {
     desktopCollapsedGroups.delete(groupKey);
@@ -4520,7 +4754,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       orderRank: 0,
       timeMs: lastTs,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}">
+        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-chat-row-id="${escapeHtml(id)}" data-select-group-id="${escapeHtml(g.id)}">
           <div class="wx-chat-avatar wx-group-avatar-wrap">
             ${renderGroupAvatarGrid(state, g)}
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : needsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}">!</span>` : ""}
@@ -4593,7 +4827,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       orderRank: 1,
       timeMs,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
+        <div class="wx-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-chat-row-id="${escapeHtml(id)}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${(() => {
               const av = resolveAccountAvatarUrl(acc);
@@ -4605,6 +4839,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           <div class="wx-chat-body">
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(displayAccountAlias(acc.alias))}</span>
+              ${mutedChatIds.has(id) ? `<span class="wx-mute-icon" title="${tHtml("已静音")}">${ICON_MUTE}</span>` : ""}
               <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(t(prov.shortName))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
@@ -4653,7 +4888,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       orderRank: 2,
       timeMs,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-desktop-ext-id="${escapeHtml(ext.id)}">
+        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-chat-row-id="${escapeHtml(id)}" data-desktop-ext-id="${escapeHtml(ext.id)}">
           <div class="wx-chat-avatar wx-ext-avatar">
             ${ext.avatar ? `<img src="${escapeHtml(ext.avatar)}" alt="" class="wx-avatar-img" draggable="false" />` : `<span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>`}
             ${active ? `<span class="wx-online-pip"></span>` : ""}
@@ -4661,6 +4896,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           <div class="wx-chat-body">
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
+              ${mutedChatIds.has(id) ? `<span class="wx-mute-icon" title="${tHtml("已静音")}">${ICON_MUTE}</span>` : ""}
               ${extBadgeHtml(ext)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
             </div>
@@ -4680,6 +4916,14 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     if (a.orderRank === 0) return b.timeMs - a.timeMs;
     return 0;
   });
+  const archivedCount = entries.filter((e) => archivedChatIds.has(e.id)).length;
+  const visibleEntries = showArchivedChats
+    ? entries
+    : entries.filter((e) => !archivedChatIds.has(e.id));
+  const archivedHeaderHtml =
+    archivedCount > 0
+      ? `<button class="wx-archived-header" data-toggle-archived-chats="1" type="button"><span>${tHtml("已归档")}</span><span class="wx-archived-count">${archivedCount}</span></button>`
+      : "";
 
   const searchHits = q
     ? searchAllMessages(state, query).filter((h) => matchesChatFilterForHit(h, effectiveFilter))
@@ -4711,7 +4955,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       `
       : "";
 
-  if (entries.length === 0 && searchHits.length === 0) {
+  if (visibleEntries.length === 0 && searchHits.length === 0 && archivedCount === 0) {
     if (effectiveFilter !== "all") {
       const filterProv = providerMap.get(effectiveFilter);
       return `
@@ -4735,7 +4979,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     `;
   }
 
-  return `<div class="wx-chat-list">${entries.map((e) => e.html).join("")}${hitsHtml}</div>`;
+  return `<div class="wx-chat-list">${archivedHeaderHtml}${visibleEntries.map((e) => e.html).join("")}${hitsHtml}</div>`;
 }
 
 function renderDesktopContactsTab(
@@ -12282,7 +12526,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       sortMs: lastMsg?.createdAtMs ?? g.createdAtMs,
       rank: lastMsg ? 0 : 1,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${groupPinned ? "pinned" : ""}" data-select-group-id="${escapeHtml(g.id)}">
+        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${groupPinned ? "pinned" : ""}" data-chat-row-id="${escapeHtml(groupPinId)}" data-select-group-id="${escapeHtml(g.id)}">
           <div class="wx-chat-avatar wx-group-avatar-wrap">
             ${renderGroupAvatarGrid(state, g)}
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : hasNeedsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}">!</span>` : ""}
@@ -12361,7 +12605,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       sortMs: lastMsg?.createdAtMs ?? acc.createdAtMs,
       rank: lastMsg ? 0 : 2,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${accPinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
+        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${accPinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-chat-row-id="${escapeHtml(accPinId)}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${(() => {
               const av = resolveAccountAvatarUrl(acc);
@@ -12373,6 +12617,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           <div class="wx-chat-body">
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(displayAccountAlias(acc.alias))}</span>
+              ${mutedChatIds.has(accPinId) ? `<span class="wx-mute-icon" title="${tHtml("已静音")}">${ICON_MUTE}</span>` : ""}
               <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(t(prov.shortName))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
               <button class="wx-mob-pin-btn ${accPinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(accPinId)}" title="${accPinned ? t("取消置顶") : t("置顶会话")}" type="button" aria-label="${accPinned ? t("取消置顶") : t("置顶会话")}">${ICON_PIN}</button>
@@ -12418,13 +12663,14 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       sortMs: lastMsg?.createdAtMs ?? ext.createdAtMs,
       rank: lastMsg ? 0 : 3,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row ${extPinned ? "pinned" : ""}" data-mobile-ext-chat-id="${escapeHtml(ext.id)}">
+        <div class="wx-chat-row wx-mob-chat-row ${extPinned ? "pinned" : ""}" data-chat-row-id="${escapeHtml(extPinId)}" data-mobile-ext-chat-id="${escapeHtml(ext.id)}">
           <div class="wx-chat-avatar wx-ext-avatar">
             ${ext.avatar ? `<img src="${escapeHtml(ext.avatar)}" alt="" class="wx-avatar-img" draggable="false" />` : `<span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>`}
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
               <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
+              ${mutedChatIds.has(extPinId) ? `<span class="wx-mute-icon" title="${tHtml("已静音")}">${ICON_MUTE}</span>` : ""}
               ${extBadgeHtml(ext)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
               <button class="wx-mob-pin-btn ${extPinned ? "pinned" : ""}" data-desktop-pin-id="${escapeHtml(extPinId)}" title="${extPinned ? t("取消置顶") : t("置顶会话")}" type="button" aria-label="${extPinned ? t("取消置顶") : t("置顶会话")}">${ICON_PIN}</button>
@@ -12444,6 +12690,14 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     if (a.rank === 0) return b.sortMs - a.sortMs;
     return 0;
   });
+  const archivedCount = entries.filter((e) => archivedChatIds.has(e.id)).length;
+  const visibleEntries = showArchivedChats
+    ? entries
+    : entries.filter((e) => !archivedChatIds.has(e.id));
+  const archivedHeaderHtml =
+    archivedCount > 0
+      ? `<button class="wx-archived-header" data-toggle-archived-chats="1" type="button"><span>${tHtml("已归档")}</span><span class="wx-archived-count">${archivedCount}</span></button>`
+      : "";
 
   const mobSearchHits = q
     ? searchAllMessages(state, mobileMessagesQuery).filter((h) =>
@@ -12478,7 +12732,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       : "";
 
   const bodyHtml =
-    entries.length === 0 && mobSearchHits.length === 0
+    visibleEntries.length === 0 && mobSearchHits.length === 0 && archivedCount === 0
       ? effectiveFilter !== "all"
         ? (() => {
             const filterProv = providerMap.get(effectiveFilter);
@@ -12505,7 +12759,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           </div>
         </div>
       `
-      : `<div class="im-chat-list wx-mob-chat-list">${entries.map((e) => e.html).join("")}${mobHitsHtml}</div>`;
+      : `<div class="im-chat-list wx-mob-chat-list">${archivedHeaderHtml}${visibleEntries.map((e) => e.html).join("")}${mobHitsHtml}</div>`;
 
   return `
     <div class="mobile-im-header wx-mob-header">
@@ -17034,6 +17288,7 @@ function render(): void {
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
           ${renderGroupActionSheet()}
+          ${renderChatRowMenu()}
           ${renderDirectActionSheet()}
           ${renderMediaLightbox()}
           ${renderFilePreview()}
@@ -17068,6 +17323,7 @@ function render(): void {
           ${renderDownloadToast()}
           ${renderModal(snapshot, provider)}
           ${renderGroupActionSheet()}
+          ${renderChatRowMenu()}
           ${renderDirectActionSheet()}
           ${renderMediaLightbox()}
           ${renderFilePreview()}
@@ -17086,6 +17342,7 @@ function render(): void {
         ${renderDownloadToast()}
         ${renderModal(snapshot, provider)}
         ${renderGroupActionSheet()}
+          ${renderChatRowMenu()}
         ${renderDirectActionSheet()}
         ${renderMediaLightbox()}
           ${renderFilePreview()}
@@ -17191,6 +17448,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   // Stack v0.5.48 (B): second long-press + toolbar actions (once).
   bindSecondPressOnce();
   bindSelectToolbarOnce();
+  bindChatRowMenuOnce();
   if (syncDirectTextSelectMode()) {
     window.setTimeout(() => {
       if (!directTextSelectMode) render();
@@ -17703,6 +17961,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const itemId = btn.dataset.desktopPinId;
       if (!itemId) return;
       toggleDesktopPin(itemId);
+      rerenderPreservingScroll();
+    });
+  });
+
+  document.querySelectorAll<HTMLElement>("[data-toggle-archived-chats]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      showArchivedChats = !showArchivedChats;
       rerenderPreservingScroll();
     });
   });
@@ -26277,7 +26542,16 @@ async function bootstrap(): Promise<void> {
     if (p.kind !== "test" && p.onlyWhenBackground && isFocused && (viewingSameGroup || viewingSameDirect)) {
       return;
     }
-    if (p.playSound) {
+    const mutedTarget =
+      p.kind === "group" && p.groupId
+        ? chatRowIsMuted(unreadKeyForGroup(p.groupId))
+        : p.kind === "direct" && p.providerId && p.accountUuid
+          ? mutedChatIds.has(unreadKeyForAccount(p.providerId, p.accountUuid)) ||
+            (snapshot?.externalAgents ?? []).some(
+              (e) => e.id === p.accountUuid && mutedChatIds.has(`ext:${e.id}`)
+            )
+          : false;
+    if (p.playSound && !mutedTarget) {
       playReplyNotificationSound(p.kind === "test");
     }
   });

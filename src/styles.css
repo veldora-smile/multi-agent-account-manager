@@ -13130,6 +13130,40 @@ body.wx-col-resizing * {
   width: 13px;
   height: 13px;
 }
+
+/* Stack v0.5.52: chat-row long-press menu + archived section. */
+.chat-row-menu-danger { color: var(--danger, #c0392b); }
+.group-action-sheet-spotlight .wx-chat-row {
+  height: 100%;
+  margin: 0;
+  background: var(--list-bg, #ffffff);
+  border-radius: 14px;
+  box-shadow: 0 8px 32px rgba(15, 23, 42, 0.25);
+}
+.wx-archived-header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  min-height: 44px;
+  padding: 6px 16px;
+  border: none;
+  background: transparent;
+  color: var(--text-sub);
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+.wx-archived-count {
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--stage-bg);
+  color: var(--text-sub);
+  font-size: 12px;
+  text-align: center;
+}
+.wx-chat-row { -webkit-touch-callout: none; user-select: none; }
 .group-chat-header .wx-mute-icon {
   margin-left: 2px;
 }
