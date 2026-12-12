@@ -39205,20 +39205,12 @@ impl SessionManager {
     // silent return; the chain closes under its frozen values and
     // a notice is posted after the closing turn (below).
     if frozen_mode != Some(GroupWorkflowMode::A2aRelay) {
-      // Stack v0.5.42 (item 5): the chain ran under a frozen
-      // mode that no longer applies — drop its persisted
-      // state (same silent end as before, now without a
-      // stale resume behind it).
-      let opener = locked
-        .relay_hop_chain
-        .get(&(group_id.clone(), msg_id.clone()))
-        .cloned()
-        .unwrap_or_else(|| msg_id.clone());
-      locked.relay_chain_state.remove(&(group_id.clone(), opener.clone()));
-      locked
-        .relay_hop_chain
-        .retain(|(g, _), o| !(*g == group_id && *o == opener));
-      return;
+      // Stack v0.5.50 (A3): the chain ran under a frozen mode that is not
+      // Relay (only reachable through a legacy/retry resume). It must not
+      // end in silence: fall through to the Stalled closing/notice path,
+      // which also drops the persisted chain state below.
+      let reason = Self::relay_closing_reason(false, true, moderator_hops_used, is_closing);
+      break 'block (None, reason);
     }
     if hop_depth >= locked.store.group_chats[g_idx].max_relay_hops.clamp(1, 100) {
       // Hop cap reached — close once with the leader.
@@ -39825,7 +39817,7 @@ impl SessionManager {
             .collect();
           (user_content, fallback_members)
         };
-        self
+        let fallback_spawned = self
           .start_relay_round(
             &app,
             &group_id,
@@ -39846,6 +39838,18 @@ impl SessionManager {
             false,
           )
           .await;
+        // Stack v0.5.50 (A3): the fallback round could not spawn (no
+        // eligible member / store write failed / mode changed) — say so
+        // instead of ending the round in silence.
+        if !fallback_spawned {
+          self
+            .post_group_notice(
+              &app,
+              &group_id,
+              "Pembuka relay gagal dan ronde cadangan tidak bisa dijalankan — tidak ada anggota yang bisa menjawab. Coba kirim ulang.",
+            )
+            .await;
+        }
         // Stack v0.5.42 (item 5): the failed opener's chain is over
         // (the standard round replaces it) — drop its persisted
         // state so a later Retry of the opener stays an ordinary
@@ -39888,7 +39892,7 @@ impl SessionManager {
           .await
           .map(|(o, s)| (o, s.ordinary_backstop_used))
           .unwrap_or_else(|| (msg_id.clone(), false));
-        self
+        let moderator_backstop_spawned = self
           .start_relay_round(
             &app,
             &group_id,
@@ -39907,6 +39911,36 @@ impl SessionManager {
             backstop_used,
           )
           .await;
+        // Stack v0.5.50 (A3): the moderator failed AND its backstop could
+        // not spawn — close the chain (or at least post a notice) instead
+        // of ending with no summary and no reason.
+        if !moderator_backstop_spawned {
+          let closed = self
+            .try_spawn_relay_closing_turn(
+              &app,
+              &group_id,
+              &user_msg_id,
+              &member_key,
+              "",
+              &visited,
+              hop_depth,
+              moderator_hops_used,
+              RelayEndReason::Stalled,
+              frozen_leader.clone(),
+              frozen_mode,
+              relay_gen,
+            )
+            .await;
+          if !closed {
+            self
+              .post_group_notice(
+                &app,
+                &group_id,
+                "Relay berhenti: moderator gagal dan tidak ada anggota pengganti — penutup tidak bisa dijalankan.",
+              )
+              .await;
+          }
+        }
       } else {
         // Stack v0.5.42 (item 6, L4): BEFORE closing Stalled, one
         // auto-pick backstop to the next unvisited member — mirroring
@@ -39968,7 +40002,7 @@ impl SessionManager {
           crate::diag_log::diag_log(&format!(
             "[muse-relay] ordinary-hop backstop group={group_id} failed_member={failed_alias} reason={fail_kind} next={next_alias}"
           ));
-          self
+          let ordinary_backstop_spawned = self
             .start_relay_round(
               &app,
               &group_id,
@@ -39987,7 +40021,12 @@ impl SessionManager {
               true,
             )
             .await;
-          return;
+          // Stack v0.5.50 (A3): only a spawned backstop continues the
+          // chain. A no-op (mode/store/members) falls through to the
+          // closing turn below instead of returning silently.
+          if ordinary_backstop_spawned {
+            return;
+          }
         }
         // Stack v0.5.28 (S11): a failed ordinary hop still ends the
         // chain — close it (closing turn, or at least a notice) with
