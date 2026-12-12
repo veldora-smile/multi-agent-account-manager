@@ -1499,4 +1499,11 @@ export const english = {
   "删除对话": "Delete chat",
   "删除对话「{0}」的本地记录？账号本身不会被删除。": "Delete the local history of chat \u201c{0}\u201d? The account itself is not deleted.",
   "会话操作": "Chat actions",
+  "闲聊": "Discussion",
+  "闲聊：成员轮流自由讨论，系统安排发言顺序，达到上限后由一位成员总结": "Discussion: members talk freely in turns, the system schedules speakers, one closing reply ends the round.",
+  "闲聊回复上限": "Discussion reply limit",
+  "{0}条回复": "{0} replies",
+  "停止闲聊": "Stop",
+  "闲聊进行中 {0}/{1}": "Discussion {0}/{1}",
+  "闲聊总结中": "Closing discussion…",
 } as const;

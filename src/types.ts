@@ -444,6 +444,17 @@ export interface ManagerSnapshot {
   protocolCaptureEnabled?: boolean;
   customProviders?: CustomProviderRecord[];
   promptTemplates?: PromptTemplate[];
+  // Stack v0.5.55 (Ngobrol Tahap 2): live Ngobrol rounds (progress
+  // k/N + Berhenti button). Empty/absent when no round is running.
+  ngobrolRounds?: NgobrolRoundInfo[];
+}
+
+export interface NgobrolRoundInfo {
+  groupId: string;
+  userMsgId: string;
+  step: number;
+  limit: number;
+  closing: boolean;
 }
 
 export interface UpdateCheckResult {

@@ -1499,4 +1499,11 @@ export const indonesian: Readonly<Record<string, string>> = {
   "删除对话": "Hapus percakapan",
   "删除对话「{0}」的本地记录？账号本身不会被删除。": "Hapus riwayat lokal percakapan \u201c{0}\u201d? Akunnya sendiri tidak ikut terhapus.",
   "会话操作": "Aksi percakapan",
+  "闲聊": "Ngobrol",
+  "闲聊：成员轮流自由讨论，系统安排发言顺序，达到上限后由一位成员总结": "Ngobrol: anggota diskusi bebas bergiliran, sistem yang mengatur giliran, ditutup satu balasan penutup.",
+  "闲聊回复上限": "Batas balasan Ngobrol",
+  "{0}条回复": "{0} balasan",
+  "停止闲聊": "Berhenti",
+  "闲聊进行中 {0}/{1}": "Ngobrol {0}/{1}",
+  "闲聊总结中": "Penutup Ngobrol…",
 };

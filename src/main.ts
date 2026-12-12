@@ -3234,17 +3234,24 @@ function renderMeReminders(state: ManagerSnapshot): string {
     <div class="me-reminders">${rows}</div>`;
 }
 
-async function applyPendingQuickTask(gid: string, maxRelayHops: number): Promise<void> {
+async function applyPendingQuickTask(
+  gid: string,
+  maxRelayHops: number,
+  maxChatReplies: number
+): Promise<void> {
   const task = pendingQuickTask;
   if (!task) return;
   pendingQuickTask = null;
   if (!(groupDrafts[gid] ?? "").trim()) {
     groupDrafts[gid] = t(task.template);
   }
+  // Stack v0.5.55: pass BOTH limits — a quick task must never write
+  // the Relay hop value into the Ngobrol reply limit or vice versa.
   await callCommand("update_group_workflow", {
     groupId: gid,
     workflowMode: task.mode,
     maxRelayHops,
+    maxChatReplies,
   });
 }
 let newTopicConfirmGroupId: string | null = null;
@@ -5414,7 +5421,9 @@ function renderDesktopDetailDrawer(
         ? t("串行交叉评审")
         : group.workflowMode === "a2a_relay"
           ? t("接力协同 (A2A)")
-          : t("并行广播");
+          : group.workflowMode === "ngobrol"
+            ? t("闲聊")
+            : t("并行广播");
     // Stack v0.5.18 (b): cap the member list at 5, expand via "Lihat semua".
     const totalMembers = group.members.length;
     const membersShown =
@@ -12187,6 +12196,20 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         ${modeBtn("parallel", t("并行"), formatModeExplainer("parallel"))}
         ${modeBtn("review", t("评审流"), formatModeExplainer("review"))}
         ${modeBtn("a2a_relay", t("A2A接力"), formatModeExplainer("a2a_relay"))}
+        ${modeBtn("ngobrol", t("闲聊"), formatModeExplainer("ngobrol"))}
+        ${
+          mode === "ngobrol"
+            ? `<div class="group-mode-sheet-hops-label">${tHtml("闲聊回复上限")}</div>
+              <div class="workflow-hops-group sheet">
+                ${[6, 10, 20, 30]
+                  .map(
+                    (n) =>
+                      `<button class="workflow-hop-btn ${(g.maxChatReplies ?? 10) === n ? "active" : ""}" data-chat-replies="${n}" type="button">${tHtml("{0}条回复", n)}</button>`
+                  )
+                  .join("")}
+              </div>`
+            : ""
+        }
         ${
           mode === "a2a_relay"
             ? `<div class="group-mode-sheet-hops-label">${tHtml("接力跳数")}</div>
@@ -12238,6 +12261,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${helpItem(t("并行"), formatModeExplainer("parallel"))}
           ${helpItem(t("评审流"), formatModeExplainer("review"))}
           ${helpItem(t("A2A接力"), formatModeExplainer("a2a_relay"))}
+          ${helpItem(t("闲聊"), formatModeExplainer("ngobrol"))}
           ${helpItem(t("Leader"), t("Leader：每条消息先由 leader 拆成子任务并点名分工。"))}
           ${helpItem(t("总结人"), t("总结人：可以有多位，轮流汇总每轮回答。"))}
           ${helpItem(t("群静音"), t("群静音：关闭整个群的通知声音与横幅，未读数照常显示。"))}
@@ -15884,6 +15908,9 @@ function formatComposerHintText(
   if (workflowMode === "a2a_relay") {
     return t("A2A 接力模式：成员回复正文包含 @成员 将自动触发下一跳（上限 {0} 跳）", maxRelayHops);
   }
+  if (workflowMode === "ngobrol") {
+    return t("闲聊：成员轮流自由讨论，系统安排发言顺序，达到上限后由一位成员总结");
+  }
   return t("向全体成员发送（输入 @ 可点名，Enter 发送，Shift+Enter 换行）");
 }
 
@@ -15894,6 +15921,9 @@ function formatModeExplainer(workflowMode: GroupWorkflowMode): string {
   }
   if (workflowMode === "a2a_relay") {
     return t("A2A 接力：Leader 开场，回复含 @ 时自动触发下一跳；讨论卡住时 Leader 以主持人身份指定下一位");
+  }
+  if (workflowMode === "ngobrol") {
+    return t("闲聊：成员轮流自由讨论，系统安排发言顺序，达到上限后由一位成员总结");
   }
   return t("并行：所有成员同时作答");
 }
@@ -16731,7 +16761,13 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         .map((m) => renderMemberAvatarNode(state, m.acc, m.alias, "group-mini-avatar", m.ext?.kind, m.ext?.avatar))
         .join("");
   const headerModeLabel =
-    workflowMode === "review" ? t("评审流") : workflowMode === "a2a_relay" ? t("A2A接力") : t("并行");
+    workflowMode === "review"
+      ? t("评审流")
+      : workflowMode === "a2a_relay"
+        ? t("A2A接力")
+        : workflowMode === "ngobrol"
+          ? t("闲聊")
+          : t("并行");
 
   // Stack v0.5.18 (b): cap the drawer member list at 5 across categories,
   // expand via "Lihat semua".
@@ -16970,7 +17006,20 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 <button class="workflow-mode-btn ${workflowMode === "parallel" ? "active" : ""}" data-workflow-mode="parallel" type="button">${tHtml("并行")}</button>
                 <button class="workflow-mode-btn ${workflowMode === "review" ? "active" : ""}" data-workflow-mode="review" type="button">${tHtml("评审")}</button>
                 <button class="workflow-mode-btn ${workflowMode === "a2a_relay" ? "active" : ""}" data-workflow-mode="a2a_relay" type="button">${tHtml("接力")}</button>
+                <button class="workflow-mode-btn ${workflowMode === "ngobrol" ? "active" : ""}" data-workflow-mode="ngobrol" type="button">${tHtml("闲聊")}</button>
               </div>
+              ${
+                workflowMode === "ngobrol"
+                  ? `<div class="workflow-hops-group compact">
+                      ${[6, 10, 20, 30]
+                        .map(
+                          (n) =>
+                            `<button class="workflow-hop-btn ${(activeGroup.maxChatReplies ?? 10) === n ? "active" : ""}" data-chat-replies="${n}" type="button">${tHtml("{0}条回复", n)}</button>`
+                        )
+                        .join("")}
+                    </div>`
+                  : ""
+              }
               ${
                 workflowMode === "a2a_relay"
                   ? `<div class="workflow-hops-group compact">
@@ -17086,6 +17135,16 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         ${workflowMode === "review" && !activeGroup.reviewShortAll && !activeGroup.leader
           ? `<button id="group-review-short-hint" class="group-review-short-hint" type="button" hidden>${tHtml("短消息 · 仅首位成员作答（点按改为全体作答）")}</button>`
           : ""}
+        ${(() => {
+          const round = (state.ngobrolRounds ?? []).find(
+            (r) => r.groupId === activeGroup.id
+          );
+          if (!round) return "";
+          const label = round.closing
+            ? t("闲聊总结中")
+            : t("闲聊进行中 {0}/{1}", Math.max(1, round.step), round.limit);
+          return `<div class="ngobrol-progress-bar"><span class="ngobrol-progress-label">${escapeHtml(label)}</span><button id="group-ngobrol-stop-btn" class="ngobrol-stop-btn" type="button">${tHtml("停止闲聊")}</button></div>`;
+        })()}
         <div class="group-input-wrap">
           ${groupAttachRowHtml}
           <input id="group-file-input" type="file" multiple hidden />
@@ -17681,7 +17740,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (activeGroup) {
         viewMode = "groups";
         mobileGroupListOpen = false;
-        await applyPendingQuickTask(activeGroup.id, activeGroup.maxRelayHops ?? 2);
+        await applyPendingQuickTask(activeGroup.id, activeGroup.maxRelayHops ?? 2, activeGroup.maxChatReplies ?? 10);
         render();
       } else {
         viewMode = "groups";
@@ -18364,7 +18423,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     await callCommand("select_group_chat", { groupId: targetId });
     if (targetId) {
       const targetGroup = state.groupChats.find((g) => g.id === targetId);
-      await applyPendingQuickTask(targetId, targetGroup?.maxRelayHops ?? 2);
+      await applyPendingQuickTask(targetId, targetGroup?.maxRelayHops ?? 2, targetGroup?.maxChatReplies ?? 10);
       render();
     }
   });
@@ -18423,7 +18482,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!task || !state.activeGroupId) return;
       pendingQuickTask = { template: task.template, mode: task.mode };
       const g = state.groupChats.find((x) => x.id === state.activeGroupId);
-      await applyPendingQuickTask(state.activeGroupId, g?.maxRelayHops ?? 2);
+      await applyPendingQuickTask(state.activeGroupId, g?.maxRelayHops ?? 2, g?.maxChatReplies ?? 10);
       render();
       const input = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
       if (input) {
@@ -18569,7 +18628,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       forceChatScrollBottomKeys.add(`group:${gid}`);
       await callCommand("select_group_chat", { groupId: gid });
       const openedGroup = state.groupChats.find((g) => g.id === gid);
-      await applyPendingQuickTask(gid, openedGroup?.maxRelayHops ?? 2);
+      await applyPendingQuickTask(gid, openedGroup?.maxRelayHops ?? 2, openedGroup?.maxChatReplies ?? 10);
       render();
     });
   });
@@ -20264,6 +20323,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         groupId: activeGroup.id,
         workflowMode: mode,
         maxRelayHops: activeGroup.maxRelayHops ?? 2,
+        maxChatReplies: activeGroup.maxChatReplies ?? 10,
       });
     });
   });
@@ -20333,8 +20393,32 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         groupId: activeGroup.id,
         workflowMode: activeGroup.workflowMode ?? "a2a_relay",
         maxRelayHops: hops,
+        maxChatReplies: activeGroup.maxChatReplies ?? 10,
       });
     });
+  });
+
+  // Stack v0.5.55 (Ngobrol Tahap 2): reply-limit buttons (mode sheet
+  // + desktop toolbar) and the Berhenti button.
+  document.querySelectorAll<HTMLButtonElement>("[data-chat-replies]").forEach((btn) => {
+    btn.addEventListener("click", async () => {
+      if ((modal.kind !== "none" && modal.kind !== "group-mode") || !state.activeGroupId) return;
+      const limit = Number(btn.dataset.chatReplies ?? "10");
+      const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
+      if (!activeGroup || !Number.isFinite(limit) || (activeGroup.maxChatReplies ?? 10) === limit) {
+        return;
+      }
+      await callCommand("update_group_workflow", {
+        groupId: activeGroup.id,
+        workflowMode: activeGroup.workflowMode ?? "ngobrol",
+        maxRelayHops: activeGroup.maxRelayHops ?? 2,
+        maxChatReplies: limit,
+      });
+    });
+  });
+  document.querySelector("#group-ngobrol-stop-btn")?.addEventListener("click", async () => {
+    if (!state.activeGroupId) return;
+    await callCommand("stop_ngobrol_round", { groupId: state.activeGroupId });
   });
 
   // Stack v0.5.10 (R-1): Review short-circuit toggle — one command, three

@@ -94,6 +94,7 @@
     "allow-upsert-external-agent",
     "allow-delete-external-agent",
     "allow-update-group-workflow",
+    "allow-stop-ngobrol-round",
     "allow-reset-group-thread-binding",
     "allow-get-site-adapters",
     "allow-save-site-adapter-overrides",

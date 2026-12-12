@@ -2022,13 +2022,28 @@ async fn update_group_workflow(
   group_id: String,
   workflow_mode: GroupWorkflowMode,
   max_relay_hops: u8,
+  max_chat_replies: Option<u8>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("This action is only available from the account manager page".to_string());
   }
   mgr
-    .update_group_workflow(group_id, workflow_mode, max_relay_hops)
+    .update_group_workflow(group_id, workflow_mode, max_relay_hops, max_chat_replies)
     .await
+}
+
+/// Stack v0.5.55 (Ngobrol Tahap 2): Berhenti button for a live
+/// Ngobrol round.
+#[tauri::command]
+async fn stop_ngobrol_round(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("This action is only available from the account manager page".to_string());
+  }
+  mgr.stop_ngobrol_round(group_id).await
 }
 
 #[tauri::command]
@@ -3069,6 +3084,7 @@ pub fn run() {
       delete_external_agent,
       test_external_agent,
       update_group_workflow,
+      stop_ngobrol_round,
       set_group_muted,
       set_group_member_muted,
       set_group_leader,

@@ -88,6 +88,7 @@ const APP_COMMANDS: &[&str] = &[
   "delete_external_agent",
   "test_external_agent",
   "update_group_workflow",
+  "stop_ngobrol_round",
   "reset_group_thread_binding",
   "get_site_adapters",
   "save_site_adapter_overrides",

@@ -193,7 +193,15 @@ impl NgobrolScheduler {
       return None;
     }
     while let Some(hint) = self.pending_hints.pop_front() {
-      if self.eligible_candidate(&hint) {
+      // A member who just failed is not retried immediately while
+      // anyone else can speak (their hint is dropped, not queued).
+      let just_failed = self
+        .consecutive_failures
+        .get(&hint)
+        .copied()
+        .unwrap_or(0)
+        > 0;
+      if self.eligible_candidate(&hint) && !just_failed {
         return Some(hint);
       }
     }
@@ -205,19 +213,33 @@ impl NgobrolScheduler {
       .map(|i| i + 1)
       .unwrap_or(0);
     let n = self.participants.len();
-    let mut best: Option<(usize, usize, AccountKey)> = None; // (count, distance, key)
+    let mut best: Option<(usize, usize, AccountKey, usize)> = None; // (count, distance, key, failed_rank)
     for step in 0..n {
       let idx = (start + step) % n;
       let candidate = &self.participants[idx];
       if !self.eligible_candidate(candidate) {
         continue;
       }
+      // Prefer members who did not just fail; only when every
+      // candidate just failed does the fewest-turns rule retry one.
+      let failed_rank = usize::from(
+        self
+          .consecutive_failures
+          .get(candidate)
+          .copied()
+          .unwrap_or(0)
+          > 0,
+      );
       let entry = (self.count_for(candidate), step, candidate.clone());
-      if best.as_ref().is_none_or(|b| (entry.0, entry.1) < (b.0, b.1)) {
-        best = Some(entry);
+      let rank = (failed_rank, entry.0, entry.1);
+      if best
+        .as_ref()
+        .is_none_or(|b| rank < (b.3, b.0, b.1))
+      {
+        best = Some((entry.0, entry.1, entry.2, failed_rank));
       }
     }
-    best.map(|(_, _, key)| key)
+    best.map(|(_, _, key, _)| key)
   }
 
   pub fn record_success(&mut self, member: &AccountKey) {
@@ -611,6 +633,15 @@ mod tests {
     s3.record_failure(&b);
     s3.record_success(&a);
     assert!(!s3.failure_guard_tripped());
+  }
+
+  #[test]
+  fn scheduler_does_not_retry_just_failed_member() {
+    let (a, b, c) = (key("a"), key("b"), key("c"));
+    let mut s = NgobrolScheduler::new(vec![a.clone(), b.clone(), c.clone()], 10);
+    s.record_failure(&a);
+    // A has fewest turns (0) but just failed: B or C speaks next.
+    assert_ne!(s.next_speaker(), Some(a.clone()));
   }
 
   #[test]
