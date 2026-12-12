@@ -23423,19 +23423,33 @@ impl SessionManager {
 
   fn build_member_mention_tokens(members: &[(AccountKey, String)]) -> Vec<(&AccountKey, String)> {
     // Stack v0.5.10 (R-3): models often write "@Alex" instead of the full
-    // "@alex.allen1991". Also match the alias's first segment (before the
+    // "alex.allen1991". Also match the alias's first segment (before the
     // first '.' / space / '@') — but ONLY when it is unique among members,
     // so "@alex" never misroutes when both alex.allen1991 and alex.miller96
     // are in the group. Tokens stay longest-first so the full alias wins
     // when the model writes it.
+    //
+    // Stack v0.5.50 (A1, relay partial-tag fix): the LOCAL PART (everything
+    // before '@') is a token too, when unique among members. A model that
+    // writes "@alex.allen1991" instead of "@alex.allen1991@haimail.top"
+    // used to match nothing — the only short token was the first segment
+    // ("alex"), which is suppressed exactly when two members share it, so
+    // the chain stalled or closed on the two-alex case. The local part is
+    // unique in that case and restores the hop. A trailing non-alnum
+    // boundary still applies, so "@alex.allen1991x" never matches.
     let mut first_seg_counts: std::collections::HashMap<String, usize> =
+      std::collections::HashMap::new();
+    let mut local_part_counts: std::collections::HashMap<String, usize> =
       std::collections::HashMap::new();
     for (_, alias) in members {
       if let Some(seg) = Self::mention_first_segment(alias) {
         *first_seg_counts.entry(seg).or_insert(0) += 1;
       }
+      if let Some(lp) = Self::mention_local_part(alias) {
+        *local_part_counts.entry(lp).or_insert(0) += 1;
+      }
     }
-    let mut out = Vec::with_capacity(members.len() * 4);
+    let mut out = Vec::with_capacity(members.len() * 5);
     for (k, alias) in members {
       let trimmed = alias.trim();
       if trimmed.is_empty() {
@@ -23450,9 +23464,33 @@ impl SessionManager {
           out.push((k, seg));
         }
       }
+      if let Some(lp) = Self::mention_local_part(trimmed) {
+        // Only when unique: two "alex.allen1991@x" / "alex.allen1991@y"
+        // aliases must not both claim the same local part.
+        if local_part_counts.get(&lp).copied().unwrap_or(0) == 1
+          && !out.iter().any(|(_, t)| t.eq_ignore_ascii_case(&lp))
+        {
+          out.push((k, lp));
+        }
+      }
     }
     out.sort_by_key(|(_, token)| std::cmp::Reverse(token.chars().count()));
     out
+  }
+
+  /// Stack v0.5.50 (A1): the local part of an alias — everything before the
+  /// first '@' — lowercased, when it is at least 2 chars and actually
+  /// shorter than the alias (an alias without '@' has no separate local
+  /// part; it is already a token). Used as an extra @mention token.
+  fn mention_local_part(alias: &str) -> Option<String> {
+    let trimmed = alias.trim();
+    let at = trimmed.find('@')?;
+    let lp = trimmed[..at].trim();
+    if lp.chars().count() >= 2 && lp.len() < trimmed.len() {
+      Some(lp.to_lowercase())
+    } else {
+      None
+    }
   }
 
   /// First segment of a member alias for @mention matching: the part before
@@ -40589,6 +40627,59 @@ mod tests {
     assert_eq!(
       SessionManager::parse_at_mentions("@alex.allen1991 lanjutkan", &members),
       (false, vec![k1.clone()])
+    );
+  }
+
+  // Stack v0.5.50 (A1): aliases that carry a domain ("name@host") must still
+  // resolve a partial tag that stops at the local part — the exact relay
+  // stall seen when two members share a first segment ("alex.*").
+  #[test]
+  fn parse_at_mentions_local_part_with_domain_aliases() {
+    let k1 = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000021".to_string(),
+    };
+    let k2 = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000022".to_string(),
+    };
+    let k3 = AccountKey {
+      provider_id: ProviderId::muse(),
+      uuid: "00000000-0000-4000-8000-000000000023".to_string(),
+    };
+    let members = vec![
+      (k1.clone(), "alex.allen1991@haimail.top".to_string()),
+      (k2.clone(), "alex.miller96@haimail.top".to_string()),
+      (k3.clone(), "amelia.wright640@haimail.top".to_string()),
+    ];
+    // Partial tag (local part only) resolves — the v0.5.49 stall.
+    assert_eq!(
+      SessionManager::parse_at_mentions("@alex.allen1991 lanjutkan", &members),
+      (false, vec![k1.clone()])
+    );
+    assert_eq!(
+      SessionManager::parse_at_mentions("@alex.miller96 tolong", &members),
+      (false, vec![k2.clone()])
+    );
+    // Full alias with domain still resolves (longest token wins).
+    assert_eq!(
+      SessionManager::parse_at_mentions("@alex.miller96@haimail.top lanjut", &members),
+      (false, vec![k2.clone()])
+    );
+    // Ambiguous bare first name still resolves to nobody.
+    assert_eq!(
+      SessionManager::parse_at_mentions("@alex lanjutkan", &members),
+      (false, vec![])
+    );
+    // Boundary: a longer token must not match the local part.
+    assert_eq!(
+      SessionManager::parse_at_mentions("@alex.allen1991x lanjutkan", &members),
+      (false, vec![])
+    );
+    // A wrong/foreign domain after the local part is tolerated.
+    assert_eq!(
+      SessionManager::parse_at_mentions("@amelia.wright640@gmail.com cek", &members),
+      (false, vec![k3.clone()])
     );
   }
 
