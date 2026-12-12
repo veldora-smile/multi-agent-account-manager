@@ -1506,4 +1506,10 @@ export const indonesian: Readonly<Record<string, string>> = {
   "停止闲聊": "Berhenti",
   "闲聊进行中 {0}/{1}": "Ngobrol {0}/{1}",
   "闲聊总结中": "Penutup Ngobrol…",
+  "适合：快速收集多个角度的意见": "Enak dipakai pas butuh pendapat cepat dari banyak sudut.",
+  "适合：大任务按顺序检查，或 Leader 分工派活": "Enak dipakai pas tugas besar yang dicek berurutan, atau leader bagi tugas ke anggota.",
+  "适合：链式讨论，靠 @ 把话传下去": "Enak dipakai pas diskusi berantai yang diteruskan lewat tag @nama.",
+  "适合：自由聊天互相回应，直到达成一致": "Enak dipakai pas ngobrol bebas saling menanggapi sampai sepakat.",
+  "{0} 个账号需要验证，点击查看": "{0} akun perlu verifikasi — tap untuk lihat",
+  "{0} 个账号会话已过期，点击查看": "{0} akun sesinya kedaluwarsa — tap untuk lihat",
 };

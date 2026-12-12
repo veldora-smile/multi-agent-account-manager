@@ -12372,6 +12372,28 @@ body.wx-col-resizing * {
   line-height: 1.4;
   overflow-wrap: break-word;
 }
+.verify-banner-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 8px 12px 0;
+  padding: 9px 12px;
+  background: var(--warn-bg);
+  border: 1px solid var(--warn-border);
+  border-radius: 10px;
+  color: var(--warn-text);
+  cursor: pointer;
+}
+.verify-banner-chevron {
+  flex-shrink: 0;
+  font-size: 13px;
+  line-height: 1;
+}
+.verify-banner-list {
+  max-height: 32vh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
 .verify-banner-dismiss {
   flex-shrink: 0;
   border: none;
@@ -12471,6 +12493,17 @@ body.wx-col-resizing * {
   flex-shrink: 0;
   padding: 6px 12px;
   font-size: 12.5px;
+}
+.me-reminder-summary {
+  cursor: pointer;
+}
+.me-reminder-session-list {
+  max-height: 32vh;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 .me-reminder-dismiss {
   flex-shrink: 0;

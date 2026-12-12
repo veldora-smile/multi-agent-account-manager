@@ -32313,13 +32313,27 @@ impl SessionManager {
         kept += 1;
       }
     }
-    let mut dropped: Vec<GroupChatMessage> = Vec::new();
-    let mut i = 0;
-    while i < msgs.len() {
-      if keep[i] {
-        i += 1;
+    // Stack v0.5.57: the old removal loop removed from `msgs` but not
+    // from the parallel `keep` vec, so after the first drop keep[i] no
+    // longer described msgs[i] — with keep[0]==false (the normal case)
+    // it drained the WHOLE group (121 dropped, 0 left, saved to store).
+    // Rebuild both lists in one pass so they can never desync, and
+    // hard-guard: a trim may never drop more than len - cap; if the
+    // plan says otherwise, abort and keep every message.
+    let planned_dropped = keep.iter().filter(|k| !**k).count();
+    if planned_dropped > msgs.len() - GROUP_MESSAGE_CAP {
+      crate::diag_log::diag_log(&format!(
+        "[muse-sidechat] cap-120 ABORTED group={group_id} planned_dropped={planned_dropped} len={} cap={GROUP_MESSAGE_CAP}",
+        msgs.len()
+      ));
+      return Vec::new();
+    }
+    let mut kept_msgs: Vec<GroupChatMessage> = Vec::with_capacity(msgs.len() - planned_dropped);
+    let mut dropped: Vec<GroupChatMessage> = Vec::with_capacity(planned_dropped);
+    for (m, k) in msgs.drain(..).zip(keep.into_iter()) {
+      if k {
+        kept_msgs.push(m);
       } else {
-        let m = msgs.remove(i);
         crate::diag_log::diag_log(&format!(
           "[muse-sidechat] cap-120 dropped group={group_id} msg_id={} role={} status={:?}",
           m.id, m.role, m.status
@@ -32327,6 +32341,7 @@ impl SessionManager {
         dropped.push(m);
       }
     }
+    *msgs = kept_msgs;
     dropped
   }
 
@@ -44113,5 +44128,62 @@ mod tests {
       SessionManager::relay_hop_history_lines(&messages, "tidak-ada"),
       ""
     );
+  }
+
+  #[test]
+  fn trim_group_messages_to_cap_never_drains_group() {
+    fn mk(id: usize, status: GroupReplyStatus) -> GroupChatMessage {
+      GroupChatMessage {
+        id: format!("m{id}"),
+        role: "assistant".to_string(),
+        sender: None,
+        sender_name: "member".to_string(),
+        content: format!("isi {id}"),
+        created_at_ms: id as u64,
+        status,
+        targets: Vec::new(),
+        error: None,
+        stage_label: None,
+        hop_depth: 0,
+        auto_routed_channel: None,
+        media: Vec::new(),
+        attachments: Vec::new(),
+        pending_approval: None,
+        remote_id: None,
+        reply_to_msg_id: None,
+        reply_to_sender_name: String::new(),
+        reply_to_snippet: String::new(),
+      }
+    }
+    // 121 messages: drop exactly the 1 oldest, keep 120.
+    let mut msgs: Vec<_> = (0..121).map(|i| mk(i, GroupReplyStatus::Done)).collect();
+    let dropped = SessionManager::trim_group_messages_to_cap("g-trim", &mut msgs);
+    assert_eq!(dropped.len(), 1);
+    assert_eq!(dropped[0].id, "m0");
+    assert_eq!(msgs.len(), 120);
+    assert_eq!(msgs[0].id, "m1");
+    assert_eq!(msgs[119].id, "m120");
+    // 200 messages: exactly 120 remain, the newest ones.
+    let mut msgs: Vec<_> = (0..200).map(|i| mk(i, GroupReplyStatus::Done)).collect();
+    let dropped = SessionManager::trim_group_messages_to_cap("g-trim", &mut msgs);
+    assert_eq!(dropped.len(), 80);
+    assert_eq!(msgs.len(), 120);
+    assert_eq!(msgs[0].id, "m80");
+    // Protected / Queued survive anywhere, even as the oldest.
+    let mut msgs: Vec<_> = (0..130).map(|i| mk(i, GroupReplyStatus::Done)).collect();
+    msgs[0].status = GroupReplyStatus::Queued;
+    msgs[5].status = GroupReplyStatus::Streaming;
+    msgs[129].reply_to_msg_id = Some("m2".to_string());
+    let dropped = SessionManager::trim_group_messages_to_cap("g-trim", &mut msgs);
+    assert_eq!(msgs.len(), 120);
+    assert_eq!(dropped.len(), 10);
+    for id in ["m0", "m2", "m5", "m129"] {
+      assert!(msgs.iter().any(|m| m.id == id), "{id} must survive trim");
+    }
+    assert!(dropped.iter().all(|m| m.status == GroupReplyStatus::Done));
+    // At/under cap: untouched.
+    let mut msgs: Vec<_> = (0..120).map(|i| mk(i, GroupReplyStatus::Done)).collect();
+    assert!(SessionManager::trim_group_messages_to_cap("g-trim", &mut msgs).is_empty());
+    assert_eq!(msgs.len(), 120);
   }
 }

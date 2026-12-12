@@ -3077,6 +3077,12 @@ const directReplyTo: Record<
  * dismissed on the Messages list this session (reappears next cold start
  * if the session is still dead). */
 const dismissedVerifyBannerUuids = new Set<string>();
+/** Stack v0.5.57: verification banners collapse to one summary line;
+ * expanded list is height-capped with its own scroll so the chat
+ * list below always keeps room and stays scrollable. */
+let verifyBannerExpanded = false;
+/** Stack v0.5.57: same collapse for the Me tab session-expired cards. */
+let meSessionRemindersExpanded = false;
 /** Stack v0.5.6 (item 8): pull-to-refresh in flight on the Messages list. */
 let ptrRefreshing = false;
 /** Stack v0.5.14 (Kontak refresh): quota sync in flight from the
@@ -3191,10 +3197,25 @@ function collectMeReminders(state: ManagerSnapshot): MeReminderItem[] {
 function renderMeReminders(state: ManagerSnapshot): string {
   const items = collectMeReminders(state);
   if (items.length === 0) return "";
-  const rows = items
-    .map((item) => {
-      if (item.kind === "session") {
-        return `
+  // Stack v0.5.57: session-expired cards collapse to one summary line
+  // (they stacked into a wall when many accounts died at once); the
+  // expanded per-account list is height-capped with its own scroll.
+  // Token + backup cards render exactly as before.
+  const sessionItems = items.filter((i) => i.kind === "session");
+  const sessionHtml =
+    sessionItems.length === 0
+      ? ""
+      : `<div class="me-reminder-card me-reminder-summary" data-toggle-me-session-reminders="1" role="button" aria-expanded="${meSessionRemindersExpanded}">
+            <span class="me-reminder-icon">${ICON_REFRESH}</span>
+            <div class="me-reminder-main">
+              <div class="me-reminder-title">${escapeHtml(t("{0} 个账号会话已过期，点击查看").replace("{0}", String(sessionItems.length)))}</div>
+            </div>
+            <span class="verify-banner-chevron">${meSessionRemindersExpanded ? "▾" : "▸"}</span>
+          </div>${
+            meSessionRemindersExpanded
+              ? `<div class="me-reminder-session-list">${sessionItems
+                  .map(
+                    (item) => `
           <div class="me-reminder-card">
             <span class="me-reminder-icon">${ICON_REFRESH}</span>
             <div class="me-reminder-main">
@@ -3203,8 +3224,14 @@ function renderMeReminders(state: ManagerSnapshot): string {
             </div>
             <button class="btn primary me-reminder-action" type="button" data-reminder-action="session" data-reminder-provider="${escapeHtml(item.providerId)}" data-reminder-uuid="${escapeHtml(item.uuid)}">${tHtml("重新登录")}</button>
             <button class="me-reminder-dismiss" type="button" data-reminder-dismiss="session" data-reminder-uuid="${escapeHtml(item.uuid)}" aria-label="${tHtml("忽略")}">×</button>
-          </div>`;
-      }
+          </div>`
+                  )
+                  .join("")}</div>`
+              : ""
+          }`;
+  const rows = items
+    .filter((item) => item.kind !== "session")
+    .map((item) => {
       if (item.kind === "token") {
         return `
           <div class="me-reminder-card">
@@ -3231,7 +3258,7 @@ function renderMeReminders(state: ManagerSnapshot): string {
     .join("");
   return `
     <div class="me-section-title">${tHtml("提醒")}</div>
-    <div class="me-reminders">${rows}</div>`;
+    <div class="me-reminders">${sessionHtml}${rows}</div>`;
 }
 
 async function applyPendingQuickTask(
@@ -12193,10 +12220,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
              (bound in bindEvents); Cancel is full-width, see CSS. -->
         <div class="group-mode-sheet-grabber" aria-hidden="true"></div>
         <div class="modal-title">${tHtml("对话模式")}</div>
-        ${modeBtn("parallel", t("并行"), formatModeExplainer("parallel"))}
-        ${modeBtn("review", t("评审流"), formatModeExplainer("review"))}
-        ${modeBtn("a2a_relay", t("A2A接力"), formatModeExplainer("a2a_relay"))}
-        ${modeBtn("ngobrol", t("闲聊"), formatModeExplainer("ngobrol"))}
+        ${modeBtn("parallel", t("并行"), formatModeExplainer("parallel") + " " + formatModeBestFor("parallel"))}
+        ${modeBtn("review", t("评审流"), formatModeExplainer("review") + " " + formatModeBestFor("review"))}
+        ${modeBtn("a2a_relay", t("A2A接力"), formatModeExplainer("a2a_relay") + " " + formatModeBestFor("a2a_relay"))}
+        ${modeBtn("ngobrol", t("闲聊"), formatModeExplainer("ngobrol") + " " + formatModeBestFor("ngobrol"))}
         ${
           mode === "ngobrol"
             ? `<div class="group-mode-sheet-hops-label">${tHtml("闲聊回复上限")}</div>
@@ -12258,16 +12285,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="modal-card">
         <div class="modal-title">${tHtml("群功能帮助")}</div>
         <div class="group-help-list">
-          ${helpItem(t("并行"), formatModeExplainer("parallel"))}
-          ${helpItem(t("评审流"), formatModeExplainer("review"))}
-          ${helpItem(t("A2A接力"), formatModeExplainer("a2a_relay"))}
-          ${helpItem(t("闲聊"), formatModeExplainer("ngobrol"))}
+          ${helpItem(t("并行"), formatModeExplainer("parallel") + " " + formatModeBestFor("parallel"))}
+          ${helpItem(t("评审流"), formatModeExplainer("review") + " " + formatModeBestFor("review"))}
+          ${helpItem(t("A2A接力"), formatModeExplainer("a2a_relay") + " " + formatModeBestFor("a2a_relay"))}
+          ${helpItem(t("闲聊"), formatModeExplainer("ngobrol") + " " + formatModeBestFor("ngobrol"))}
           ${helpItem(t("Leader"), t("Leader：每条消息先由 leader 拆成子任务并点名分工。"))}
           ${helpItem(t("总结人"), t("总结人：可以有多位，轮流汇总每轮回答。"))}
           ${helpItem(t("群静音"), t("群静音：关闭整个群的通知声音与横幅，未读数照常显示。"))}
           ${helpItem(t("成员静音"), t("成员静音：只关闭该成员回复的通知，未读数照常显示。"))}
           ${helpItem(t("右滑回复"), t("右滑回复：向右滑动某位成员的回复，只让该成员回答。"))}
-          ${helpItem(t("专属会话"), t("专属会话：每个群都有以群名命名的专属会话，话题互不干扰。"))}
           ${helpItem(t("侧边对话"), t("侧边对话：Muse / Dot 成员在该群的专属对话里回答，话题互不干扰；关闭后在主对话里回答。小豆始终用侧边对话；Hark / Cue 始终用主对话。"))}
           ${helpItem(t("发送文件"), t("发送文件：一次最多 3 个文件，单个文件不超过 50MB；更大的文件请用链接发送，二进制文件不会发给 Cue / Dot / 小豆成员（他们只接收文本文件）。"))}
         </div>
@@ -12524,16 +12550,28 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
   // Stack v0.5.6 (item 2): verification banner for accounts whose session
   // the silent cold-start check found dead. Tapping opens the account
   // (same jump as member avatars); × dismisses it for this session.
-  const verifyBannerHtml = state.accounts
-    .filter((a) => a.authState === "logged_out" && !dismissedVerifyBannerUuids.has(a.uuid))
-    .map((a) => {
-      const label = a.alias || a.providerId;
-      return `<div class="verify-banner" data-jump-provider="${escapeHtml(a.providerId)}" data-jump-uuid="${escapeHtml(a.uuid)}" role="button">
+  const verifyAccounts = state.accounts.filter(
+    (a) => a.authState === "logged_out" && !dismissedVerifyBannerUuids.has(a.uuid)
+  );
+  const verifyBannerHtml =
+    verifyAccounts.length === 0
+      ? ""
+      : `<div class="verify-banner-summary" data-toggle-verify-banners="1" role="button" aria-expanded="${verifyBannerExpanded}">
+        <span class="verify-banner-text">${escapeHtml(t("{0} 个账号需要验证，点击查看").replace("{0}", String(verifyAccounts.length)))}</span>
+        <span class="verify-banner-chevron">${verifyBannerExpanded ? "▾" : "▸"}</span>
+      </div>${
+        verifyBannerExpanded
+          ? `<div class="verify-banner-list">${verifyAccounts
+              .map((a) => {
+                const label = a.alias || a.providerId;
+                return `<div class="verify-banner" data-jump-provider="${escapeHtml(a.providerId)}" data-jump-uuid="${escapeHtml(a.uuid)}" role="button">
         <span class="verify-banner-text">${escapeHtml(t("账号 {0} 需要验证，点击打开").replace("{0}", label))}</span>
         <button class="verify-banner-dismiss" data-dismiss-verify-uuid="${escapeHtml(a.uuid)}" type="button" aria-label="${tHtml("关闭")}">✕</button>
       </div>`;
-    })
-    .join("");
+              })
+              .join("")}</div>`
+          : ""
+      }`;
   const q = mobileMessagesQuery.trim().toLowerCase();
   const effectiveFilter = resolveEffectiveChatFilter(buildChatPlatformFilterPills(state));
   const providerMap = new Map(state.providers.map((p) => [p.id, p]));
@@ -15795,7 +15833,25 @@ function renderMarkdownBlocks(segment: string, memberAliases: string[]): string 
   return out.join("");
 }
 
+/** Stack v0.5.57: hide the Ngobrol control markers ([SELESAI] /
+ * [TANYA USER] as the last line) from displayed bubbles. Display-only:
+ * the stored content is untouched, so backend marker detection in
+ * ngobrol.rs keeps working on the raw text. */
+function stripNgobrolMarkerForDisplay(content: string): string {
+  const lines = content.split("\n");
+  let end = lines.length;
+  while (end > 0 && lines[end - 1].trim() === "") end -= 1;
+  if (end > 0) {
+    const last = lines[end - 1].trim();
+    if (last === "[SELESAI]" || last === "[TANYA USER]") {
+      return lines.slice(0, end - 1).join("\n").trimEnd();
+    }
+  }
+  return content;
+}
+
 function renderMessageTextWithMentions(content: string, memberAliases: string[]): string {
+  content = stripNgobrolMarkerForDisplay(content);
   const normalized = content.replace(/\r\n/g, "\n");
   const fenceRegex = /```([a-zA-Z0-9_.+-]*)[ \t]*\n([\s\S]*?)```/g;
   let out = "";
@@ -15912,6 +15968,22 @@ function formatComposerHintText(
     return t("闲聊：成员轮流自由讨论，系统安排发言顺序，达到上限后由一位成员总结");
   }
   return t("向全体成员发送（输入 @ 可点名，Enter 发送，Shift+Enter 换行）");
+}
+
+/** Stack v0.5.57: concrete "best for" suggestion per mode, shown in
+ * the Chat mode sheet and Group features help right after the mode
+ * explainer so picking a mode needs no guesswork. */
+function formatModeBestFor(workflowMode: GroupWorkflowMode): string {
+  if (workflowMode === "review") {
+    return t("适合：大任务按顺序检查，或 Leader 分工派活");
+  }
+  if (workflowMode === "a2a_relay") {
+    return t("适合：链式讨论，靠 @ 把话传下去");
+  }
+  if (workflowMode === "ngobrol") {
+    return t("适合：自由聊天互相回应，直到达成一致");
+  }
+  return t("适合：快速收集多个角度的意见");
 }
 
 /** Stack v0.5.5: one-line explanation shown under the mode segmented control. */
@@ -17206,6 +17278,11 @@ function streamingOnlyChanges(
   if (JSON.stringify(prev.switchingAccount ?? null) !== JSON.stringify(next.switchingAccount ?? null)) return null;
   if (JSON.stringify(prev.settings) !== JSON.stringify(next.settings)) return null;
   if (prev.notice !== next.notice) return null;
+  // Stack v0.5.57: a Ngobrol round starting/stepping/finishing only
+  // changes ngobrolRounds; without this the in-place streaming patch
+  // swallowed the final snapshot and the Discussion progress + Stop
+  // bar stayed on screen after the round ended.
+  if (JSON.stringify(prev.ngobrolRounds ?? []) !== JSON.stringify(next.ngobrolRounds ?? [])) return null;
   if (prev.modalActive !== next.modalActive) return null;
   if (prev.providers.length !== next.providers.length) return null;
   if (JSON.stringify(prev.externalAgents ?? []) !== JSON.stringify(next.externalAgents ?? [])) return null;
@@ -18844,6 +18921,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   // Stack v0.5.6 (item 2): dismiss a verification banner on the Messages
   // list (stops the tap from also opening the account).
+  document.querySelector("[data-toggle-verify-banners]")?.addEventListener("click", () => {
+    verifyBannerExpanded = !verifyBannerExpanded;
+    render();
+  });
   document.querySelectorAll<HTMLButtonElement>("[data-dismiss-verify-uuid]").forEach((btn) => {
     btn.addEventListener("click", (e) => {
       e.stopPropagation();
@@ -23956,6 +24037,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   // --- Me reminders (Stack v0.5.4): session / token / backup ---
+  document.querySelector("[data-toggle-me-session-reminders]")?.addEventListener("click", () => {
+    meSessionRemindersExpanded = !meSessionRemindersExpanded;
+    render();
+  });
   document.querySelectorAll<HTMLElement>("[data-reminder-action]").forEach((btn) => {
     btn.addEventListener("click", async () => {
       const action = btn.dataset.reminderAction;
