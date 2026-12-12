@@ -23724,6 +23724,21 @@ impl SessionManager {
     mode_disc.hash(&mut hasher);
     group.max_relay_hops.hash(&mut hasher);
     group.shared_context.hash(&mut hasher);
+    // Stack v0.5.50 (A5): roles / memory / skills are part of the group
+    // state a member must be told about — a change in any of them now
+    // triggers the refresh path (and a notif line) instead of silence.
+    for role in &group.member_roles {
+      role.member.provider_id.as_str().hash(&mut hasher);
+      role.member.uuid.hash(&mut hasher);
+      role.role.hash(&mut hasher);
+    }
+    group.memory.hash(&mut hasher);
+    group.rules.hash(&mut hasher);
+    for skill in group.shared_skills.iter().filter(|s| s.enabled) {
+      skill.id.hash(&mut hasher);
+      skill.name.hash(&mut hasher);
+      skill.content.hash(&mut hasher);
+    }
     hasher.finish()
   }
 
@@ -23737,14 +23752,50 @@ impl SessionManager {
   /// the fingerprint hashes — shared_context (as a hash, not the text)
   /// and max_relay_hops — so a change in either produces a notif line
   /// instead of silently re-sending the full context.
-  fn group_context_snapshot_json(group: &GroupChatRecord) -> String {
+  fn group_context_snapshot_json(
+    group: &GroupChatRecord,
+    member_pairs: &[(AccountKey, String)],
+  ) -> String {
     use std::hash::{Hash, Hasher};
 
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     group.shared_context.hash(&mut hasher);
     let shared_context_hash = hasher.finish();
+    let mut memory_hasher = std::collections::hash_map::DefaultHasher::new();
+    group.memory.hash(&mut memory_hasher);
+    let memory_hash = memory_hasher.finish();
+    let mut skills_hasher = std::collections::hash_map::DefaultHasher::new();
+    for skill in group.shared_skills.iter().filter(|s| s.enabled) {
+      skill.id.hash(&mut skills_hasher);
+      skill.name.hash(&mut skills_hasher);
+      skill.content.hash(&mut skills_hasher);
+    }
+    let skills_hash = skills_hasher.finish();
+    // Stack v0.5.50 (A5): aliases are snapshotted WITH the state, so a
+    // member who leaves the group is still named by alias in the removal
+    // notification (the live roster can no longer resolve them).
+    let mut aliases = serde_json::Map::new();
+    for (key, alias) in member_pairs {
+      aliases.insert(
+        format!("{}:{}", key.provider_id.as_str(), key.uuid),
+        serde_json::Value::String(alias.clone()),
+      );
+    }
+    let roles: Vec<serde_json::Value> = group
+      .member_roles
+      .iter()
+      .map(|r| {
+        serde_json::json!({
+          "member": format!("{}:{}", r.member.provider_id.as_str(), r.member.uuid),
+          "role": r.role,
+        })
+      })
+      .collect();
     serde_json::json!({
+      "name": group.name,
       "members": group.members.iter().map(|k| format!("{}:{}", k.provider_id.as_str(), k.uuid)).collect::<Vec<String>>(),
+      "member_aliases": serde_json::Value::Object(aliases),
+      "roles": roles,
       "leader": group.leader.as_ref().map(|k| format!("{}:{}", k.provider_id.as_str(), k.uuid)),
       "mode": match group.workflow_mode {
         GroupWorkflowMode::Parallel => "parallel",
@@ -23752,6 +23803,8 @@ impl SessionManager {
         GroupWorkflowMode::A2aRelay => "a2a_relay",
       },
       "shared_context_hash": shared_context_hash,
+      "memory_hash": memory_hash,
+      "skills_hash": skills_hash,
       "max_relay_hops": group.max_relay_hops,
     })
     .to_string()
@@ -23858,11 +23911,24 @@ impl SessionManager {
       .and_then(|v| v.as_str())
       .unwrap_or("")
       .to_string();
+    // Stack v0.5.50 (A5): resolve an alias from the NEW snapshot first, then
+    // the OLD one (a removed member exists only there), then the live roster.
+    // Before this, a removal line printed the raw "muse:<uuid>" key.
+    let alias_from = |v: &serde_json::Value, key: &str| -> Option<String> {
+      v.get("member_aliases")
+        .and_then(|m| m.get(key))
+        .and_then(|a| a.as_str())
+        .map(str::to_string)
+    };
     let alias_of = |key: &str| -> String {
-      member_pairs
-        .iter()
-        .find(|(k, _)| format!("{}:{}", k.provider_id.as_str(), k.uuid) == key)
-        .map(|(_, a)| a.clone())
+      alias_from(&new, key)
+        .or_else(|| alias_from(&old, key))
+        .or_else(|| {
+          member_pairs
+            .iter()
+            .find(|(k, _)| format!("{}:{}", k.provider_id.as_str(), k.uuid) == key)
+            .map(|(_, a)| a.clone())
+        })
         .unwrap_or_else(|| key.to_string())
     };
     let me = format!("{}:{}", member_key.provider_id.as_str(), member_key.uuid);
@@ -23937,6 +24003,77 @@ impl SessionManager {
           prompts.side_ctx_notif_hops_fmt,
           &n.to_string(),
         ));
+      }
+    }
+    // Stack v0.5.50 (A5): name / roles / memory / skills — these used to
+    // change the fingerprint (or not even that) and reach no one.
+    let old_name = old.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    let new_name = new.get("name").and_then(|v| v.as_str()).unwrap_or("");
+    if !old_name.is_empty() && !new_name.is_empty() && old_name != new_name {
+      lines.push(GroupPromptStrings::fill(
+        prompts.side_ctx_notif_name_fmt,
+        new_name,
+      ));
+    }
+    let roles_map = |v: &serde_json::Value| -> std::collections::HashMap<String, String> {
+      v.get("roles")
+        .and_then(|r| r.as_array())
+        .map(|arr| {
+          arr
+            .iter()
+            .filter_map(|item| {
+              let member = item.get("member").and_then(|m| m.as_str())?;
+              let role = item.get("role").and_then(|r| r.as_str()).unwrap_or("");
+              Some((member.to_string(), role.to_string()))
+            })
+            .collect()
+        })
+        .unwrap_or_default()
+    };
+    let old_roles = roles_map(&old);
+    let new_roles = roles_map(&new);
+    if !old_roles.is_empty() || !new_roles.is_empty() {
+      for (member, role) in &new_roles {
+        if old_roles.get(member) != Some(role) {
+          if *member == me {
+            lines.push(GroupPromptStrings::fill(
+              prompts.side_ctx_notif_role_self_fmt,
+              role,
+            ));
+          } else {
+            lines.push(GroupPromptStrings::fill2(
+              prompts.side_ctx_notif_role_fmt,
+              &alias_of(member),
+              role,
+            ));
+          }
+        }
+      }
+      for member in old_roles.keys() {
+        if !new_roles.contains_key(member) {
+          if *member == me {
+            lines.push(prompts.side_ctx_notif_role_removed_self.to_string());
+          } else {
+            lines.push(GroupPromptStrings::fill(
+              prompts.side_ctx_notif_role_removed_fmt,
+              &alias_of(member),
+            ));
+          }
+        }
+      }
+    }
+    let old_memory = old.get("memory_hash").and_then(|v| v.as_u64());
+    let new_memory = new.get("memory_hash").and_then(|v| v.as_u64());
+    if let (Some(o), Some(n)) = (old_memory, new_memory) {
+      if o != n {
+        lines.push(prompts.side_ctx_notif_memory.to_string());
+      }
+    }
+    let old_skills = old.get("skills_hash").and_then(|v| v.as_u64());
+    let new_skills = new.get("skills_hash").and_then(|v| v.as_u64());
+    if let (Some(o), Some(n)) = (old_skills, new_skills) {
+      if o != n {
+        lines.push(prompts.side_ctx_notif_skills.to_string());
       }
     }
     lines
@@ -30509,7 +30646,7 @@ impl SessionManager {
     if context_protocol_bound && !is_subtask_turn {
       side_ctx_active = true;
       let ctx_fingerprint = Self::compute_group_context_fingerprint(&group);
-      let snapshot_now = Self::group_context_snapshot_json(&group);
+      let snapshot_now = Self::group_context_snapshot_json(&group, &member_pairs);
       let (was_sent, old_hash, old_snapshot) = group
         .thread_bindings
         .iter()

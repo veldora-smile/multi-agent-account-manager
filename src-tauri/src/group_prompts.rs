@@ -175,7 +175,16 @@ pub struct GroupPromptStrings {
   // Stack v0.5.13 (P1-9): shared_context / max_relay_hops are
   // fingerprint inputs too, so they get their own notif lines.
   pub side_ctx_notif_shared_ctx: &'static str,
-  pub side_ctx_notif_hops_fmt: &'static str, // {0} = new hop count
+  pub side_ctx_notif_hops_fmt: &'static str,
+  /// Stack v0.5.50 (A5): change-notification lines for the group state the
+  /// side-chat context protocol now tracks (name, roles, memory, skills).
+  pub side_ctx_notif_name_fmt: &'static str,
+  pub side_ctx_notif_role_self_fmt: &'static str,
+  pub side_ctx_notif_role_fmt: &'static str,
+  pub side_ctx_notif_role_removed_self: &'static str,
+  pub side_ctx_notif_role_removed_fmt: &'static str,
+  pub side_ctx_notif_memory: &'static str,
+  pub side_ctx_notif_skills: &'static str, // {0} = new hop count
   // Stack v0.5.13 (P0-10): one-line note for a legacy binding — the
   // model already has the context from earlier turns in this side
   // chat, so the full context is not re-sent.
@@ -364,7 +373,14 @@ const ZH: GroupPromptStrings = GroupPromptStrings {
   side_ctx_notif_leader_removed_fmt: "{0} 不再是本群的 Leader",
   side_ctx_notif_mode_fmt: "模式已切换为 {0}",
   side_ctx_notif_shared_ctx: "群共享上下文已更新",
-  side_ctx_notif_hops_fmt: "接力跳数上限改为 {0}",
+  side_ctx_notif_hops_fmt: "接力跳数上限改为 {0}。",
+  side_ctx_notif_name_fmt: "群名称已改为「{0}」。",
+  side_ctx_notif_role_self_fmt: "你的群内角色已更新：{0}。",
+  side_ctx_notif_role_fmt: "{0} 的群内角色已更新：{1}。",
+  side_ctx_notif_role_removed_self: "你的群内角色已被移除。",
+  side_ctx_notif_role_removed_fmt: "{0} 的群内角色已被移除。",
+  side_ctx_notif_memory: "群记忆已更新——请使用最新版本。",
+  side_ctx_notif_skills: "输出规范（群技能）已更新。",
   side_ctx_notif_legacy: "注意：这是旧的侧边对话，群上下文已在之前的对话中提供，本次不再重复发送完整上下文，仅发送最新动态。",
   review_plan_fmt: "检查这份计划：修正任务分工（@alias）、补充缺少的子任务、删除不需要的、标注风险。提到成员时请用完整名字（包括域名）。重写一份完整且已修正的计划（保持 @alias: 子任务格式，最多 12 个子任务）。总结人同时承担一份实际工作是设计如此（总结是附加任务，不是替代工作），不要把这点当作问题指出。",
   review_roster_marker: "[成员顺序与角色]",
@@ -473,7 +489,14 @@ const ID: GroupPromptStrings = GroupPromptStrings {
   side_ctx_notif_leader_removed_fmt: "{0} bukan lagi leader grup",
   side_ctx_notif_mode_fmt: "mode diganti ke {0}",
   side_ctx_notif_shared_ctx: "konteks bersama grup diperbarui",
-  side_ctx_notif_hops_fmt: "batas lompatan relay diubah ke {0}",
+  side_ctx_notif_hops_fmt: "Batas lompatan relay diubah menjadi {0}。",
+  side_ctx_notif_name_fmt: "Nama grup diganti menjadi 「{0}」.",
+  side_ctx_notif_role_self_fmt: "Peranmu di grup diperbarui: {0}.",
+  side_ctx_notif_role_fmt: "Peran {0} diperbarui: {1}.",
+  side_ctx_notif_role_removed_self: "Peranmu di grup dihapus.",
+  side_ctx_notif_role_removed_fmt: "Peran {0} dihapus.",
+  side_ctx_notif_memory: "Memori grup diperbarui — pakai versi terbaru.",
+  side_ctx_notif_skills: "Spesifikasi output (skill grup) diperbarui.",
   side_ctx_notif_legacy: "catatan: ini side chat lama, konteks grup sudah ada di percakapan sebelumnya, jadi konteks lengkap tidak dikirim ulang — hanya update terbaru.",
   review_plan_fmt: "Periksa rencana ini dan beri masukan: apa yang kurang, apa yang berisiko, apa yang perlu diubah. Kalau menyebut nama anggota, pakai nama lengkapnya sampai domain. Periksa juga apakah rencana mengunci artefak (versi acuan) sebelum subtugas uji berjalan; kalau tidak, jadikan itu masukan utamamu. Tulis masukanmu dalam kalimat biasa — JANGAN menulis ulang rencana lengkap, JANGAN menulis baris berformat @nama: tugas, dan JANGAN menugaskan ulang siapa pun. Hanya leader/perencana yang boleh mem-posting rencana; tugasmu hanya memberi masukan, bukan membuat rencana baru. Perangkum yang juga mendapat satu bagian kerja nyata itu SUDAH BENAR — merangkum adalah tugas tambahan di atas bagian kerjanya, bukan pengganti; JANGAN jadikan itu sebagai masalah atau masukan.",
   review_roster_marker: "[Urutan anggota & peran]",
@@ -582,7 +605,14 @@ const EN: GroupPromptStrings = GroupPromptStrings {
   side_ctx_notif_leader_removed_fmt: "{0} is no longer the Leader of this group",
   side_ctx_notif_mode_fmt: "the mode was changed to {0}",
   side_ctx_notif_shared_ctx: "the group's shared context was updated",
-  side_ctx_notif_hops_fmt: "the relay hop limit was changed to {0}",
+  side_ctx_notif_hops_fmt: "Relay hop limit changed to {0}.",
+  side_ctx_notif_name_fmt: "The group name is now \"{0}\".",
+  side_ctx_notif_role_self_fmt: "Your group role was updated: {0}.",
+  side_ctx_notif_role_fmt: "{0}'s group role was updated: {1}.",
+  side_ctx_notif_role_removed_self: "Your group role was removed.",
+  side_ctx_notif_role_removed_fmt: "{0}'s group role was removed.",
+  side_ctx_notif_memory: "Group memory was updated — use the latest version.",
+  side_ctx_notif_skills: "Output spec (group skills) was updated.",
   side_ctx_notif_legacy: "note: this is an older side chat, the group context was already given in earlier turns, so the full context is not sent again — only the latest updates.",
   review_plan_fmt: "Check this plan and give your feedback: what is missing, what is risky, what should change. When you name a member, use their full name including the domain. Also check whether the plan locks the artifact (reference version) before test subtasks run; if not, make that your main feedback. Write your feedback in plain sentences — do NOT rewrite the full plan, do NOT write any @name: task lines, and do NOT reassign anyone. Only the Leader/planner may post a plan; your job is to give feedback, not to make a new plan. The summarizer also having one real work part is CORRECT BY DESIGN — summarizing is an extra job on top of their work part, not a replacement; do NOT flag that as a problem.",
   review_roster_marker: "[Member order & roles]",
