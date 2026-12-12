@@ -1888,13 +1888,39 @@ async fn update_group_knowledge(
   member_roles: Vec<GroupMemberRole>,
   memory: String,
   auto_memory: bool,
+  // Stack v0.5.50 (A4): optional so an older frontend cannot wipe rules.
+  rules: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err("This action is only available from the account manager page".to_string());
   }
   mgr
-    .update_group_knowledge(group_id, shared_context, shared_skills, member_roles, memory, auto_memory)
+    .update_group_knowledge(
+      group_id,
+      shared_context,
+      shared_skills,
+      member_roles,
+      memory,
+      auto_memory,
+      rules,
+    )
     .await
+}
+
+// Stack v0.5.50 (A4): dedicated command for the group rules field — short,
+/// always-inline instructions (<= 600 chars reach the prompt). Separate from
+/// shared_context so rules are never buried in the wrapped context file.
+#[tauri::command]
+async fn update_group_rules(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  group_id: String,
+  rules: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err("This action is only available from the account manager page".to_string());
+  }
+  mgr.update_group_rules(group_id, rules).await
 }
 
 #[tauri::command]
@@ -3036,6 +3062,7 @@ pub fn run() {
       clear_group_messages,
       start_group_new_topic,
       update_group_knowledge,
+      update_group_rules,
       append_group_shared_context,
       upsert_external_agent,
       delete_external_agent,

@@ -1385,6 +1385,17 @@ pub struct GroupChatRecord {
   pub messages: Vec<GroupChatMessage>,
   #[serde(default)]
   pub shared_context: String,
+  /// Stack v0.5.50 (A4): group rules — short, mandatory instructions that
+  /// ride INLINE in every turn prompt (capped at 600 chars), separate from
+  /// shared_context (background). Kept out of the wrapped context file so a
+  /// model can never miss them.
+  #[serde(default)]
+  pub rules: String,
+  /// Stack v0.5.50 (A4): one-shot migration marker. Old stores have no
+  /// `rules`; the first load copies shared_context into it once and sets
+  /// this flag, so a later manual clear is never re-filled on restart.
+  #[serde(default)]
+  pub rules_migrated: bool,
   #[serde(default)]
   pub memory: String,
   #[serde(default = "default_true")]
@@ -1730,6 +1741,31 @@ fn parse_key_or_legacy_muse(val: &Value) -> Option<AccountKey> {
 /// always honoured as-is, so there is nothing left for a migration
 /// to do here. The migration stays removed: the ON default applies
 /// only when the field is absent, never by rewriting a stored `false`.
+
+/// Stack v0.5.50 (A4): seed the new `rules` field from the old
+/// shared_context text, exactly once per group. Returns true when anything
+/// changed (so the caller marks the store dirty and persists it).
+/// Deliberate: a group whose rules were already set (or cleared after the
+/// migration) is never touched again — the user's explicit value wins.
+fn migrate_group_rules(group_chats: &mut [GroupChatRecord]) -> bool {
+  let mut changed = false;
+  for group in group_chats.iter_mut() {
+    if group.rules_migrated {
+      continue;
+    }
+    if group.rules.trim().is_empty() && !group.shared_context.trim().is_empty() {
+      group.rules = group
+        .shared_context
+        .trim()
+        .chars()
+        .take(8000)
+        .collect::<String>();
+    }
+    group.rules_migrated = true;
+    changed = true;
+  }
+  changed
+}
 
 fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> {
   let obj = root
@@ -3034,6 +3070,19 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .or_else(|| item_obj.get("use_side_chat"))
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+      // Stack v0.5.50 (A4): rules live next to shared_context but are a
+      // separate field. Absent in old stores — the load-time migration
+      // below seeds them from shared_context exactly once.
+      let rules: String = item_obj
+        .get("rules")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().chars().take(8000).collect())
+        .unwrap_or_default();
+      let rules_migrated = item_obj
+        .get("rulesMigrated")
+        .or_else(|| item_obj.get("rules_migrated"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
       group_chats.push(GroupChatRecord {
         id,
@@ -3042,6 +3091,8 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         created_at_ms,
         messages,
         shared_context,
+        rules,
+        rules_migrated,
         memory,
         auto_memory,
         shared_skills,
@@ -3188,6 +3239,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     }
     None => default_prompt_templates_for(&settings.app_language),
   };
+
+  // Stack v0.5.50 (A4): one-shot rules migration — a store written before
+  // the `rules` field existed gets its shared_context copied into rules
+  // once (then the flag keeps it from re-filling after a manual clear).
+  if migrate_group_rules(&mut group_chats) {
+    dirty = true;
+  }
 
   Ok((
     AccountsStoreFile {
@@ -4132,8 +4190,12 @@ mod tests {
       ]
     });
     let (store, dirty) = migrate_from_value(raw).expect("migrate group roundtrip store");
-    assert!(!dirty);
+    // Stack v0.5.50 (A4): the first load also stamps `rulesMigrated` on the
+    // group (one-shot rules migration), so the store is dirty once.
+    assert!(dirty);
     let g = &store.group_chats[0];
+    assert!(g.rules.is_empty());
+    assert!(g.rules_migrated);
     assert_eq!(g.messages.len(), 1);
     assert_eq!(g.messages[0].media.len(), 1);
     assert_eq!(g.messages[0].media[0].url, "sandbox://workspace/imagine_media/pic.webp");
@@ -4164,6 +4226,62 @@ mod tests {
     let (roundtrip, dirty2) = migrate_from_value(reserialized).expect("roundtrip migrate");
     assert!(!dirty2);
     assert_eq!(roundtrip.group_chats[0], *g);
+  }
+
+  // Stack v0.5.50 (A4): the rules migration seeds from shared_context
+  // exactly once and never overwrites an explicit value.
+  #[test]
+  fn migrate_group_rules_seeds_once_and_keeps_explicit() {
+    let m1 = "00000000-0000-4000-8000-000000000001";
+    let raw = json!({
+      "version": 3,
+      "accounts": [{ "providerId": "muse", "uuid": m1, "alias": "allen" }],
+      "groupChats": [
+        {
+          "id": "g-legacy",
+          "name": "legacy",
+          "members": [{ "providerId": "muse", "uuid": m1 }],
+          "sharedContext": "ATURAN LAMA: jawab singkat, sertakan sumber."
+        },
+        {
+          "id": "g-explicit",
+          "name": "explicit",
+          "members": [{ "providerId": "muse", "uuid": m1 }],
+          "sharedContext": "latar belakang",
+          "rules": "ATURAN BARU: tabel + angka.",
+          "rulesMigrated": true
+        },
+        {
+          // The user cleared the rules after the migration: the old
+          // shared_context must NOT be copied back on the next load.
+          "id": "g-cleared",
+          "name": "cleared",
+          "members": [{ "providerId": "muse", "uuid": m1 }],
+          "sharedContext": "latar belakang lama",
+          "rules": "",
+          "rulesMigrated": true
+        }
+      ]
+    });
+    let (store, dirty) = migrate_from_value(raw).expect("migrate rules store");
+    assert!(dirty);
+    let legacy = store.group_chats.iter().find(|g| g.id == "g-legacy").unwrap();
+    assert_eq!(legacy.rules, "ATURAN LAMA: jawab singkat, sertakan sumber.");
+    assert_eq!(legacy.shared_context, "ATURAN LAMA: jawab singkat, sertakan sumber.");
+    assert!(legacy.rules_migrated);
+    let explicit = store.group_chats.iter().find(|g| g.id == "g-explicit").unwrap();
+    assert_eq!(explicit.rules, "ATURAN BARU: tabel + angka.");
+    assert_eq!(explicit.shared_context, "latar belakang");
+    let cleared = store.group_chats.iter().find(|g| g.id == "g-cleared").unwrap();
+    assert!(cleared.rules.is_empty());
+
+    // A second load of the re-serialized store must be a no-op: the flag
+    // stops the migration from re-filling a value the user may have cleared.
+    let reserialized = serde_json::to_value(&store).expect("serialize store");
+    let (roundtrip, dirty2) = migrate_from_value(reserialized).expect("roundtrip migrate");
+    assert!(!dirty2);
+    let legacy2 = roundtrip.group_chats.iter().find(|g| g.id == "g-legacy").unwrap();
+    assert_eq!(legacy2.rules, legacy.rules);
   }
 
   #[test]

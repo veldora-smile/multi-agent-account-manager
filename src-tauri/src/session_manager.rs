@@ -40,6 +40,9 @@ use uuid::Uuid;
 
 pub const APP_TITLE: &str = "Stack";
 const MAX_GROUP_MEMBERS: usize = 30;
+// Stack v0.5.50 (A4): group rules ride inline on EVERY turn, capped here.
+// Short enough to survive any budget, long enough for real constraints.
+const GROUP_RULES_INLINE_CHARS: usize = 600;
 const REVIEW_INLINE_CHAR_LIMIT: usize = 1200;
 const REVIEW_FALLBACK_CHAR_LIMIT: usize = 4500;
 
@@ -24173,6 +24176,8 @@ impl SessionManager {
         created_at_ms: now_ms(),
         messages: Vec::new(),
         shared_context: String::new(),
+        rules: String::new(),
+        rules_migrated: true,
         memory: String::new(),
         auto_memory: true,
         shared_skills: Vec::new(),
@@ -24354,9 +24359,15 @@ impl SessionManager {
     member_roles: Vec<GroupMemberRole>,
     memory: String,
     auto_memory: bool,
+    // Stack v0.5.50 (A4): the group rules (short, always-inline). None
+    // leaves the stored rules untouched, so an older frontend that does not
+    // send the field can never wipe them.
+    rules: Option<String>,
   ) -> Result<ManagerSnapshot, String> {
     let clean_context: String = shared_context.trim().chars().take(8000).collect();
     let clean_memory: String = memory.trim().chars().take(4000).collect();
+    let clean_rules: Option<String> = rules
+      .map(|r| r.trim().chars().take(8000).collect::<String>());
 
     let mut clean_skills = Vec::new();
     let mut seen_ids = HashSet::new();
@@ -24423,6 +24434,7 @@ impl SessionManager {
     }
 
     let prev_ctx = locked.store.group_chats[idx].shared_context.clone();
+    let prev_rules = locked.store.group_chats[idx].rules.clone();
     let prev_memory = locked.store.group_chats[idx].memory.clone();
     let prev_auto_memory = locked.store.group_chats[idx].auto_memory;
     let prev_skills = locked.store.group_chats[idx].shared_skills.clone();
@@ -24438,6 +24450,13 @@ impl SessionManager {
       }
     }
     locked.store.group_chats[idx].shared_context = clean_context;
+    // Stack v0.5.50 (A4): rules are only written when the caller sent them;
+    // setting them also marks the one-shot migration done, so the old
+    // shared_context is never copied over a user-chosen value.
+    if let Some(rules) = clean_rules {
+      locked.store.group_chats[idx].rules = rules;
+      locked.store.group_chats[idx].rules_migrated = true;
+    }
     locked.store.group_chats[idx].memory = clean_memory;
     locked.store.group_chats[idx].auto_memory = auto_memory;
     locked.store.group_chats[idx].shared_skills = clean_skills;
@@ -24449,6 +24468,7 @@ impl SessionManager {
     }
     if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
       locked.store.group_chats[idx].shared_context = prev_ctx;
+      locked.store.group_chats[idx].rules = prev_rules;
       locked.store.group_chats[idx].memory = prev_memory;
       locked.store.group_chats[idx].auto_memory = prev_auto_memory;
       locked.store.group_chats[idx].shared_skills = prev_skills;
@@ -24464,6 +24484,39 @@ impl SessionManager {
       .group_context_synced
       .retain(|(gid, _), _| gid != &group_id);
 
+    Ok(Self::snapshot_from_locked(&locked))
+  }
+
+  /// Stack v0.5.50 (A4): set ONLY the group rules (short, always-inline).
+  /// An empty string clears them. Marks the one-shot migration done, so the
+  /// old shared_context text is never copied back over this value.
+  pub async fn update_group_rules(
+    &self,
+    group_id: String,
+    rules: String,
+  ) -> Result<ManagerSnapshot, String> {
+    let clean: String = rules.trim().chars().take(8000).collect();
+    let mut locked = self.inner.lock().await;
+    let idx = locked
+      .store
+      .group_chats
+      .iter()
+      .position(|g| g.id == group_id)
+      .ok_or_else(|| crate::ui_strings::tr("未找到对应的群聊"))?;
+    let prev = locked.store.group_chats[idx].rules.clone();
+    let prev_migrated = locked.store.group_chats[idx].rules_migrated;
+    locked.store.group_chats[idx].rules = clean;
+    locked.store.group_chats[idx].rules_migrated = true;
+    if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+      locked.store.group_chats[idx].rules = prev;
+      locked.store.group_chats[idx].rules_migrated = prev_migrated;
+      return Err(err);
+    }
+    self.mark_store_dirty();
+    #[cfg(desktop)]
+    locked
+      .group_context_synced
+      .retain(|(gid, _), _| gid != &group_id);
     Ok(Self::snapshot_from_locked(&locked))
   }
 
@@ -30292,6 +30345,7 @@ impl SessionManager {
     };
     let stage_clean = stage_instruction.map(str::trim).filter(|s| !s.is_empty());
 
+
     // Stack v0.5.11 (item 10): subtask turns carry only the original
     // task + the running plan + the subtask itself — no group memory,
     // no recent history. And turns bound to a Muse side chat skip
@@ -30313,6 +30367,24 @@ impl SessionManager {
     // Stack v0.5.5: group-turn prompt templates follow the active app
     // language (synced from the frontend via `set_app_language`).
     let prompts = for_language(&locked.store.settings.app_language);
+    // Stack v0.5.50 (A4): group rules — short, mandatory, INLINE on every
+    // turn (side-chat, main-chat, subtask, relay hop, review stage). They are
+    // a separate section, never part of the wrapped context file: a rule the
+    // model must follow cannot live in an attachment it may skip. The full
+    // rules stay on the group record; only the first 600 chars ride here.
+    let rules_section: Option<String> = {
+      let clean: String = group
+        .rules
+        .trim()
+        .chars()
+        .take(GROUP_RULES_INLINE_CHARS)
+        .collect();
+      if clean.trim().is_empty() {
+        None
+      } else {
+        Some(GroupPromptStrings::fill(prompts.group_rules_fmt, clean.trim()))
+      }
+    };
     // Stack v0.5.28 (S9): the identity line — "Kamu adalah {alias}
     // ({provider})." Every turn prompt that carries a system section
     // starts with it (review stage, subtask, relay hop, moderator,
@@ -30781,6 +30853,11 @@ impl SessionManager {
         }
       }
 
+      // Stack v0.5.50 (A4): rules ride on every turn, before the identity
+      // line is prepended — never inside the wrapped context file.
+      if let Some(rules) = &rules_section {
+        sys_sections.push(rules.clone());
+      }
       if !sys_sections.is_empty() {
         sys_sections.insert(0, identity_line.clone());
       }
@@ -31055,6 +31132,13 @@ impl SessionManager {
           ),
         ));
       }
+    }
+
+    // Stack v0.5.50 (A4): rules ride on every turn — side-chat, main-chat,
+    // subtask and relay hop alike. CORE class so the external budget keeps
+    // them; they are a separate section, never inside the wrapped file.
+    if let Some(rules) = &rules_section {
+      sys_sections.push((BUDGET_CLASS_CORE, BUDGET_CAP_CORE, rules.clone()));
     }
 
     if sys_sections.is_empty() && user_sections.is_empty() {
@@ -40771,6 +40855,8 @@ mod tests {
       members: vec![k1.clone(), k2.clone()],
       created_at_ms: 100,
       shared_context: "核心约束：低内存，禁止写注释".to_string(),
+      rules: String::new(),
+      rules_migrated: true,
       memory: String::new(),
       auto_memory: true,
       shared_skills: vec![
@@ -40984,6 +41070,12 @@ mod tests {
         "新上下文：已通过压力测试".to_string(),
         new_skill,
         new_roles,
+        // Stack v0.5.50 (A4): the test call was missing memory/auto_memory
+        // (pre-existing arity mismatch — it could not compile); rules stay
+        // untouched (None).
+        String::new(),
+        true,
+        None,
       )
       .await
       .unwrap();
@@ -41091,6 +41183,8 @@ mod tests {
       members: vec![k1.clone(), k2.clone()],
       created_at_ms: 100,
       shared_context: long_marker.clone(),
+      rules: String::new(),
+      rules_migrated: true,
       memory: String::new(),
       auto_memory: true,
       shared_skills: Vec::new(),
@@ -41238,6 +41332,8 @@ mod tests {
         created_at_ms: 1,
         messages: vec![],
         shared_context: "背景约束：低功耗".to_string(),
+        rules: String::new(),
+        rules_migrated: true,
         memory: String::new(),
         auto_memory: true,
         shared_skills: vec![],
@@ -41414,6 +41510,8 @@ mod tests {
       created_at_ms: 1,
       messages: Vec::new(),
       shared_context: String::new(),
+      rules: String::new(),
+      rules_migrated: true,
       memory: String::new(),
       auto_memory: true,
       shared_skills: Vec::new(),
@@ -41549,6 +41647,8 @@ mod tests {
       created_at_ms: 1,
       messages: Vec::new(),
       shared_context: String::new(),
+      rules: String::new(),
+      rules_migrated: true,
       memory: String::new(),
       auto_memory: true,
       shared_skills: Vec::new(),
@@ -41686,6 +41786,8 @@ mod tests {
         created_at_ms: 1,
         messages: vec![],
         shared_context: String::new(),
+        rules: String::new(),
+        rules_migrated: true,
         memory: String::new(),
         auto_memory: true,
         shared_skills: vec![],

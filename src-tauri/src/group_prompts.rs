@@ -28,6 +28,9 @@ pub struct GroupPromptStrings {
   pub background_marker: &'static str,
   pub memory_marker: &'static str,
   pub output_spec_marker: &'static str,
+  /// Stack v0.5.50 (A4): the always-inline group rules block. One {0} slot:
+  /// the rules text (already capped to GROUP_RULES_INLINE_CHARS).
+  pub group_rules_fmt: &'static str,
   pub continue_ctx_note: &'static str,
   pub relay_marker: &'static str,
   pub relay_note_fmt: &'static str, // {0} = @-mention candidates
@@ -281,6 +284,7 @@ const ZH: GroupPromptStrings = GroupPromptStrings {
   background_marker: "[背景资料]",
   memory_marker: "[群记忆]",
   output_spec_marker: "[输出规范]",
+  group_rules_fmt: "[群规则 — 必须遵守]\n{0}",
   continue_ctx_note: "（请继续遵循本会话已提供的背景资料、群记忆与输出规范）",
   relay_marker: "[接力标记说明]",
   relay_note_fmt: "你们正在群聊里协作讨论一个问题，你是其中一位成员，其他成员是：{0}。请认真阅读前面的讨论内容，直接回应其他成员的观点（赞同、补充、反驳或追问），不要各自独立回答，更不要只重复问题。你的回答要推动讨论向前：给出你的看法，并向某位成员提问或请他回应。结束时请在回答末尾写上 @成员名，点名下一位继续接力（例如：@alex.allen1991@haimail.top 请继续）。请写成员的完整名字（包括域名），只写一半无法识别，接力会中断。只有当讨论已经得出明确结论、不需要任何人再补充时，才可以不写 @。",
@@ -389,6 +393,7 @@ const ID: GroupPromptStrings = GroupPromptStrings {
   background_marker: "[Latar belakang]",
   memory_marker: "[Memori grup]",
   output_spec_marker: "[Spesifikasi output]",
+  group_rules_fmt: "[Aturan grup — wajib dipatuhi]\n{0}",
   continue_ctx_note: "(Terus ikuti latar belakang, memori grup, dan spesifikasi output yang sudah diberikan di percakapan ini)",
   relay_marker: "[Penjelasan penanda relay]",
   relay_note_fmt: "Kalian sedang berdiskusi bersama di grup chat, kamu salah satu anggotanya, anggota lain: {0}. Baca diskusi sebelumnya dengan saksama, lalu tanggapi langsung pendapat anggota lain (setuju, tambahkan, sanggah, atau tanyakan lebih lanjut) — jangan menjawab sendiri-sendiri seperti tidak ada diskusi, dan jangan hanya mengulang pertanyaannya. Jawabanmu harus memajukan diskusi: sampaikan pendapatmu, lalu tanyakan sesuatu atau minta tanggapan dari anggota tertentu. Di akhir jawaban, tulis @nama anggota untuk menunjuk siapa yang lanjut menjawab (contoh: @alex.allen1991@haimail.top lanjutkan). Tulis nama anggota SELENGKAPNYA sampai domain — tag setengah (misal @alex.miller96 saja) tidak dikenali dan rantai berhenti. Hanya kalau diskusi sudah sampai kesimpulan yang jelas dan tidak ada lagi yang perlu ditambahkan, kamu boleh tidak menulis @.",
@@ -497,6 +502,7 @@ const EN: GroupPromptStrings = GroupPromptStrings {
   background_marker: "[Background]",
   memory_marker: "[Group memory]",
   output_spec_marker: "[Output spec]",
+  group_rules_fmt: "[Group rules — mandatory]\n{0}",
   continue_ctx_note: "(Keep following the background, group memory, and output spec already provided in this conversation)",
   relay_marker: "[Relay marker note]",
   relay_note_fmt: "You are discussing a question together in a group chat; you are one of the members, the others are: {0}. Read the discussion so far carefully, then respond directly to what other members said (agree, add to it, challenge it, or ask a follow-up) — do not answer in isolation as if there were no discussion, and do not just repeat the question. Your reply should move the discussion forward: give your view, then ask something or invite a specific member to respond. At the end of your reply, write @member-name to pick who continues the relay (e.g. @alex.allen1991@haimail.top please continue). Write the member's FULL name including the domain — a partial tag (e.g. @alex.miller96 on its own) is not recognised and the chain stops. Only when the discussion has reached a clear conclusion and nobody needs to add anything may you leave out the @.",
