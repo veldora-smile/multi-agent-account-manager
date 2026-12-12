@@ -37392,14 +37392,18 @@ impl SessionManager {
       )
     });
     if is_draft {
+      // Stack v0.5.50 (A6): a NON-plan Review round has no task dispatcher
+      // behind it — the old draft instruction told the member to split work
+      // by member order, which produced plans nobody executed and members
+      // that never drafted. Non-plan rounds now use the solo draft
+      // instruction (draft only, no division); plan rounds keep the
+      // leader/planner instruction.
       let mut s = if plan_mode {
         plan_instruction
           .map(|s| s.to_string())
           .unwrap_or_else(|| prompts.draft_inst.to_string())
-      } else if is_hark {
-        prompts.draft_inst_hark.to_string()
       } else {
-        prompts.draft_inst.to_string()
+        prompts.draft_inst_solo.to_string()
       };
       // Stack v0.5.25 (F9): the Draft plans against the ordered
       // roster (member + role per position) — the order is the
@@ -38442,8 +38446,73 @@ impl SessionManager {
         .collect()
     };
     self
-      .set_review_round_live(group_id.clone(), round_stages)
+      .set_review_round_live(group_id.clone(), round_stages.clone())
       .await;
+
+    // Stack v0.5.50 (A6): explicit round sub-mode + per-stage position.
+    // Every stage now knows which flow it is in ("Bagi tugas (leader)" vs
+    // "Draf → Review → Final"), its own role, its index, what is already
+    // done and what is still pending. The old prompts only said "if you are
+    // the last member…" — a guess the member could not verify.
+    let stage_roles: Vec<String> = jobs
+      .iter()
+      .map(|(_, _, _, label, _)| {
+        label
+          .clone()
+          .unwrap_or_else(|| prompts.stage_review.to_string())
+      })
+      .collect();
+    let stage_aliases: Vec<String> = round_stages
+      .iter()
+      .map(|(_, alias, _)| alias.clone())
+      .collect();
+    let stage_header = |pos: usize, completed: &[(String, String, String)]| -> String {
+      let done = if completed.is_empty() {
+        "-".to_string()
+      } else {
+        completed
+          .iter()
+          .map(|(_, alias, _)| alias.clone())
+          .collect::<Vec<_>>()
+          .join(", ")
+      };
+      let pending = jobs
+        .iter()
+        .enumerate()
+        .skip(pos + 1)
+        .map(|(i, (_, _, _, label, _))| {
+          format!(
+            "{} ({})",
+            stage_aliases.get(i).cloned().unwrap_or_default(),
+            label
+              .clone()
+              .unwrap_or_else(|| prompts.stage_review.to_string())
+          )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+      let pending = if pending.is_empty() {
+        "-".to_string()
+      } else {
+        pending
+      };
+      let submode = if plan_mode {
+        prompts.review_submode_plan
+      } else {
+        prompts.review_submode_linear
+      };
+      format!(
+        "{submode}\n{}",
+        GroupPromptStrings::fill5(
+          prompts.review_stage_pos_fmt,
+          stage_roles.get(pos).map(String::as_str).unwrap_or(prompts.stage_review),
+          &(pos + 1).to_string(),
+          &total.to_string(),
+          &done,
+          &pending,
+        )
+      )
+    };
 
     // (1) Draft. A dead draft member (e.g. a suspended DeepSeek web
     // member) must not block the round: fall through to the next
@@ -38476,6 +38545,11 @@ impl SessionManager {
         // Stack v0.5.38: the Draft has no earlier stage to forward from.
         "",
       );
+      // Stack v0.5.50 (A6): sub-mode + position header on the draft.
+      let header = stage_header(pos, &completed);
+      let stage_inst = format!("{header}\n\n{stage_inst}");
+      let fallback_stage_inst =
+        fallback_stage_inst.map(|f| format!("{header}\n\n{f}"));
       let reply_opt = Self::run_review_stage_with_timeout(
         Arc::clone(&self),
         &app,
@@ -38577,6 +38651,11 @@ impl SessionManager {
         None,
         &forwarded_note,
       );
+      // Stack v0.5.50 (A6): sub-mode + position header on every reviewer.
+      let header = stage_header(pos, &completed);
+      let stage_inst = format!("{header}\n\n{stage_inst}");
+      let fallback_stage_inst =
+        fallback_stage_inst.map(|f| format!("{header}\n\n{f}"));
       let reply_opt = Self::run_review_stage_with_timeout(
         Arc::clone(&self),
         &app,
@@ -38651,6 +38730,11 @@ impl SessionManager {
         None,
         &forwarded_note,
       );
+      // Stack v0.5.50 (A6): sub-mode + position header on the Final.
+      let header = stage_header(fpos, &completed);
+      let stage_inst = format!("{header}\n\n{stage_inst}");
+      let fallback_stage_inst =
+        fallback_stage_inst.map(|f| format!("{header}\n\n{f}"));
       if let Some((actual_key, reply_text)) = Self::run_review_stage_with_timeout(
         Arc::clone(&self),
         &app,
