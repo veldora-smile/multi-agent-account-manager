@@ -10636,7 +10636,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           ${cookieInfo ? `<div class="cookie-detail-box ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.detailText)}</span></div>` : ""}
           <div class="cookie-import-section">
             <label class="modal-desc" for="modal-cookie-import-input">${creating ? t("导入 Cookie（可选，支持从 Chrome 等浏览器登录后粘贴）") : t("导入 Cookie（支持从 Chrome 等浏览器登录后粘贴）")}</label>
-          placeholder="${escapeHtml(t("Optional: JSON array of full site-rule overrides. Include every field you want to keep — an override replaces the whole built-in rule."))}"
+            <textarea id="modal-cookie-import-input" class="modal-textarea compact-cookie-textarea" rows="3" placeholder="${tHtml("粘贴 Cookie 请求头（a=1; b=2）、Netscape cookies.txt 或浏览器导出的 JSON 数组...")}" ${saving ? "disabled" : ""}>${escapeHtml(modal.cookieDraft ?? "")}</textarea>
             ${creating ? `
               <div class="modal-hint">${tHtml("留空则创建后手动登录；粘贴 Cookie 后点击「创建并打开」将直接导入并登录。")}</div>
             ` : `
@@ -11010,7 +11010,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           id="modal-adapters-json-input"
           class="modal-textarea code"
           rows="7"
-          placeholder='${tHtml("可选：输入 JSON 数组覆盖内置规则，例如 [{\"id\":\"muse\",\"name\":\"Muse\",\"hostPatterns\":[\"muse.ai\"],\"composerSelectors\":[\"textarea\"]}]")}'
+          placeholder="${escapeHtml(t("Optional: JSON array of full site-rule overrides. Include every field you want to keep — an override replaces the whole built-in rule."))}"
           ${saving ? "disabled" : ""}
         >${escapeHtml(kModal.adaptersJsonDraft)}</textarea>
         <div class="skill-editor-actions">
