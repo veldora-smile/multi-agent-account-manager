@@ -24,7 +24,10 @@ fn default_true() -> bool {
 /// the key get `true`. The forced migration stays removed — the
 /// default applies only when the field is absent.
 fn default_relay_hops() -> u8 {
-  2
+  // Stack v0.5.50 (B5): 0 = AUTO — the effective cap is members + 1,
+  // computed at read time (effective_max_relay_hops). An explicit value
+  // (1..=100) always wins; old stores keep whatever they already hold.
+  0
 }
 
 fn default_silent_sync_interval_mins() -> u16 {

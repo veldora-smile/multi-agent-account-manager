@@ -989,6 +989,7 @@ export const indonesian: Readonly<Record<string, string>> = {
   "10跳": "10 lompatan",
   "30跳": "30 lompatan",
   "100跳": "100 lompatan",
+  "自动跳数（{0}）": "Auto ({0} lompatan)",
   "保留上下文": "Pertahankan konteks",
   "全清空": "Hapus semua",
   "沉淀最近一轮结论至共享上下文": "Simpan kesimpulan ronde terakhir ke konteks bersama",

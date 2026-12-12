@@ -103,6 +103,14 @@ pub struct GroupPromptStrings {
   pub review_submode_plan: &'static str,
   pub review_submode_linear: &'static str,
   pub review_stage_pos_fmt: &'static str,
+  /// Stack v0.5.50 (B3): cumulative hop context — chain status line and
+  /// the marker for one-line summaries of the hops before the last reply.
+  /// Stack v0.5.50 (B1): the round-start notice naming the Review sub-mode
+  /// and the roster — the pipeline the round will actually run, said out
+  /// loud instead of inferred from stage labels.
+  pub review_round_notice_fmt: &'static str,
+  pub relay_chain_status_fmt: &'static str,
+  pub relay_history_marker: &'static str,
   pub draft_points_fmt: &'static str, // {0} = index
   pub stage_draft_fmt: &'static str,  // {0} = index
   pub prev_draft_fmt: &'static str,   // {0} = speaker
@@ -274,6 +282,14 @@ impl GroupPromptStrings {
       .replace("{2}", arg2)
   }
 
+  pub fn fill4(tpl: &str, arg0: &str, arg1: &str, arg2: &str, arg3: &str) -> String {
+    tpl
+      .replace("{0}", arg0)
+      .replace("{1}", arg1)
+      .replace("{2}", arg2)
+      .replace("{3}", arg3)
+  }
+
   pub fn fill5(
     tpl: &str,
     arg0: &str,
@@ -342,6 +358,9 @@ const ZH: GroupPromptStrings = GroupPromptStrings {
   review_submode_plan: "[本轮流程] Leader 分工：计划草稿 → 评审意见 → 子任务 → 汇总。",
   review_submode_linear: "[本轮流程] 草稿 → 评审 → 定稿。",
   review_stage_pos_fmt: "[本轮位置] 你的角色：{0} — 第 {1}/{2} 阶段。已完成：{3}。未完成：{4}。",
+  review_round_notice_fmt: "[本轮流程] {0}\n{1}",
+  relay_chain_status_fmt: "[接力状态] 第 {0}/{1} 跳。已发言：{2}。未发言：{3}。",
+  relay_history_marker: "[前序发言摘要]",
   draft_points_fmt: "草稿要点{0}",
   stage_draft_fmt: "阶段{0}初稿",
   prev_draft_fmt: "前稿（{0}）",
@@ -462,6 +481,9 @@ const ID: GroupPromptStrings = GroupPromptStrings {
   review_submode_plan: "[Alur ronde] Bagi tugas (leader): draf rencana → masukan reviewer → subtask → rangkuman.",
   review_submode_linear: "[Alur ronde] Draf → Review → Final.",
   review_stage_pos_fmt: "[Posisi ronde] Peranmu: {0} — tahap {1} dari {2}. Sudah selesai: {3}. Belum: {4}.",
+  review_round_notice_fmt: "[Alur ronde] {0}\n{1}",
+  relay_chain_status_fmt: "[Status rantai] Hop {0} dari {1}. Sudah bicara: {2}. Belum: {3}.",
+  relay_history_marker: "[Ringkasan hop sebelumnya]",
   draft_points_fmt: "Poin draf {0}",
   stage_draft_fmt: "Draf tahap {0}",
   prev_draft_fmt: "Draf sebelumnya ({0})",
@@ -582,6 +604,9 @@ const EN: GroupPromptStrings = GroupPromptStrings {
   review_submode_plan: "[Round flow] Leader splits tasks: plan draft → reviewer feedback → subtasks → summary.",
   review_submode_linear: "[Round flow] Draft → Review → Final.",
   review_stage_pos_fmt: "[Round position] Your role: {0} — stage {1} of {2}. Done: {3}. Pending: {4}.",
+  review_round_notice_fmt: "[Round flow] {0}\n{1}",
+  relay_chain_status_fmt: "[Chain status] Hop {0} of {1}. Spoken: {2}. Not yet: {3}.",
+  relay_history_marker: "[Earlier hop summaries]",
   draft_points_fmt: "Draft points {0}",
   stage_draft_fmt: "Stage {0} draft",
   prev_draft_fmt: "Earlier draft ({0})",

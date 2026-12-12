@@ -4686,6 +4686,9 @@ struct RelayChainState {
   user_msg_id: String,
   ordinary_backstop_used: bool,
   auto_pick: bool,
+  /// Stack v0.5.50 (B4): members a reply named beyond the one that got the
+  /// hop — a linear chain consumes them one per hop instead of branching.
+  pending: Vec<AccountKey>,
 }
 
 struct InnerState {
@@ -23999,9 +24002,16 @@ impl SessionManager {
     let new_hops = new.get("max_relay_hops").and_then(|v| v.as_u64());
     if let (Some(o), Some(n)) = (old_hops, new_hops) {
       if o != n {
+        // Stack v0.5.50 (B5): 0 is AUTO — show the effective cap (members
+        // + 1), not the raw sentinel.
+        let shown = if n == 0 {
+          (new_members.len() as u64).saturating_add(1)
+        } else {
+          n
+        };
         lines.push(GroupPromptStrings::fill(
           prompts.side_ctx_notif_hops_fmt,
-          &n.to_string(),
+          &shown.to_string(),
         ));
       }
     }
@@ -24320,7 +24330,8 @@ impl SessionManager {
         shared_skills: Vec::new(),
         member_roles: Vec::new(),
         workflow_mode: GroupWorkflowMode::Parallel,
-        max_relay_hops: 2,
+        // Stack v0.5.50 (B5): 0 = auto (members + 1) for new groups.
+        max_relay_hops: 0,
         muted: false,
         muted_members: Vec::new(),
         avatar: None,
@@ -25203,7 +25214,8 @@ impl SessionManager {
     workflow_mode: GroupWorkflowMode,
     max_relay_hops: u8,
   ) -> Result<ManagerSnapshot, String> {
-    let clamped_hops = max_relay_hops.clamp(1, 100);
+    // Stack v0.5.50 (B5): 0 is a valid value — it means AUTO (members + 1).
+    let clamped_hops = max_relay_hops.clamp(0, 100);
     let mut locked = self.inner.lock().await;
     let idx = locked
       .store
@@ -25394,10 +25406,17 @@ impl SessionManager {
         });
         // Stack v0.5.26 (E8): trim without dropping in-flight
         // placeholders, undecided approvals, or reply targets.
-        Self::trim_group_messages_to_cap(
+        let trimmed_msgs = Self::trim_group_messages_to_cap(
           &group_id,
           &mut locked.store.group_chats[idx].messages,
         );
+        if !trimmed_msgs.is_empty() {
+          locked.notice = Some(crate::ui_strings::tr_fmt(
+            "群聊已移除 {} 条最旧消息（上限 120 条）",
+            &[&trimmed_msgs.len().to_string()],
+          ));
+        }
+
         announcement_id = Some(id);
       }
     }
@@ -26677,14 +26696,26 @@ impl SessionManager {
         // fallback if the leader never answers. Swipe-reply (§8.4)
         // disables the opener machine: only the replied-to member
         // answers, never a moderator round.
-        let relay_leader_opener = workflow_mode == GroupWorkflowMode::A2aRelay
+        // Stack v0.5.51: Relay without a leader used to dispatch to
+        // every member at once (Parallel + separate A2A chains). The
+        // first member now opens the chain automatically.
+        let relay_opener_key = if workflow_mode == GroupWorkflowMode::A2aRelay
           && !plan_task_effective
           && reply_info.is_none()
-          && group_leader.as_ref().is_some_and(|lk| {
+          && !target_accounts.is_empty()
+        {
+          match group_leader.as_ref().filter(|lk| {
             target_accounts
               .iter()
               .any(|(k, _, _)| k.provider_id == lk.provider_id && k.uuid == lk.uuid)
-          });
+          }) {
+            Some(lk) => Some(lk.clone()),
+            None => Some(target_accounts[0].0.clone()),
+          }
+        } else {
+          None
+        };
+        let relay_leader_opener = relay_opener_key.is_some();
         let job_accounts: Vec<(AccountKey, String, Option<ProviderId>)> =
           if plan_task_effective {
             target_accounts
@@ -26692,7 +26723,7 @@ impl SessionManager {
               .take(1 + REVIEW_MAX_REVIEWERS)
               .collect()
           } else if relay_leader_opener {
-            let leader_key = group_leader.clone().expect("relay leader opener has a leader");
+            let leader_key = relay_opener_key.clone().expect("relay opener has a key");
             target_accounts
               .into_iter()
               .filter(|(k, _, _)| {
@@ -26784,7 +26815,15 @@ impl SessionManager {
 
         // Stack v0.5.26 (E8): trim without dropping in-flight
         // placeholders, undecided approvals, or reply targets.
-        Self::trim_group_messages_to_cap(&group_id, &mut locked.store.group_chats[g_idx].messages);
+        let trimmed_msgs =
+          Self::trim_group_messages_to_cap(&group_id, &mut locked.store.group_chats[g_idx].messages);
+        if !trimmed_msgs.is_empty() {
+          locked.notice = Some(crate::ui_strings::tr_fmt(
+            "群聊已移除 {} 条最旧消息（上限 120 条）",
+            &[&trimmed_msgs.len().to_string()],
+          ));
+        }
+
 
         save_store_atomic(&locked.store_path, &locked.store)?;
         // Stack v0.5.26 (E11): mark the store dirty on a successful
@@ -27504,7 +27543,10 @@ impl SessionManager {
         summary_items.len()
       ));
       // (alias, subtask, reply or None when failed/timed out).
-      let mut results: Vec<(String, String, Option<String>)> = Vec::new();
+      // Stack v0.5.50 (B2): the msg id rides along — a dependent subtask
+      // needs it to forward the media its input produced (text alone used
+      // to be forwarded; files were dropped).
+      let mut results: Vec<(String, String, Option<String>, String)> = Vec::new();
       // Stack v0.5.37 (AR-3): the plan's alias order, for the
       // reversed-dependency notice below.
       let plan_aliases: Vec<String> = regular_items
@@ -27536,7 +27578,7 @@ impl SessionManager {
         }
         // Dependency input: earlier results this subtask needs.
         let prior_aliases: Vec<&str> =
-          results.iter().map(|(a, _, _)| a.as_str()).collect();
+          results.iter().map(|(a, _, _, _)| a.as_str()).collect();
         let dep_indices = Self::subtask_prior_result_indices(&subtask, &prior_aliases);
         let (raw_prompt, fallback_stage_inst, dep_attachment) =
           if dep_indices.is_empty() {
@@ -27545,7 +27587,7 @@ impl SessionManager {
             let lines: Vec<String> = dep_indices
               .iter()
               .map(|&i| {
-                let (a, st, reply) = &results[i];
+                let (a, st, reply, _) = &results[i];
                 match reply {
                   Some(text) => format!("- {a}: {text}"),
                   None => format!(
@@ -27564,9 +27606,27 @@ impl SessionManager {
               full_dep.chars().count(),
               att_full.is_some()
             ));
+            // Stack v0.5.50 (B2): forward the media the dependency results
+            // produced (staged files, oversize links, failed-download notes)
+            // to this subtask — text-only forwarding dropped the files.
+            let dep_completed: Vec<(String, String, String)> = dep_indices
+              .iter()
+              .map(|&i| {
+                let (a, _, reply, mid) = &results[i];
+                (mid.clone(), a.clone(), reply.clone().unwrap_or_default())
+              })
+              .collect();
+            let media_note = mgr
+              .prepare_subtask_forwarded_media(&gid, &target_key, &dep_completed)
+              .await;
+            let media_suffix = if media_note.trim().is_empty() {
+              String::new()
+            } else {
+              format!("\n\n{media_note}")
+            };
             match att_full {
               None => (
-                format!("{subtask_prompt}\n\n{inline_dep}"),
+                format!("{subtask_prompt}\n\n{inline_dep}{media_suffix}"),
                 None,
                 None,
               ),
@@ -27580,7 +27640,7 @@ impl SessionManager {
                 };
                 (
                   format!(
-                    "{subtask_prompt}\n\n[Bahan ada di lampiran `hasil-subtugas-sebelumnya.md` — baca file itu dulu sebelum mengerjakan subtask ini.]"
+                    "{subtask_prompt}\n\n[Bahan ada di lampiran `hasil-subtugas-sebelumnya.md` — baca file itu dulu sebelum mengerjakan subtask ini.]{media_suffix}"
                   ),
                   Some(format!("{stage_inst}\n\n{fallback_body}")),
                   Some(GroupAttachment {
@@ -27709,6 +27769,7 @@ impl SessionManager {
           alias,
           subtask,
           reply_opt.map(|(_, reply)| reply),
+          msg_id.clone(),
         ));
       }
       // Summary subtask(s): every regular subtask is listed — a
@@ -27725,7 +27786,7 @@ impl SessionManager {
         } else {
           let lines: Vec<String> = results
             .iter()
-            .map(|(a, st, reply)| match reply {
+            .map(|(a, st, reply, _)| match reply {
               Some(text) => format!("- {a}: {text}"),
               None => format!(
                 "- {a} ({st}): GAGAL/timeout — hasilnya tidak tersedia, jangan menebak isinya."
@@ -27741,8 +27802,27 @@ impl SessionManager {
             full.chars().count(),
             att_full.is_some()
           ));
+          // Stack v0.5.50 (B2): the summarizer also gets the media every
+          // subtask produced — a summary that cannot see the files cannot
+          // describe them.
+          let all_completed: Vec<(String, String, String)> = results
+            .iter()
+            .map(|(a, _, reply, mid)| (mid.clone(), a.clone(), reply.clone().unwrap_or_default()))
+            .collect();
+          let media_note = mgr
+            .prepare_subtask_forwarded_media(&gid, &target_key, &all_completed)
+            .await;
+          let media_suffix = if media_note.trim().is_empty() {
+            String::new()
+          } else {
+            format!("\n\n{media_note}")
+          };
           match att_full {
-            None => (format!("{subtask_prompt}\n\n{inline_full}"), None, None),
+            None => (
+              format!("{subtask_prompt}\n\n{inline_full}{media_suffix}"),
+              None,
+              None,
+            ),
             Some(full_text) => {
               let truncated: String = full_text
                 .chars()
@@ -27755,7 +27835,7 @@ impl SessionManager {
               };
               (
                 format!(
-                  "{subtask_prompt}\n\n[Hasil subtask ada di lampiran `hasil-subtugas.md` — baca file itu dulu sebelum merangkum.]"
+                  "{subtask_prompt}\n\n[Hasil subtask ada di lampiran `hasil-subtugas.md` — baca file itu dulu sebelum merangkum.]{media_suffix}"
                 ),
                 Some(format!("{stage_inst}\n\n{fallback_body}")),
                 Some(GroupAttachment {
@@ -27810,7 +27890,7 @@ impl SessionManager {
             .await;
         }
       }
-      let ok_count = results.iter().filter(|(_, _, r)| r.is_some()).count();
+      let ok_count = results.iter().filter(|(_, _, r, _)| r.is_some()).count();
       crate::diag_log::diag_log(&format!(
         "[muse-round] plan runner done group={gid} results={} ok={ok_count} failed={}",
         results.len(),
@@ -28339,7 +28419,7 @@ impl SessionManager {
     if hop_depth == 0 {
       return (None, true);
     }
-    let (prompts, member_alias, provider_short, original_task, prev) = {
+    let (prompts, member_alias, provider_short, original_task, prev, status_line, history) = {
       let locked = self.inner.lock().await;
       let Some(g) = locked.store.group_chats.iter().find(|g| g.id == group_id) else {
         return (None, true);
@@ -28368,12 +28448,52 @@ impl SessionManager {
           })
           .map(|m| (m.sender_name.clone(), m.content.clone()))
       });
+      // Stack v0.5.50 (B3): status + cumulative history for the rebuilt hop
+      // prompt — the retried hop must carry the same context the chain's
+      // prompt would have carried.
+      let g_idx = locked
+        .store
+        .group_chats
+        .iter()
+        .position(|x| x.id == group_id);
+      let (status_line, history) = match g_idx {
+        Some(idx) => {
+          let eligible = Self::relay_eligible_members_locked(&locked, idx);
+          let spoken: Vec<String> = eligible
+            .iter()
+            .filter(|(k, _)| state.visited.contains(k))
+            .map(|(_, a)| a.clone())
+            .collect();
+          let pending: Vec<String> = eligible
+            .iter()
+            .filter(|(k, _)| !state.visited.contains(k))
+            .map(|(_, a)| a.clone())
+            .collect();
+          (
+            Self::relay_hop_status_line(
+              prompts,
+              state.hop_depth,
+              Self::effective_max_relay_hops(&locked.store.group_chats[idx]),
+              &spoken,
+              &pending,
+            ),
+            Self::relay_hop_history_summary(
+              &locked.store.group_chats[idx].messages,
+              &state.user_msg_id,
+              msg_id,
+            ),
+          )
+        }
+        None => (String::new(), String::new()),
+      };
       (
         prompts,
         member_alias,
         provider_short,
         original_task,
         prev,
+        status_line,
+        history,
       )
     };
     let Some((speaker_alias, prev_reply)) = prev else {
@@ -28408,6 +28528,8 @@ impl SessionManager {
       Self::relay_hop_context(
         prompts,
         &original_task,
+        &status_line,
+        &history,
         &speaker_alias,
         &prev_reply,
         "riwayat-hop.md",
@@ -31080,7 +31202,8 @@ impl SessionManager {
     // check), so excluding it from triggering hops was asymmetric: a Hark
     // member could be asked to continue but never passed the relay on.
     let is_a2a_active =
-      group.workflow_mode == GroupWorkflowMode::A2aRelay && hop_depth < group.max_relay_hops;
+      group.workflow_mode == GroupWorkflowMode::A2aRelay
+        && hop_depth < Self::effective_max_relay_hops(&group);
 
     // Stack v0.5.45 (B3): sections carry (budget class, component
     // cap, text). Non-external members join the texts exactly as
@@ -31276,6 +31399,21 @@ impl SessionManager {
     // them; they are a separate section, never inside the wrapped file.
     if let Some(rules) = &rules_section {
       sys_sections.push((BUDGET_CLASS_CORE, BUDGET_CAP_CORE, rules.clone()));
+    }
+
+    // Stack v0.5.50 (B2): a subtask turn skips the side-chat context protocol
+    // and, after the first sync, carries no memory either — the member then
+    // works the subtask without the group's accumulated memory. Carry a
+    // short memory snippet on every subtask turn (rules already ride inline).
+    if is_subtask_turn && has_memory {
+      let snip = memory_snip();
+      if !snip.trim().is_empty() {
+        sys_sections.push((
+          BUDGET_CLASS_PREV,
+          BUDGET_CAP_PREV,
+          format!("{}\n{}", prompts.memory_label, snip),
+        ));
+      }
     }
 
     if sys_sections.is_empty() && user_sections.is_empty() {
@@ -31612,6 +31750,7 @@ impl SessionManager {
       // Stack v0.5.26 (E8): trim without dropping in-flight
       // placeholders, undecided approvals, or reply targets.
       let trimmed = Self::trim_group_messages_to_cap(group_id, &mut g.messages);
+      let trimmed_count = trimmed.len();
       // Stack v0.5.26 (E7): a failed save must not leave the bubbles
       // on screen as if they were stored (the old code swallowed the
       // error with `let _ =` and emitted the snapshot anyway). Roll
@@ -31643,6 +31782,12 @@ impl SessionManager {
       // Stack v0.5.26 (E11): mark the store dirty on a successful
       // group save so WebDAV auto-push picks the change up.
       self.mark_store_dirty();
+      if trimmed_count > 0 {
+        locked.notice = Some(crate::ui_strings::tr_fmt(
+          "群聊已移除 {} 条最旧消息（上限 120 条）",
+          &[&trimmed_count.to_string()],
+        ));
+      }
       let snap = Self::snapshot_from_locked(&locked);
       self.emit_snapshot(app, &snap);
     }
@@ -32683,6 +32828,28 @@ impl SessionManager {
   /// (review_forwarded_failed_fmt) instead of being silently
   /// skipped. The signature of this fn is FROZEN (R17 in 0.5.42
   /// builds on it): only the body changed.
+  /// Stack v0.5.50 (B2): forward the media produced by earlier subtasks to
+  /// a dependent subtask (or the summarizer). Reuses the Review forwarding
+  /// machinery — staging, oversize links, failed-download notes — so a
+  /// subtask sees the files its input produced, not just the text.
+  async fn prepare_subtask_forwarded_media(
+    &self,
+    group_id: &str,
+    target: &AccountKey,
+    sources: &[(String, String, String)],
+  ) -> String {
+    if sources.is_empty() {
+      return String::new();
+    }
+    let prompts = {
+      let locked = self.inner.lock().await;
+      for_language(&locked.store.settings.app_language)
+    };
+    self
+      .prepare_review_forwarded_media(prompts, group_id, target, sources)
+      .await
+  }
+
   async fn prepare_review_forwarded_media(
     &self,
     prompts: &'static GroupPromptStrings,
@@ -36974,6 +37141,19 @@ impl SessionManager {
     }
   }
 
+  /// Stack v0.5.50 (B5): the hop cap actually used by a chain.
+  /// `max_relay_hops == 0` means AUTO: one hop per member plus one, so a
+  /// full round can pass through everyone before the closing turn. An
+  /// explicit value (1..=100) is returned unchanged — a manual override
+  /// always wins, and old stored values are never rewritten.
+  fn effective_max_relay_hops(group: &GroupChatRecord) -> u8 {
+    if group.max_relay_hops == 0 {
+      (group.members.len() as u8).saturating_add(1).clamp(1, 100)
+    } else {
+      group.max_relay_hops.clamp(1, 100)
+    }
+  }
+
   /// Stack v0.5.42 (item 6): may the ordinary-hop backstop fire?
   /// Exactly once per chain and only when an unvisited member
   /// remains. Pure so the harness can test the one-shot gate.
@@ -37006,7 +37186,17 @@ impl SessionManager {
     prev_reply: &str,
   ) -> (String, Option<GroupAttachment>, Option<String>) {
     let (hop_body, att, fallback) =
-      Self::relay_hop_context(prompts, original_task, speaker_alias, prev_reply, "riwayat-hop.md");
+      // Stack v0.5.50 (B3): status/history empty in this unit test — the
+      // builder's own behaviour is covered by relay_hop_context tests.
+      Self::relay_hop_context(
+        prompts,
+        original_task,
+        "",
+        "",
+        speaker_alias,
+        prev_reply,
+        "riwayat-hop.md",
+      );
     (
       format!(
         "{}\n\n{}\n\n{}",
@@ -37078,6 +37268,11 @@ impl SessionManager {
   fn relay_hop_context(
     prompts: &'static GroupPromptStrings,
     original_task: &str,
+    // Stack v0.5.50 (B3): chain status + one-line summaries of every hop
+    // before the last reply. Before this, hop N only saw reply N-1 — the
+    // discussion's earlier points were invisible to everyone but the closer.
+    status_line: &str,
+    history: &str,
     speaker_alias: &str,
     prev_reply: &str,
     filename: &str,
@@ -37087,6 +37282,16 @@ impl SessionManager {
       sections.push(GroupPromptStrings::fill(
         prompts.relay_hop_task_fmt,
         original_task.trim(),
+      ));
+    }
+    if !status_line.trim().is_empty() {
+      sections.push(status_line.trim().to_string());
+    }
+    if !history.trim().is_empty() {
+      sections.push(format!(
+        "{}\n{}",
+        prompts.relay_history_marker,
+        history.trim()
       ));
     }
     let prev_heading = GroupPromptStrings::fill(prompts.history_ref_fmt, speaker_alias);
@@ -37141,6 +37346,64 @@ impl SessionManager {
       .map(|m| format!("- {}: {}", m.sender_name, m.content.trim()))
       .collect::<Vec<_>>()
       .join("\n")
+  }
+
+  /// Stack v0.5.50 (B3): one line per earlier hop in this round — the
+  /// cumulative context a hop prompt carries. The current hop's own bubble
+  /// is excluded, and each line is cut at a sentence boundary so a long
+  /// reply cannot crowd out the task or the last reply. Pure over the
+  /// message list.
+  fn relay_hop_history_summary(
+    messages: &[GroupChatMessage],
+    user_msg_id: &str,
+    current_msg_id: &str,
+  ) -> String {
+    let Some(start) = messages.iter().position(|m| m.id == user_msg_id) else {
+      return String::new();
+    };
+    messages[start + 1..]
+      .iter()
+      .filter(|m| {
+        m.id != current_msg_id
+          && m.role == "assistant"
+          && m.sender_name != "Stack"
+          && m.status == GroupReplyStatus::Done
+          && !m.content.trim().is_empty()
+      })
+      .map(|m| {
+        format!(
+          "- {}: {}",
+          m.sender_name,
+          Self::truncate_sentence_boundary(m.content.trim(), 200)
+        )
+      })
+      .collect::<Vec<_>>()
+      .join("\n")
+  }
+
+  /// Stack v0.5.50 (B3): the chain-status line — hop index, effective cap,
+  /// who has spoken and who has not. Pure, so the harness can test it.
+  fn relay_hop_status_line(
+    prompts: &'static GroupPromptStrings,
+    hop_index: u8,
+    hop_cap: u8,
+    spoken: &[String],
+    pending: &[String],
+  ) -> String {
+    let join = |items: &[String]| -> String {
+      if items.is_empty() {
+        "-".to_string()
+      } else {
+        items.join(", ")
+      }
+    };
+    GroupPromptStrings::fill4(
+      prompts.relay_chain_status_fmt,
+      &hop_index.to_string(),
+      &hop_cap.to_string(),
+      &join(spoken),
+      &join(pending),
+    )
   }
 
   /// Stack v0.5.28 (S10/B14): split a long previous-reply text the
@@ -37572,6 +37835,58 @@ impl SessionManager {
     }
   }
 
+  /// Stack v0.5.51: a stage turn can end returning None (or panic)
+  /// after its full reply already streamed into the bubble — the
+  /// pipeline then stamped Error over complete content and aborted
+  /// the round (phone-proven 2026-12-12). The timeout arm already
+  /// rescues a Done bubble; this is the same rescue for the other
+  /// arms: non-empty bubble content is the stage result.
+  async fn rescue_review_stage_bubble(
+    mgr: &Arc<Self>,
+    app: &AppHandle,
+    group_id: &str,
+    member_key: &AccountKey,
+    msg_id: &str,
+  ) -> Option<(AccountKey, String)> {
+    let found = {
+      let locked = mgr.inner.lock().await;
+      locked
+        .store
+        .group_chats
+        .iter()
+        .find(|g| g.id == group_id)
+        .and_then(|g| g.messages.iter().find(|m| m.id == msg_id))
+        .filter(|m| !m.content.trim().is_empty())
+        .map(|m| {
+          (
+            m.sender.clone().unwrap_or_else(|| member_key.clone()),
+            m.content.clone(),
+            m.status,
+          )
+        })
+    }?;
+    crate::diag_log::diag_log(&format!(
+      "[muse-round] stage bubble rescued group={group_id} member={} msg_id={msg_id} status={:?} chars={}",
+      member_key.uuid,
+      found.2,
+      found.1.chars().count()
+    ));
+    if found.2 != GroupReplyStatus::Done {
+      mgr
+        .update_group_message_state(
+          app,
+          group_id,
+          msg_id,
+          GroupReplyStatus::Done,
+          None,
+          Some(None),
+          true,
+        )
+        .await;
+    }
+    Some((found.0, found.1))
+  }
+
   /// Stack v0.5.7 (item 11f): run one review stage with a hard timeout.
   /// The turn runs in its own task; on timeout the task is aborted and the
   /// message is marked with a stable timeout sentinel so the pipeline can
@@ -37692,6 +38007,13 @@ impl SessionManager {
         // a stuck "Typing..." pill and no Retry). Guarded by the
         // still-open check inside the watchdog itself.
         if res.is_none() {
+          // Stack v0.5.51: complete content already in the bubble is
+          // the stage result — do not stamp Error over it.
+          if let Some(reply) =
+            Self::rescue_review_stage_bubble(&mgr, app, group_id, member_key, msg_id).await
+          {
+            return Some(reply);
+          }
           let _ = mgr
             .mark_stale_group_reply_error(
               app,
@@ -37726,6 +38048,12 @@ impl SessionManager {
           join_err.is_panic(),
           join_err
         ));
+        // Stack v0.5.51: same bubble rescue as the None arm.
+        if let Some(reply) =
+          Self::rescue_review_stage_bubble(&mgr, app, group_id, member_key, msg_id).await
+        {
+          return Some(reply);
+        }
         let _ = mgr
           .mark_stale_group_reply_error(
             app,
@@ -38449,6 +38777,22 @@ impl SessionManager {
       .set_review_round_live(group_id.clone(), round_stages.clone())
       .await;
 
+    // Stack v0.5.50 (B1): say which pipeline this round runs, out loud.
+    // Review mode has two sub-modes — "Bagi tugas (leader)" (plan → feedback
+    // → subtasks → summary) and "Draf → Review → Final" — and members used
+    // to infer it from stage labels alone. The notice names the flow and the
+    // roster; the per-stage header repeats the position.
+    {
+      let submode = if plan_mode {
+        prompts.review_submode_plan
+      } else {
+        prompts.review_submode_linear
+      };
+      // Stack v0.5.51: one-line toast — the full roster stays in the
+      // plan prompt, not on the user's screen every round.
+      self.post_group_notice(&app, &group_id, submode).await;
+    }
+
     // Stack v0.5.50 (A6): explicit round sub-mode + per-stage position.
     // Every stage now knows which flow it is in ("Bagi tugas (leader)" vs
     // "Draf → Review → Final"), its own role, its index, what is already
@@ -38541,7 +38885,10 @@ impl SessionManager {
         pos,
         plan_mode,
         plan_instruction.as_deref(),
-        Some(&roster_text),
+        // Stack v0.5.50 (B1): the roster is a plan-mode tool (the planner
+        // assigns against it). A non-plan draft gets the solo instruction
+        // plus the position header — never a member-order division list.
+        if plan_mode { Some(&roster_text) } else { None },
         // Stack v0.5.38: the Draft has no earlier stage to forward from.
         "",
       );
@@ -39263,6 +39610,9 @@ impl SessionManager {
     // one-backstop flag, carried into the persisted chain state.
     chain_opener_msg_id: Option<String>,
     ordinary_backstop_used: bool,
+    // Stack v0.5.50 (B4): the linear chain's queued targets, inherited by
+    // the hops this round spawns (empty for a fresh chain).
+    pending_targets: Vec<AccountKey>,
   ) -> bool {
     if members.is_empty() || prompt.trim().is_empty() {
       return false;
@@ -39344,6 +39694,9 @@ impl SessionManager {
           user_msg_id: user_msg_id.to_string(),
           ordinary_backstop_used,
           auto_pick: auto_pick_first && offset == 0,
+          // Stack v0.5.50 (B4): the queue this round inherits — empty for
+          // a fresh chain (opener fallback), carried for a backstop.
+          pending: pending_targets.clone(),
         };
         Self::register_relay_chain_hop_locked(&mut locked, group_id, reply_msg_id, &opener, state);
       }
@@ -39517,7 +39870,7 @@ impl SessionManager {
       let reason = Self::relay_closing_reason(false, true, moderator_hops_used, is_closing);
       break 'block (None, reason);
     }
-    if hop_depth >= locked.store.group_chats[g_idx].max_relay_hops.clamp(1, 100) {
+    if hop_depth >= Self::effective_max_relay_hops(&locked.store.group_chats[g_idx]) {
       // Hop cap reached — close once with the leader.
       let reason = Self::relay_closing_reason(true, false, moderator_hops_used, is_closing);
       break 'block (None, reason);
@@ -39551,6 +39904,43 @@ impl SessionManager {
       &active_visited,
       2,
     );
+    // Stack v0.5.50 (B4): LINEAR chain. A reply may name several members;
+    // only the first gets this hop, the rest are queued and consumed one
+    // per hop — never two parallel chains that both close. Queued targets
+    // are drained BEFORE the moderator / auto-pick fallbacks, so a second
+    // mention is never lost to a nudge.
+    let mut queued_targets: Vec<AccountKey> = Vec::new();
+    if next_targets.len() > 1 {
+      queued_targets = next_targets.split_off(1);
+    }
+    let mut pending_from_state: Vec<AccountKey> = {
+      let opener = locked
+        .relay_hop_chain
+        .get(&(group_id.to_string(), msg_id.to_string()))
+        .cloned()
+        .unwrap_or_else(|| msg_id.to_string());
+      locked
+        .relay_chain_state
+        .get(&(group_id.to_string(), opener))
+        .map(|s| s.pending.clone())
+        .unwrap_or_default()
+    };
+    if next_targets.is_empty() {
+      while let Some(k) = pending_from_state.first().cloned() {
+        pending_from_state.remove(0);
+        if k == actual_key || active_visited.contains(&k) {
+          continue;
+        }
+        next_targets = vec![k];
+        break;
+      }
+    }
+    let mut next_pending: Vec<AccountKey> = queued_targets;
+    for k in pending_from_state {
+      if !next_pending.contains(&k) {
+        next_pending.push(k);
+      }
+    }
     // Stack v0.5.28 (S9): server-side anti-self-pick guard. A
     // moderator reply that @mentions ONLY itself carries no usable
     // handoff — it is treated as no-mention (the moderator /
@@ -39671,6 +40061,9 @@ impl SessionManager {
     let speaker_alias = Self::resolve_member_alias_locked(&locked, &actual_key)
       .unwrap_or_else(|| actual_key.uuid.chars().take(6).collect());
     let next_hop = hop_depth + 1;
+    // Stack v0.5.50 (B4): the chosen target is no longer queued, and nobody
+    // already visited can re-enter the queue.
+    next_pending.retain(|k| !next_targets.contains(k) && !active_visited.contains(k));
     // The moderator hop carries the "Moderator" label; ordinary hops
     // keep the numbered relay label.
     let stage_label = if is_moderator_hop {
@@ -39698,12 +40091,44 @@ impl SessionManager {
     // fallback) — the 600-char snippet is gone. The moderator
     // prompt above already carries the same context; here we only
     // build it for non-moderator hops.
+    // Stack v0.5.50 (B3): cumulative context for the ordinary hop — chain
+    // status (hop i/N, spoken, pending) + one line per earlier hop. The
+    // moderator nudge keeps its own body (it is an instruction to the
+    // leader, not a discussion turn).
+    let (hop_status_line, hop_history) = {
+      let spoken: Vec<String> = eligible_members
+        .iter()
+        .filter(|(k, _)| active_visited.contains(k))
+        .map(|(_, a)| a.clone())
+        .collect();
+      let pending: Vec<String> = eligible_members
+        .iter()
+        .filter(|(k, _)| !active_visited.contains(k))
+        .map(|(_, a)| a.clone())
+        .collect();
+      (
+        Self::relay_hop_status_line(
+          prompts,
+          next_hop,
+          Self::effective_max_relay_hops(&locked.store.group_chats[g_idx]),
+          &spoken,
+          &pending,
+        ),
+        Self::relay_hop_history_summary(
+          &locked.store.group_chats[g_idx].messages,
+          &user_msg_id,
+          &msg_id,
+        ),
+      )
+    };
     let (hop_prompt, hop_attachment, hop_fallback) = match moderator_prompt {
       Some(mp) => (mp, hop_attachment, hop_fallback),
       None => {
         let (body, att, fallback) = Self::relay_hop_context(
           prompts,
           &original_task,
+          &hop_status_line,
+          &hop_history,
           &speaker_alias,
           &reply_text,
           "riwayat-hop.md",
@@ -39791,6 +40216,9 @@ impl SessionManager {
         user_msg_id: user_msg_id.clone(),
         ordinary_backstop_used: backstop_used,
         auto_pick,
+        // Stack v0.5.50 (B4): the linear chain's queue — extra mentions
+        // from this reply ride to the next hop instead of branching.
+        pending: next_pending.clone(),
       };
       Self::register_relay_chain_hop_locked(
         &mut locked,
@@ -39997,6 +40425,9 @@ impl SessionManager {
         user_msg_id: user_msg_id.clone(),
         ordinary_backstop_used: false,
         auto_pick,
+        // Stack v0.5.50 (B4): a chain that starts here has no queue yet;
+        // the queue is created by the first reply that names two members.
+        pending: Vec::new(),
       };
       Self::register_relay_chain_hop_locked(&mut locked, &group_id, &msg_id, &msg_id, state);
     }
@@ -40141,6 +40572,8 @@ impl SessionManager {
             // chain is its own opener, no backstop spent.
             None,
             false,
+            // Stack v0.5.50 (B4): a fresh chain has no queue.
+            Vec::new(),
           )
           .await;
         // Stack v0.5.50 (A3): the fallback round could not spawn (no
@@ -40192,11 +40625,11 @@ impl SessionManager {
         // — resolve its opener + one-backstop flag from the
         // persisted state (a missing state means a pre-0.5.42 chain:
         // fall back to this hop as the opener, flag unset).
-        let (backstop_opener, backstop_used) = self
+        let (backstop_opener, backstop_used, backstop_pending) = self
           .relay_chain_state_for_hop(&group_id, &msg_id)
           .await
-          .map(|(o, s)| (o, s.ordinary_backstop_used))
-          .unwrap_or_else(|| (msg_id.clone(), false));
+          .map(|(o, s)| (o, s.ordinary_backstop_used, s.pending))
+          .unwrap_or_else(|| (msg_id.clone(), false, Vec::new()));
         let moderator_backstop_spawned = self
           .start_relay_round(
             &app,
@@ -40214,6 +40647,7 @@ impl SessionManager {
             relay_gen,
             Some(backstop_opener),
             backstop_used,
+            backstop_pending,
           )
           .await;
         // Stack v0.5.50 (A3): the moderator failed AND its backstop could
@@ -40261,11 +40695,11 @@ impl SessionManager {
         // version can split round-level from member-level failures.
         let stored_err = self.stored_group_message_error(&group_id, &msg_id).await;
         let fail_kind = Self::relay_failure_kind(stored_err.as_deref());
-        let (backstop_opener, backstop_used) = self
+        let (backstop_opener, backstop_used, backstop_pending) = self
           .relay_chain_state_for_hop(&group_id, &msg_id)
           .await
-          .map(|(o, s)| (o, s.ordinary_backstop_used))
-          .unwrap_or_else(|| (msg_id.clone(), false));
+          .map(|(o, s)| (o, s.ordinary_backstop_used, s.pending))
+          .unwrap_or_else(|| (msg_id.clone(), false, Vec::new()));
         let mut backstop_visited = visited.clone();
         if !backstop_visited.contains(&member_key) {
           backstop_visited.push(member_key.clone());
@@ -40324,6 +40758,7 @@ impl SessionManager {
               relay_gen,
               Some(backstop_opener.clone()),
               true,
+              backstop_pending,
             )
             .await;
           // Stack v0.5.50 (A3): only a spawned backstop continues the

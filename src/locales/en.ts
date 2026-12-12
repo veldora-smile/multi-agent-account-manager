@@ -989,6 +989,7 @@ export const english = {
   "10跳": "10 hops",
   "30跳": "30 hops",
   "100跳": "100 hops",
+  "自动跳数（{0}）": "Auto ({0} hops)",
   "保留上下文": "Keep context",
   "全清空": "Clear all",
   "沉淀最近一轮结论至共享上下文": "Save the latest conclusions to shared context",

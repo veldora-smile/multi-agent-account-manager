@@ -2019,6 +2019,10 @@ let snapshot: ManagerSnapshot | null = null;
 let modal: ModalMode = { kind: "none" };
 let optimisticSwitching: AccountKey | null = null;
 let busy = false;
+/** Stack v0.5.51: light edit commands in flight, by name — they no
+ * longer wait behind heavy commands (a Sync in one group used to
+ * block renaming another group). Same-name double taps still reject. */
+const lightCmdsInFlight = new Set<string>();
 let viewMode: "provider" | "groups" = "provider";
 let mobileGroupListOpen = false;
 /** Stack v0.5.7 (item 7): double-tap-to-exit window for the Android back button. */
@@ -8286,10 +8290,32 @@ async function callCommand(
       restoreScrollPosition();
     }
   }
+  // Stack v0.5.51: light edits (rename/settings/rules/reorder) run
+  // beside heavy commands — the backend store lock serializes writes,
+  // and each result snapshot is generated after its own write. Heavy
+  // commands (sync/retry/account ops) keep the single busy lock.
+  const isLightCmd =
+    cmd === "update_group_chat" ||
+    cmd === "update_group_knowledge" ||
+    cmd === "update_group_rules" ||
+    cmd === "append_group_shared_context" ||
+    cmd === "set_group_leader" ||
+    cmd === "set_group_summarizers" ||
+    cmd === "set_group_muted" ||
+    cmd === "set_group_member_muted" ||
+    cmd === "set_group_side_chat" ||
+    cmd === "set_group_review_short_all" ||
+    cmd === "set_group_avatar" ||
+    cmd === "update_group_workflow" ||
+    cmd === "rename_account" ||
+    cmd === "reorder_accounts" ||
+    cmd === "reorder_group_chats" ||
+    cmd === "reorder_providers" ||
+    cmd === "update_app_settings";
   // Stack v0.5.26 (W4/A1): a tap rejected while another command is in
   // flight must never fail silently — tell the user (in their language)
   // that the previous command is still running.
-  if (busy) {
+  if (isLightCmd ? lightCmdsInFlight.has(cmd) : busy) {
     console.warn("[stack] callCommand rejected (busy):", cmd);
     if (snapshot) {
       snapshot = { ...snapshot, notice: t("上一个命令仍在执行，请稍后再试") };
@@ -8298,7 +8324,11 @@ async function callCommand(
     restoreScrollPosition();
     return false;
   }
-  busy = true;
+  if (isLightCmd) {
+    lightCmdsInFlight.add(cmd);
+  } else {
+    busy = true;
+  }
   saveScrollPosition();
   if (optimisticTarget) {
     optimisticSwitching = optimisticTarget;
@@ -8386,7 +8416,11 @@ async function callCommand(
     return false;
   } finally {
     optimisticSwitching = null;
-    busy = false;
+    if (isLightCmd) {
+      lightCmdsInFlight.delete(cmd);
+    } else {
+      busy = false;
+    }
     render();
     restoreScrollPosition();
   }
@@ -11865,6 +11899,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           mode === "a2a_relay"
             ? `<div class="group-mode-sheet-hops-label">${tHtml("接力跳数")}</div>
               <div class="workflow-hops-group sheet">
+                <button class="workflow-hop-btn ${hops === 0 ? "active" : ""}" data-relay-hops="0" type="button">${tHtml("自动跳数（{0}）", g.members.length + 1)}</button>
                 ${[1, 2, 3, 5, 10, 30, 100]
                   .map(
                     (h) =>
@@ -15935,7 +15970,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     selectedTargets,
     composerMembers,
     workflowMode,
-    maxRelayHops,
+    // Stack v0.5.51: 0 = auto (members + 1) — show the effective cap.
+    maxRelayHops === 0 ? activeGroup.members.length + 1 : maxRelayHops,
     selectedAutoChannels
   );
   const knowledgeCount =
@@ -16636,6 +16672,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               ${
                 workflowMode === "a2a_relay"
                   ? `<div class="workflow-hops-group compact">
+                      <button class="workflow-hop-btn ${maxRelayHops === 0 ? "active" : ""}" data-relay-hops="0" type="button">${tHtml("自动跳数（{0}）", activeGroup.members.length + 1)}</button>
                       <button class="workflow-hop-btn ${maxRelayHops === 1 ? "active" : ""}" data-relay-hops="1" type="button">${tHtml("1跳")}</button>
                       <button class="workflow-hop-btn ${maxRelayHops === 2 ? "active" : ""}" data-relay-hops="2" type="button">${tHtml("2跳")}</button>
                       <button class="workflow-hop-btn ${maxRelayHops === 3 ? "active" : ""}" data-relay-hops="3" type="button">${tHtml("3跳")}</button>

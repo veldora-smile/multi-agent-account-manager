@@ -573,6 +573,7 @@ static TABLE: &[(&str, &str, &str)] = &[
     ("归档已满 30 个话题，最旧的 {} 个已被删除", "Archive is full at 30 topics; the {} oldest were removed", "Arsip penuh 30 sesi; {} sesi tertua dihapus"),
     ("当前会话接近 80 条消息上限，最旧消息将被移除", "This session is near the 80-message limit; the oldest messages will be removed", "Sesi ini mendekati batas 80 pesan; pesan tertua akan dihapus"),
     ("已移除 {} 条最旧消息（上限 80 条）", "Removed {} oldest messages (80-message limit)", "{} pesan tertua dihapus (batas 80 pesan)"),
+    ("群聊已移除 {} 条最旧消息（上限 120 条）", "Removed {} oldest group messages (120-message limit)", "{} pesan grup tertua dihapus (batas 120 pesan)"),
     ("成员名称不能包含 @ 或换行", "Member name cannot contain @ or a newline", "Nama anggota tidak boleh mengandung @ atau baris baru"),
     ("已有同名成员「{}」— @标签可能路由到错误成员", "Another member is already named \"{}\" — @tags may route to the wrong member", "Sudah ada anggota bernama \"{}\" — tag @ bisa salah alamat"),
     ("该成员正在群聊回合中，无法删除 — 请等待回合结束", "This member is in a running group round and cannot be deleted — wait for the round to finish", "Anggota ini sedang di ronde grup berjalan dan tidak bisa dihapus — tunggu ronde selesai"),
