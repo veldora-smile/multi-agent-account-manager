@@ -13085,7 +13085,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
                dist by Vite like /logos/*.png) — NOT the generic-person
                SVG. Only this call site changes; the desktop brand rail
                still uses renderAppLogoSvg("wx-rail-brand-img"). */
-            `<img class="me-profile-logo" src="/stack-splash-wave.png" alt="Stack" />`}
+            `<img class="me-profile-logo" src="/stack-chibi-transparent.png" alt="Stack" />`}
           <div class="me-profile-meta">
             <div class="me-profile-name">Stack</div>
             <div class="me-profile-sub">${tHtml("{0} 个账号 · {1} 个群聊 · {2} 个 API/CLI", state.accounts.length, state.groupChats.length, extCount)}</div>

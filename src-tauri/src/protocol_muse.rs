@@ -9396,7 +9396,16 @@ fn muse_scan_plain_urls(text: &str) -> Vec<String> {
       i += 1;
       continue;
     }
-    if text[i..].starts_with("https://") || text[i..].starts_with("http://") {
+    // Stack v0.5.56: scheme check on the BYTE slice, never
+    // `text[i..]` — `i` walks byte by byte and can sit inside a
+    // multibyte char (em dash, emoji), where slicing the &str
+    // panics on a non-char-boundary and kills the whole turn task
+    // (Ngobrol round stuck at 1/10, 2026-12-12). Every other slice
+    // in this scan is anchored on an ASCII byte (']', '(', the 'h'
+    // of the scheme, ASCII label chars in the bare-domain scan),
+    // and UTF-8 continuation bytes are never ASCII, so those stay
+    // on char boundaries.
+    if bytes[i..].starts_with(b"https://") || bytes[i..].starts_with(b"http://") {
       let start = i;
       let mut end = i;
       while end < bytes.len() {
@@ -11264,6 +11273,34 @@ mod tests {
     );
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].url, "https://gofile.io/d/eXU5hhMG");
+  }
+
+  #[test]
+  fn muse_plain_url_multibyte_text_does_not_panic() {
+    // Stack v0.5.56 regression: the byte-walking scanner sliced
+    // `text[i..]` at every byte; inside a multibyte char (em dash,
+    // emoji) that panics on a non-char-boundary and killed the turn
+    // task (Ngobrol round stuck at 1/10, 2026-12-12). The exact
+    // Amelia shape first: em dash, no URL at all.
+    let out = extract_plain_url_media(
+      "Aku tetap tim malam, tapi ngerti Allen — pagi buat rapi, malam buat ide liar.",
+    );
+    assert_eq!(out.len(), 0);
+    // Emoji + mention + a real URL after multibyte text: the URL is
+    // still found, the e-mail mention is not a card.
+    let out = extract_plain_url_media(
+      "Siap 🎉 — cek @alex.allen1991@haimail.top, filenya di https://gofile.io/d/eXU5hhMG ya ✨",
+    );
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].url, "https://gofile.io/d/eXU5hhMG");
+    // Bare domain after multibyte text still resolves.
+    let out = extract_plain_url_media("Menurutku — facebook.com saja cukup.");
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].url, "https://facebook.com");
+    // Markdown link with multibyte alt text: still skipped here
+    // (extract_markdown_media owns it), no panic.
+    let out = extract_plain_url_media("![gambar — keren 🎉](https://cdn.example.com/a.png)");
+    assert_eq!(out.len(), 0);
   }
 
   // --- Stack v0.5.18 (F4/H1a): a file entry with no URL and no id,
