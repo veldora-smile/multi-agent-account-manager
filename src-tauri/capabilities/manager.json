@@ -89,6 +89,7 @@
     "allow-clear-group-messages",
     "allow-start-group-new-topic",
     "allow-update-group-knowledge",
+    "allow-update-group-rules",
     "allow-append-group-shared-context",
     "allow-upsert-external-agent",
     "allow-delete-external-agent",

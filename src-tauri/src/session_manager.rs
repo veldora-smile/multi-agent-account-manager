@@ -40322,7 +40322,7 @@ impl SessionManager {
               frozen_leader.clone(),
               frozen_mode,
               relay_gen,
-              Some(backstop_opener),
+              Some(backstop_opener.clone()),
               true,
             )
             .await;

@@ -506,7 +506,7 @@ const ID: GroupPromptStrings = GroupPromptStrings {
   side_ctx_notif_leader_removed_fmt: "{0} bukan lagi leader grup",
   side_ctx_notif_mode_fmt: "mode diganti ke {0}",
   side_ctx_notif_shared_ctx: "konteks bersama grup diperbarui",
-  side_ctx_notif_hops_fmt: "Batas lompatan relay diubah menjadi {0}。",
+  side_ctx_notif_hops_fmt: "Batas lompatan relay diubah menjadi {0}.",
   side_ctx_notif_name_fmt: "Nama grup diganti menjadi 「{0}」.",
   side_ctx_notif_role_self_fmt: "Peranmu di grup diperbarui: {0}.",
   side_ctx_notif_role_fmt: "Peran {0} diperbarui: {1}.",

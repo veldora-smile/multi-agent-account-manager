@@ -369,6 +369,8 @@ export interface GroupChatRecord {
   createdAtMs: number;
   messages: GroupChatMessage[];
   sharedContext: string;
+  // Stack v0.5.50 (A4): short group rules, always inline each turn (600 chars).
+  rules?: string;
   memory: string;
   autoMemory: boolean;
   sharedSkills: GroupSharedSkill[];

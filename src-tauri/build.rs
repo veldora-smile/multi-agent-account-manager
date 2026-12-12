@@ -82,6 +82,7 @@ const APP_COMMANDS: &[&str] = &[
   "clear_group_messages",
   "start_group_new_topic",
   "update_group_knowledge",
+  "update_group_rules",
   "append_group_shared_context",
   "upsert_external_agent",
   "delete_external_agent",

@@ -272,6 +272,7 @@ type ModalMode =
       kind: "group-knowledge";
       group: GroupChatRecord;
       tab: "context" | "skills" | "roles" | "adapters" | "memory";
+      rulesDraft: string;
       contextDraft: string;
       memoryDraft: string;
       autoMemory: boolean;
@@ -10835,6 +10836,16 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     let tabBody = "";
     if (kModal.tab === "context") {
       tabBody = `
+        <div class="modal-desc">${escapeHtml(t("Group rules every member must follow. Sent inline on every turn, up to the first 600 characters."))}</div>
+        <textarea
+          id="modal-group-rules-input"
+          class="modal-textarea"
+          rows="4"
+          maxlength="8000"
+          placeholder="${tHtml("Group rules, e.g. answer briefly; always cite sources")}"
+          ${saving ? "disabled" : ""}
+        >${escapeHtml(kModal.rulesDraft)}</textarea>
+        <div class="modal-hint"><span id="modal-group-rules-count">${kModal.rulesDraft.length}</span>${escapeHtml(t("/8000 characters stored · only the first 600 are sent every turn"))}</div>
         <div class="modal-desc">${escapeHtml(t("Background notes for this group. API/CLI and web members receive up to the first 3,000 characters; Muse side chats receive up to 500 characters in the first message only, and later edits are announced without the new text."))}</div>
         <textarea
           id="modal-group-context-input"
@@ -14508,6 +14519,7 @@ function renderNextSummarizerLine(group: GroupChatRecord, state: ManagerSnapshot
  * drafts. Roles are normalized the way Save sends them (trimmed,
  * empty dropped) so typing then erasing a role is not "dirty". */
 function knowledgeDraftSnapshot(d: {
+  rulesDraft: string;
   contextDraft: string;
   memoryDraft: string;
   autoMemory: boolean;
@@ -14520,6 +14532,7 @@ function knowledgeDraftSnapshot(d: {
   adaptersJsonDraft: string;
 }): string {
   return JSON.stringify({
+    rules: d.rulesDraft,
     context: d.contextDraft,
     memory: d.memoryDraft,
     autoMemory: d.autoMemory,
@@ -14557,7 +14570,7 @@ function knowledgeDirtyTabs(baseline: string, current: string): string[] {
     return [];
   }
   const tabs: string[] = [];
-  if (b.context !== c.context) tabs.push("context");
+  if (b.rules !== c.rules || b.context !== c.context) tabs.push("context");
   if (b.memory !== c.memory || b.autoMemory !== c.autoMemory) tabs.push("memory");
   if (JSON.stringify(b.skills) !== JSON.stringify(c.skills) || JSON.stringify(b.skillEditor) !== JSON.stringify(c.skillEditor)) tabs.push("skills");
   if (JSON.stringify(b.roles) !== JSON.stringify(c.roles)) tabs.push("roles");
@@ -14611,6 +14624,7 @@ async function openGroupKnowledgeModal(
     kind: "group-knowledge",
     group,
     tab,
+    rulesDraft: group.rules ?? "",
     contextDraft: group.sharedContext ?? "",
     memoryDraft: group.memory ?? "",
     autoMemory: group.autoMemory ?? true,
@@ -14628,6 +14642,7 @@ async function openGroupKnowledgeModal(
     adaptersJsonDraft: "",
     adaptersLoaded: false,
     baseline: knowledgeDraftSnapshot({
+      rulesDraft: group.rules ?? "",
       contextDraft: group.sharedContext ?? "",
       memoryDraft: group.memory ?? "",
       autoMemory: group.autoMemory ?? true,
@@ -24484,6 +24499,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
+  const rulesInputEl = document.querySelector<HTMLTextAreaElement>("#modal-group-rules-input");
+  rulesInputEl?.addEventListener("input", () => {
+    if (modal.kind !== "group-knowledge") return;
+    modal.rulesDraft = rulesInputEl.value;
+    const countEl = document.querySelector<HTMLElement>("#modal-group-rules-count");
+    if (countEl) {
+      countEl.textContent = String(rulesInputEl.value.length);
+    }
+    if (modal.error) {
+      modal.error = undefined;
+      document.querySelector("#modal-error-box")?.remove();
+    }
+  });
+
   const contextInputEl = document.querySelector<HTMLTextAreaElement>("#modal-group-context-input");
   contextInputEl?.addEventListener("input", () => {
     if (modal.kind !== "group-knowledge") return;
@@ -25376,6 +25405,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         saved = await callCommand("update_group_knowledge", {
           groupId: currentModal.group.id,
           sharedContext: currentModal.contextDraft.trim(),
+          rules: currentModal.rulesDraft.trim(),
           sharedSkills: currentModal.skillsDraft,
           memory: currentModal.memoryDraft.trim(),
           autoMemory: currentModal.autoMemory,
