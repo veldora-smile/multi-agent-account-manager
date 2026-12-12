@@ -13133,7 +13133,8 @@ body.wx-col-resizing * {
 
 /* Stack v0.5.52: chat-row long-press menu + archived section. */
 .chat-row-menu-danger { color: var(--danger, #c0392b); }
-.group-action-sheet-spotlight .wx-chat-row {
+.group-action-sheet-spotlight .wx-chat-row,
+.chat-row-spotlight .wx-chat-row {
   height: 100%;
   margin: 0;
   background: var(--list-bg, #ffffff);
@@ -13438,7 +13439,8 @@ body.wx-col-resizing * {
    (the .animate-in class comes from renderGroupActionSheet) — render()
    rebuilds #app wholesale, so an unconditional animation would replay
    on every later render and the backdrop would pulse. */
-.group-action-sheet-overlay.animate-in {
+.group-action-sheet-overlay.animate-in,
+.chat-row-menu-overlay.animate-in {
   animation: maam-fade-in var(--motion-base) var(--ease-out);
 }
 /* Stack v0.5.38: exit animation — the overlay fades out and the menu
@@ -13461,7 +13463,8 @@ body.wx-col-resizing * {
    spotlight box exactly, so the row's max-width: 88% (relative to its
    parent) is overridden here, and the row's own entry animation is
    switched off like the bubble's. */
-.group-action-sheet-spotlight {
+.group-action-sheet-spotlight,
+.chat-row-spotlight {
   position: absolute;
   z-index: 1;
   pointer-events: none;
@@ -13491,7 +13494,8 @@ body.wx-col-resizing * {
    (not its child), z-index above the overlay — the menu no longer
    sits inside an element with backdrop-filter, so a hit-testing
    quirk there cannot swallow taps; the blur stays on the overlay. */
-.group-action-menu {
+.group-action-menu,
+.chat-row-menu {
   position: fixed;
   z-index: 71;
   top: 8px;
@@ -13503,7 +13507,8 @@ body.wx-col-resizing * {
   border-radius: 14px;
   box-shadow: 0 8px 32px rgba(15, 23, 42, 0.25);
 }
-.group-action-menu.animate-in {
+.group-action-menu.animate-in,
+.chat-row-menu.animate-in {
   animation: held-menu-in var(--motion-base) var(--ease-out);
 }
 /* Stack v0.5.48 (B): Telegram-style floating select toolbar —
@@ -14788,4 +14793,57 @@ button.direct-msg-quote {
 }
 .media-lightbox-img.lb-img-in {
   animation: maam-fade-in var(--motion-base) var(--ease-out);
+}
+
+/* Stack v0.5.53: animated launch splash (in-app), goyang nyapa —
+   pose melambai, masuk miring lalu goyang mengecil sampai lurus.
+   Lives outside #app (see showLaunchSplash). */
+.launch-splash {
+  position: fixed;
+  inset: 0;
+  z-index: 300;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  background: #2b2b2b;
+  opacity: 1;
+  transition: opacity 200ms var(--ease-out);
+}
+.launch-splash-out {
+  opacity: 0;
+  pointer-events: none;
+}
+.launch-splash-icon {
+  width: auto;
+  height: 200px;
+  object-fit: contain;
+  transform-origin: 50% 85%;
+  animation: launch-splash-wave-in 1.15s ease both;
+}
+.launch-splash-name {
+  color: #dfe6dd;
+  font-size: 24px;
+  font-weight: 700;
+  margin-top: 14px;
+  animation: launch-splash-fade-up 0.6s 0.45s ease both;
+}
+.launch-splash-tagline {
+  color: #9fb3a4;
+  font-size: 12px;
+  letter-spacing: 0.6px;
+  margin-top: 4px;
+  animation: launch-splash-fade-up 0.6s 0.6s ease both;
+}
+@keyframes launch-splash-wave-in {
+  0% { opacity: 0; transform: rotate(-14deg) scale(0.7); }
+  45% { opacity: 1; transform: rotate(5deg) scale(1.04); }
+  60% { transform: rotate(-4deg) scale(1); }
+  75% { transform: rotate(3deg); }
+  88% { transform: rotate(-2deg); }
+  100% { opacity: 1; transform: rotate(0deg) scale(1); }
+}
+@keyframes launch-splash-fade-up {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
 }

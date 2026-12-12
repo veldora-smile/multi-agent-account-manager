@@ -3,6 +3,40 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { escapeHtml, getLanguage, setLanguage, t, tHtml } from "./i18n";
 import "./styles.css";
+
+/** Stack v0.5.53: animated launch splash (in-app, user choice).
+ * Cold start only: the sessionStorage flag survives backgrounding and
+ * page reloads but is cleared when the app process dies, so returning
+ * from background never replays it. Total <= ~1.05 s, tap skips, the
+ * element lives outside #app so wholesale render() cannot kill or
+ * flicker it, and it is opaque so the chat list never shows through. */
+function showLaunchSplash(): void {
+  try {
+    if (window.sessionStorage.getItem("maam.launchSplashShown")) return;
+    window.sessionStorage.setItem("maam.launchSplashShown", "1");
+  } catch {
+    /* storage unavailable — still show once for this page load */
+  }
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const el = document.createElement("div");
+  el.className = "launch-splash";
+  el.setAttribute("aria-hidden", "true");
+  el.innerHTML =
+    '<img class="launch-splash-icon" src="/stack-splash-wave.png" alt="" />' +
+    '<div class="launch-splash-name">Stack</div>' +
+    '<div class="launch-splash-tagline">your agents, one place</div>';
+  document.body.appendChild(el);
+  let dismissed = false;
+  const dismiss = () => {
+    if (dismissed) return;
+    dismissed = true;
+    el.classList.add("launch-splash-out");
+    window.setTimeout(() => el.remove(), reduced ? 60 : 200);
+  };
+  el.addEventListener("pointerdown", dismiss);
+  window.setTimeout(dismiss, reduced ? 350 : 1000);
+}
+showLaunchSplash();
 import type {
   AccountKey,
   AccountRecord,
@@ -2548,6 +2582,10 @@ type ChatRowMenuState = {
   cloneHtml: string;
 };
 let chatRowMenu: ChatRowMenuState | null = null;
+/** Stack v0.5.53: animate-in only on the opening render (same gate as
+ * heldMenuAnimateIn) — render() rebuilds #app wholesale, so an
+ * unconditional class would pulse the menu on every snapshot render. */
+let chatRowMenuAnimateIn = false;
 let chatRowMenuSuppressClickUntil = 0;
 
 function canShowDesktopDrawer(): boolean {
@@ -3921,11 +3959,18 @@ function renderChatRowMenu(): string {
         <span class="group-action-sheet-icon" aria-hidden="true">${icon}</span>
         <span>${escapeHtml(label)}</span>
       </button>`;
+  // Stack v0.5.53: own classes (.chat-row-spotlight / .chat-row-menu),
+  // NOT the bubble sheet's .group-action-sheet-spotlight /
+  // .group-action-menu — refreshHeldSpotlight() queries those globally
+  // at the end of every render() and hid this menu in the same render
+  // that opened it (0.5.52 phone video: blur only, no menu). CSS rules
+  // are shared, so the look is identical.
+  const animateClass = chatRowMenuAnimateIn ? " animate-in" : "";
   return `
-    <div class="group-action-sheet-overlay animate-in" id="chat-row-menu-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("会话操作")}">
-      <div class="group-action-sheet-spotlight animate-in" style="left:${menu.rect.left}px;top:${menu.rect.top}px;width:${menu.rect.width}px;height:${menu.rect.height}px;" aria-hidden="true">${menu.cloneHtml}</div>
+    <div class="group-action-sheet-overlay chat-row-menu-overlay${animateClass}" id="chat-row-menu-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("会话操作")}">
+      <div class="chat-row-spotlight${animateClass}" style="left:${menu.rect.left}px;top:${menu.rect.top}px;width:${menu.rect.width}px;height:${menu.rect.height}px;" aria-hidden="true">${menu.cloneHtml}</div>
     </div>
-    <div class="group-action-menu animate-in" role="menu" style="top:${placement.top}px;left:${placement.left}px;">
+    <div class="chat-row-menu${animateClass}" role="menu" style="top:${placement.top}px;left:${placement.left}px;">
       <div class="group-action-sheet-title">${escapeHtml(menu.title)}</div>
       ${item("pin", ICON_PIN, pinned ? t("取消置顶") : t("置顶会话"))}
       ${item("mute", ICON_MUTE, muted ? t("取消静音") : t("静音"))}
@@ -4012,8 +4057,11 @@ function bindChatRowMenuOnce(): void {
       id,
       title,
       rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
-      cloneHtml: clone.outerHTML,
+      // Strip ids so the clone never duplicates an id in the live DOM
+      // (same as spotlightHtmlForRow for the bubble sheet).
+      cloneHtml: clone.outerHTML.replace(/\sid="[^"]*"/g, "").replace(/\sid='[^']*'/g, ""),
     };
+    chatRowMenuAnimateIn = true;
     chatRowMenuSuppressClickUntil = Date.now() + 700;
     if (navigator.vibrate) navigator.vibrate(10);
     rerenderPreservingScroll();
@@ -13013,7 +13061,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
                dist by Vite like /logos/*.png) — NOT the generic-person
                SVG. Only this call site changes; the desktop brand rail
                still uses renderAppLogoSvg("wx-rail-brand-img"). */
-            `<img class="me-profile-logo" src="/stack-chibi-transparent.png" alt="Stack" />`}
+            `<img class="me-profile-logo" src="/stack-splash-wave.png" alt="Stack" />`}
           <div class="me-profile-meta">
             <div class="me-profile-name">Stack</div>
             <div class="me-profile-sub">${tHtml("{0} 个账号 · {1} 个群聊 · {2} 个 API/CLI", state.accounts.length, state.groupChats.length, extCount)}</div>
@@ -17403,6 +17451,7 @@ function render(): void {
   // re-renders do not replay the animation.
   heldMenuAnimateIn = false;
   directMenuAnimateIn = false;
+  chatRowMenuAnimateIn = false;
   // Stack v0.5.46 (motion): entrance flags consumed by this render.
   surfaceAnimateInKeys.clear();
   if (
