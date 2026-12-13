@@ -1,24 +1,26 @@
 import { english } from "./locales/en";
 import { indonesian } from "./locales/id";
+import { chinese } from "./locales/zh";
 
-export type AppLanguage = "en" | "id";
+export type AppLanguage = "en" | "id" | "zh";
 
 const LANGUAGE_STORAGE_KEY = "maam_language";
-const LANGUAGE_MIGRATION_KEY = "maam_language_migrated_v1";
 
-// Per-language translation maps. Stack v0.5.60: the Chinese UI option
-// was removed (the user cannot read it); only English/Indonesian remain.
+// Per-language translation maps. Stack v0.5.63: Chinese restored for
+// international users (explicit request); EN/ID never show Chinese.
 const translations: Readonly<
   Record<AppLanguage, Readonly<Record<string, string>>>
 > = {
   en: english,
   id: indonesian,
+  zh: chinese,
 };
 
 function detectFreshLanguage(): AppLanguage {
   try {
     const nav = (navigator.language || "").toLowerCase();
     if (nav.startsWith("id")) return "id";
+    if (nav.startsWith("zh")) return "zh";
   } catch {
     // ignore — fall through to English
   }
@@ -28,14 +30,8 @@ function detectFreshLanguage(): AppLanguage {
 function loadLanguage(): AppLanguage {
   try {
     const saved = localStorage.getItem(LANGUAGE_STORAGE_KEY);
-    if (saved && saved.startsWith("zh")) {
-      // Stack v0.5.60: Chinese option removed — a stored zh value
-      // falls back to English (and is overwritten so it stays gone).
-      localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
-      localStorage.setItem(LANGUAGE_MIGRATION_KEY, "1");
-      return "en";
-    }
-    if (saved === "en" || saved === "id") return saved;
+    if (saved === "en" || saved === "id" || saved === "zh") return saved;
+    if (saved && saved.startsWith("zh")) return "zh";
   } catch {
   }
   return detectFreshLanguage();

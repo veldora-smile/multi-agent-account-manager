@@ -2055,6 +2055,22 @@ async fn test_external_agent(
     .await
 }
 
+
+#[tauri::command]
+async fn list_external_models(
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  id: Option<String>,
+  base_url: String,
+  api_key: String,
+  clear_api_key: bool,
+) -> Result<Vec<String>, String> {
+  if webview.label() != "manager" {
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
+  }
+  mgr.list_external_models(id, base_url, api_key, clear_api_key).await
+}
+
 #[tauri::command]
 async fn delete_external_agent(
   mgr: State<'_, Arc<SessionManager>>,
@@ -3136,6 +3152,7 @@ pub fn run() {
       upsert_external_agent,
       delete_external_agent,
       test_external_agent,
+      list_external_models,
       update_group_workflow,
       stop_ngobrol_round,
       set_group_muted,

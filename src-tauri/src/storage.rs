@@ -1553,6 +1553,7 @@ pub(crate) fn migrate_builtin_prompt_templates(
   let known_current: Vec<PromptTemplate> = default_prompt_templates_for("en")
     .into_iter()
     .chain(default_prompt_templates_for("id"))
+    .chain(default_prompt_templates_for("zh"))
     .collect();
   templates
     .into_iter()
@@ -1583,6 +1584,26 @@ pub fn default_prompt_templates() -> Vec<PromptTemplate> {
 /// targets the app language (Indonesian for "id") — the old default translated
 /// to Simplified Chinese, which this user cannot read (Stack v0.5.8).
 pub fn default_prompt_templates_for(lang: &str) -> Vec<PromptTemplate> {
+  if lang == "zh" {
+    // Stack v0.5.63: zh built-in templates restored.
+    let mk = |id: &str, shortcut: &str, title: &str, content: &str| PromptTemplate {
+      id: id.to_string(),
+      shortcut: shortcut.to_string(),
+      title: title.to_string(),
+      content: content.to_string(),
+    };
+    return vec![
+      mk("builtin-sum", "sum", "总结核心要点", "请用条理清晰的分点方式总结以上内容的核心结论、关键数据与待办事项：\n"),
+      mk("builtin-tr", "tr", "翻译为中文", "请将以下内容自然准确地翻译为简体中文（如原文已是中文则译为地道英文），保留专业术语：\n"),
+      mk("builtin-code", "code", "代码审查与优化", "请审查以下代码或报错信息，指出潜在 bug、性能隐患并给出直接可运行的修改方案：\n"),
+      mk("builtin-polish", "polish", "润色与精简表达", "请在不改变原意的前提下润色以下文案，使表达更简洁、专业且重点突出：\n"),
+      mk("builtin-audit", "audit", "全面审计", "请全面审计以下内容：找出问题、用来源证据证明、按风险排序，并给出修复建议。不要无证据猜测：\n"),
+      mk("builtin-bug", "bug", "查找 bug 原因", "请根据现有证据（日志、代码或确切症状）查找以下 bug 的原因。区分已证实与未证实，并给出最小的安全修复：\n"),
+      mk("builtin-plan", "plan", "制定计划", "请为以下事项制定分步计划：工作顺序、每步风险，以及开始前需要决定的事项：\n"),
+      mk("builtin-compare", "compare", "比较选项", "请比较以下选项：优点、缺点、风险，以及附理由的最终建议：\n"),
+      mk("builtin-check", "check", "复查回答", "请复查以上回答或工作：找出错误、未证实之处与遗漏。如有错误请直接纠正：\n"),
+    ];
+  }
   if lang == "id" {
     return vec![
       PromptTemplate {
@@ -2291,9 +2312,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       .and_then(|v| v.as_str())
       .filter(|s| matches!(*s, "id" | "en" | "zh-CN" | "zh" | "zh-TW" | "zh-HK"))
     {
-      // Stack v0.5.60: Chinese UI option removed — a stored zh value
-      // falls back to English.
-      settings.app_language = if lang == "id" { "id" } else { "en" }.to_string();
+      // Stack v0.5.63: zh restored; keep the stored choice.
+      settings.app_language = match lang {
+        "id" => "id",
+        "zh" | "zh-CN" | "zh-TW" | "zh-HK" => "zh",
+        _ => "en",
+      }
+      .to_string();
     }
     if let Some(seeded) = settings_obj
       .get("promptShortcutsV2Seeded")

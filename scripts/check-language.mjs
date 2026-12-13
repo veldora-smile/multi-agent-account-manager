@@ -1,6 +1,7 @@
-// Stack v0.5.60 language guard (audit tahap 1).
-// Fails when: EN/ID locale key parity breaks, a display value contains
-// Chinese, placeholders differ, a literal t()/tHtml() key is missing
+// Stack v0.5.63 language guard.
+// Fails when: EN/ID/ZH locale key parity breaks, an EN/ID display
+// value contains Chinese (zh may), placeholders differ, a literal
+// t()/tHtml() key is missing
 // from the locale maps, or a literal tr()/tr_fmt()/tr_static() key is
 // missing from the Rust ui_strings table (which would show the raw
 // key — often Chinese — in the UI).
@@ -30,8 +31,11 @@ function parseLocale(file) {
 
 const en = parseLocale("src/locales/en.ts");
 const id = parseLocale("src/locales/id.ts");
+const zh = parseLocale("src/locales/zh.ts");
 for (const key of en.keys()) if (!id.has(key)) fail(`id.ts missing key ${JSON.stringify(key)}`);
 for (const key of id.keys()) if (!en.has(key)) fail(`en.ts missing key ${JSON.stringify(key)}`);
+for (const key of en.keys()) if (!zh.has(key)) fail(`zh.ts missing key ${JSON.stringify(key)}`);
+for (const key of zh.keys()) if (!en.has(key)) fail(`en.ts missing zh key ${JSON.stringify(key)}`);
 const placeholders = (s) => [...s.matchAll(/\{(\d+)\}/g)].map((m) => m[1]).sort().join(",");
 for (const [key, value] of en) {
   if (CJK.test(value)) fail(`en.ts value contains Chinese: ${JSON.stringify(key)} -> ${JSON.stringify(value)}`);
@@ -43,6 +47,12 @@ for (const [key, value] of id) {
   if (CJK.test(value)) fail(`id.ts value contains Chinese: ${JSON.stringify(key)} -> ${JSON.stringify(value)}`);
   if (!value) fail(`id.ts empty value: ${JSON.stringify(key)}`);
 }
+// zh: Chinese allowed; values must exist and placeholders must match.
+for (const [key, value] of zh) {
+  if (!value) fail(`zh.ts empty value: ${JSON.stringify(key)}`);
+  if (placeholders(value) !== placeholders(en.get(key) ?? ""))
+    fail(`placeholder mismatch EN/ZH: ${JSON.stringify(key)}`);
+}
 
 // Literal t()/tHtml() keys in the frontend must exist in both maps.
 const mainTs = readFileSync(join(root, "src/main.ts"), "utf8");
@@ -51,7 +61,7 @@ for (const m of mainTs.matchAll(/\bt(?:Html)?\(\s*("(?:[^"\\]|\\.)*")/g)) {
   tKeys.add(JSON.parse(m[1]));
 }
 for (const key of tKeys) {
-  if (!en.has(key) || !id.has(key)) fail(`main.ts t() key missing from locales: ${JSON.stringify(key)}`);
+  if (!en.has(key) || !id.has(key) || !zh.has(key)) fail(`main.ts t() key missing from locales: ${JSON.stringify(key)}`);
 }
 
 // Rust table: keys + EN/ID columns.
@@ -78,6 +88,6 @@ for (const file of readdirSync(rustDir).filter((f) => f.endsWith(".rs"))) {
 }
 
 console.log(
-  `language guard: en=${en.size} id=${id.size} t-keys=${tKeys.size} table=${tableKeys.size} tr-calls=${trCalls} failures=${failures}`
+  `language guard: en=${en.size} id=${id.size} zh=${zh.size} t-keys=${tKeys.size} table=${tableKeys.size} tr-calls=${trCalls} failures=${failures}`
 );
 process.exit(failures ? 1 : 0);

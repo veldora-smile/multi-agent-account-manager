@@ -15237,3 +15237,57 @@ button.direct-msg-quote {
   gap: 6px;
   align-items: flex-start;
 }
+
+/* ===== Stack v0.5.63 ===== */
+/* Model picker */
+.ext-model-row { display: flex; gap: 8px; align-items: stretch; }
+.ext-model-row .modal-input { flex: 1; min-width: 0; }
+.ext-model-row .btn { flex-shrink: 0; min-height: 40px; white-space: nowrap; }
+.ext-model-picker { display: flex; flex-direction: column; gap: 6px; margin-top: 8px; }
+.ext-model-list {
+  display: flex; flex-direction: column; gap: 2px;
+  max-height: 220px; overflow-y: auto; overscroll-behavior: contain;
+  border: 1px solid var(--border); border-radius: 14px; padding: 6px;
+}
+.ext-model-item {
+  text-align: left; padding: 10px 12px; border: none; border-radius: 10px;
+  background: transparent; color: var(--text-main); font-size: 13.5px;
+  cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ext-model-item:hover, .ext-model-item:active { background: var(--stage-bg); }
+.ext-model-item.selected { background: var(--primary-soft); font-weight: 650; }
+.ext-model-error {
+  margin-top: 8px; padding: 9px 11px; border-radius: 12px;
+  background: var(--stage-bg); color: var(--text-sub);
+  font-size: 12.5px; line-height: 1.45; overflow-wrap: anywhere;
+}
+/* Fix tombol numpuk: footer modal Anggota API/CLI tidak lagi sticky
+   menutupi Tes koneksi/Batal edit — in-flow di akhir form, semua
+   tombol terjangkau scroll, nol tumpang tindih. */
+.ext-modal-footer {
+  position: static;
+  padding: 12px 0 0;
+  background: transparent;
+}
+.ext-agents-modal-card { scroll-padding-bottom: 24px; }
+.inline-modal { scroll-padding-bottom: 24px; }
+.ext-form-actions .btn { flex: 1 1 auto; justify-content: center; }
+/* Komunitas Telegram satu QR, pill bersih */
+.community-qr-stage { flex-direction: column; gap: 8px; }
+.community-qr-frame-single { border-radius: 24px; padding: 14px; }
+.community-qr-frame-single .community-qr-img { width: 208px; height: 208px; }
+.community-telegram-handle { font-weight: 750; font-size: 15px; color: var(--text-main); }
+.community-actions { display: flex; gap: 8px; flex-wrap: wrap; justify-content: center; }
+.community-actions .btn { min-height: 44px; border-radius: 999px; padding: 0 20px; }
+.community-footer { flex-wrap: wrap; justify-content: center; }
+.community-footer .btn { border-radius: 999px; min-height: 40px; }
+/* Kerapian teks layar utama: sub-label tidak mendorong layout */
+.me-cell-main { min-width: 0; }
+.me-cell-label, .me-cell-sub {
+  display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.wx-mob-header-title, .group-settings-head-sub {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+/* Placeholder composer satu baris */
+.group-chat-input::placeholder { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

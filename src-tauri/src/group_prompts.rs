@@ -692,7 +692,7 @@ pub fn is_subtask_turn_prompt(raw: &str) -> bool {
 pub fn for_language(lang: &str) -> &'static GroupPromptStrings {
   match lang {
     "id" => &ID,
-    "en" => &EN,
+    "zh" | "zh-CN" | "zh-TW" | "zh-HK" => &ZH,
     _ => &EN,
   }
 }

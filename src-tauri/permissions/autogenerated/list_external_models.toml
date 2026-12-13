@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-list-external-models"
+description = "Enables the list_external_models command without any pre-configured scope."
+commands.allow = ["list_external_models"]
+
+[[permission]]
+identifier = "deny-list-external-models"
+description = "Denies the list_external_models command without any pre-configured scope."
+commands.deny = ["list_external_models"]

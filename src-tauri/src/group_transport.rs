@@ -1130,6 +1130,84 @@ pub fn build_models_endpoint(base_url: &str) -> String {
   format!("{base}/models")
 }
 
+
+/// Stack v0.5.63: parse an OpenAI-compatible GET /models body into a
+/// sorted, de-duplicated model-id list. Accepts {data:[{id}]},
+/// {models:[{id}|"name"]} and a bare array. Pure — unit-tested with
+/// mock bodies (no network, no API key in any log).
+pub fn parse_model_ids(raw: &str) -> Vec<String> {
+  let Ok(v) = serde_json::from_str::<Value>(raw) else {
+    return Vec::new();
+  };
+  let items: Vec<Value> = if let Some(arr) = v.as_array() {
+    arr.clone()
+  } else if let Some(arr) = v.get("data").and_then(|d| d.as_array()) {
+    arr.clone()
+  } else if let Some(arr) = v.get("models").and_then(|d| d.as_array()) {
+    arr.clone()
+  } else {
+    Vec::new()
+  };
+  let mut ids: Vec<String> = items
+    .iter()
+    .filter_map(|m| {
+      m.as_str()
+        .map(|s| s.to_string())
+        .or_else(|| m.get("id").and_then(|i| i.as_str()).map(|s| s.to_string()))
+        .or_else(|| m.get("name").and_then(|i| i.as_str()).map(|s| s.to_string()))
+    })
+    .map(|s| s.trim().chars().take(120).collect::<String>())
+    .filter(|s| !s.is_empty())
+    .collect();
+  ids.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+  ids.dedup();
+  ids.truncate(500);
+  ids
+}
+
+/// Stack v0.5.63: ONE GET /models for the model picker. Honest
+/// errors only — the caller keeps manual typing either way. The API
+/// key goes in the Authorization header and is never logged.
+pub async fn fetch_model_list(base_url: &str, api_key: &str) -> Result<Vec<String>, String> {
+  let endpoint = build_models_endpoint(base_url);
+  let client = crate::platform::new_reqwest_client_builder()
+    .connect_timeout(Duration::from_secs(10))
+    .timeout(Duration::from_secs(15))
+    .build()
+    .map_err(|_| crate::ui_strings::tr("获取模型列表失败 — 请手动填写模型名"))?;
+  let mut req = client.get(&endpoint);
+  if !api_key.trim().is_empty() {
+    req = req.bearer_auth(api_key.trim());
+  }
+  let resp = req.send().await.map_err(|_| {
+    format!(
+      "{} — {}",
+      crate::ui_strings::tr("无法连接服务商 (网络) — 请检查连接后重试"),
+      crate::ui_strings::tr("获取模型列表失败 — 请手动填写模型名")
+    )
+  })?;
+  let status = resp.status().as_u16();
+  let raw = resp.text().await.unwrap_or_default();
+  if !(200..300).contains(&status) {
+    let main = api_error_message(status, 0);
+    let det = provider_error_detail(&raw);
+    let detail = if det.is_empty() {
+      main
+    } else {
+      format!("{main} — {}", det.chars().take(160).collect::<String>())
+    };
+    return Err(format!(
+      "{detail} · {}",
+      crate::ui_strings::tr("获取模型列表失败 — 请手动填写模型名")
+    ));
+  }
+  let ids = parse_model_ids(&raw);
+  if ids.is_empty() {
+    return Err(crate::ui_strings::tr("服务商没有返回模型列表 — 请手动填写模型名"));
+  }
+  Ok(ids)
+}
+
 /// Stack v0.5.43 (B5): ONE GET /models request, short timeout, no
 /// retry. Passing /models proves the key + endpoint, NOT that the
 /// model can chat — the detail label says so honestly.
@@ -1541,7 +1619,8 @@ where
 mod tests {
   use super::{
     api_429_retry_delay, build_cli_args_and_stdin, build_openai_endpoint,
-    extract_openai_sse_delta, normalize_external_agent_input, parse_retry_after_secs,
+    extract_openai_sse_delta, normalize_external_agent_input, parse_model_ids,
+    parse_retry_after_secs,
     Duration,
   };
   use crate::storage::ExternalAgentKind;
@@ -1568,6 +1647,25 @@ mod tests {
       .filter_map(|line| extract_openai_sse_delta(line))
       .collect();
     assert_eq!(combined, "Valkey-9921");
+  }
+
+  #[test]
+  fn parse_model_ids_mock_bodies() {
+    // Stack v0.5.63 model picker mock: OpenAI shape, dedup + sort.
+    assert_eq!(
+      parse_model_ids(
+        r#"{"data":[{"id":"deepseek-v4.1-flash-1017"},{"id":"gpt-4o"},{"id":"gpt-4o"},{"id":""}]}"#
+      ),
+      vec!["deepseek-v4.1-flash-1017".to_string(), "gpt-4o".to_string()]
+    );
+    assert_eq!(
+      parse_model_ids(r#"{"models":[{"name":"qwen2.5:14b"},"llama3"]}"#),
+      vec!["llama3".to_string(), "qwen2.5:14b".to_string()]
+    );
+    // Honest failure shapes: empty list, caller shows manual-typing hint.
+    assert!(parse_model_ids(r#"{"data":[]}"#).is_empty());
+    assert!(parse_model_ids("not json").is_empty());
+    assert!(parse_model_ids(r#"{"error":{"message":"nope"}}"#).is_empty());
   }
 
   #[test]

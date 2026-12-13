@@ -9,14 +9,14 @@ use std::sync::RwLock;
 
 static LANG: RwLock<&'static str> = RwLock::new("en");
 
-/// Set the active UI language ("id" | "en"). Called from
+/// Set the active UI language ("id" | "en" | "zh"). Called from
 /// `set_app_language` whenever the frontend syncs the language.
-/// Stack v0.5.60: the Chinese UI option was removed (the user cannot
-/// read it); a stored "zh*" value falls back to English, never to
-/// Chinese display text.
+/// Stack v0.5.63: the Chinese option is back for international users
+/// (explicit user request); EN/ID still never show Chinese.
 pub fn set_lang(lang: &str) {
     let normalized = match lang {
         "id" | "id-ID" | "in" => "id",
+        "zh" | "zh-CN" | "zh-TW" | "zh-HK" => "zh",
         _ => "en",
     };
     if let Ok(mut l) = LANG.write() {
@@ -38,6 +38,9 @@ pub fn tr(zh: &str) -> String {
 pub fn tr_static<'a>(zh: &'a str) -> &'a str {
     let entry = TABLE.iter().find(|(z, _, _)| *z == zh);
     match (lang(), entry) {
+        // Stack v0.5.63: zh shows the Chinese key itself (the table
+        // keys ARE the Chinese source strings).
+        ("zh", _) => zh,
         (_, None) => zh,
         ("id", Some((_, en, id))) => {
             if id.is_empty() {
@@ -582,6 +585,8 @@ static TABLE: &[(&str, &str, &str)] = &[
     ("连接正常：模型已在服务商列表中（未验证能否对话）", "Connected: the model is listed by the provider (chat not verified)", "Terhubung: model terdaftar di provider (belum membuktikan bisa chat)"),
     ("已连接，但模型不在服务商列表中 — 请检查模型名", "Connected, but the model is not in the provider list — check the model name", "Terhubung, tapi model tidak ada di daftar provider — cek nama model"),
     ("服务商不支持模型列表接口，无法判定 — 保存后发一条消息验证", "Provider does not support the model-list endpoint; inconclusive — save and send a message to verify", "Provider tidak mendukung endpoint daftar model; belum bisa dipastikan — simpan lalu kirim pesan untuk membuktikan"),
+    ("服务商没有返回模型列表 — 请手动填写模型名", "The provider returned no model list — type the model name manually", "Provider tidak mengembalikan daftar model — ketik nama model manual"),
+    ("获取模型列表失败 — 请手动填写模型名", "Could not fetch the model list — type the model name manually", "Gagal mengambil daftar model — ketik nama model manual"),
     ("本地 CLI 仅桌面端可测试", "Local CLI can only be tested on desktop", "CLI lokal hanya bisa dites di desktop"),
     ("本地 CLI 成员仅桌面端可用，请在电脑上使用", "Local CLI members only run on desktop — use this member on a computer", "Anggota CLI lokal hanya jalan di desktop — pakai anggota ini di komputer"),
     ("找不到 CLI 程序「{}」", "CLI program \"{}\" not found", "Program CLI \"{}\" tidak ditemukan"),
@@ -874,9 +879,9 @@ mod tests {
   }
 
   #[test]
-  fn zh_language_falls_back_to_english_never_chinese() {
+  fn zh_language_shows_chinese_en_id_never_do() {
     set_lang("zh-CN");
-    assert_eq!(tr("未找到对应的账号"), "Account not found");
+    assert_eq!(tr("未找到对应的账号"), "未找到对应的账号");
     set_lang("id");
     assert_eq!(tr("未找到对应的账号"), "Akun tidak ditemukan");
     assert_eq!(tr("我"), "Saya");

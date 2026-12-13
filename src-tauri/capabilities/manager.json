@@ -153,6 +153,7 @@
     "allow-finish-upload",
     "allow-cancel-upload",
     "allow-rename-direct-chat-topic",
-    "allow-test-external-agent"
+    "allow-test-external-agent",
+    "allow-list-external-models"
   ]
 }

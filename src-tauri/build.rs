@@ -88,6 +88,7 @@ const APP_COMMANDS: &[&str] = &[
   "upsert_external_agent",
   "delete_external_agent",
   "test_external_agent",
+  "list_external_models",
   "update_group_workflow",
   "stop_ngobrol_round",
   "reset_group_thread_binding",

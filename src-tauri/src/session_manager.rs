@@ -19533,11 +19533,11 @@ impl SessionManager {
   /// Persist the active app language (synced from the frontend). Group-turn
   /// prompt templates follow this language (see `group_prompts`).
   pub async fn set_app_language(&self, language: &str) -> Result<(), String> {
-    // Stack v0.5.60: Chinese UI option removed — a stored/legacy zh
-    // value falls back to English instead of erroring.
+    // Stack v0.5.63: zh option restored for international users.
     let normalized = match language {
       "id" => "id".to_string(),
-      "en" | "zh" | "zh-CN" | "zh-TW" | "zh-HK" => "en".to_string(),
+      "zh" | "zh-CN" | "zh-TW" | "zh-HK" => "zh".to_string(),
+      "en" => "en".to_string(),
       _ => return Err(crate::ui_strings::tr("Unsupported app language")),
     };
     // Stack v0.5.8: keep the Rust-side UI strings in sync (notifications,
@@ -25861,6 +25861,47 @@ impl SessionManager {
         .await;
     }
     Ok(result)
+  }
+
+
+  /// Stack v0.5.63: model picker — GET /models with the form's Base
+  /// URL + key (saved key when the form key is empty, same rule as
+  /// test_external_agent). Read-only; nothing is persisted.
+  pub async fn list_external_models(
+    &self,
+    id: Option<String>,
+    base_url: String,
+    api_key: String,
+    clear_api_key: bool,
+  ) -> Result<Vec<String>, String> {
+    let url = base_url.trim().to_string();
+    if url.is_empty() {
+      return Err(crate::ui_strings::tr("API base URL cannot be empty"));
+    }
+    let parsed = url::Url::parse(&url)
+      .map_err(|_| crate::ui_strings::tr("API base URL cannot be empty"))?;
+    if parsed.scheme() != "https" && parsed.scheme() != "http" {
+      return Err(crate::ui_strings::tr("API base URL cannot be empty"));
+    }
+    let effective_api_key = if clear_api_key {
+      String::new()
+    } else if api_key.trim().is_empty() {
+      let locked = self.inner.lock().await;
+      id.as_deref()
+        .and_then(normalize_uuid)
+        .and_then(|norm_id| {
+          locked
+            .store
+            .external_agents
+            .iter()
+            .find(|e| e.id == norm_id)
+            .map(|e| e.api_key.clone())
+        })
+        .unwrap_or_default()
+    } else {
+      api_key.clone()
+    };
+    group_transport::fetch_model_list(&url, &effective_api_key).await
   }
 
   pub async fn update_group_workflow(

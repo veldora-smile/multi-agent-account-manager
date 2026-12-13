@@ -41,7 +41,6 @@ import type {
   AccountKey,
   AccountRecord,
   AiReplyNotificationPayload,
-  CommunityQrInfo,
   CueDirectChatRecord,
   CustomProviderRecord,
   DirectChatTopic,
@@ -60,7 +59,6 @@ import type {
   SyncDiffSummary,
   SyncPullPreviewResult,
   SyncServerActionResult,
-  InstallUpdateOutcome,
   LanSyncShareInfo,
   ManagerSnapshot,
   MediaPreviewResult,
@@ -77,8 +75,6 @@ import type {
   SyncImportSummary,
   TestExternalAgentResult,
   ThemeMode,
-  UpdateCheckResult,
-  UpdateProgressEvent,
   UpsertExternalAgentResult,
   WebDavPushResult,
   WebDavTestResult,
@@ -89,6 +85,11 @@ import type {
 // same source the Android build uses), so the Me footer can never go
 // stale like the hardcoded "v0.5.13" did.
 declare const __STACK_VERSION__: string;
+
+// Stack v0.5.63: one Telegram community/channel + original-project
+// credit. QQ/WeChat and the upstream update check are gone.
+const TELEGRAM_COMMUNITY_URL = "https://t.me/A_FROOGIES";
+const ORIGINAL_GITHUB_URL = "https://github.com/ldjx7/multi-agent-account-manager";
 
 type AccountDraft = {
   draft: string;
@@ -249,6 +250,12 @@ type ExtAgentFormState = {
   saving?: boolean;
   testBusy?: boolean;
   testResult?: TestExternalAgentResult | null;
+  // Stack v0.5.63: model picker (GET /models). Manual typing always
+  // works; the list is only a shortcut.
+  modelListBusy?: boolean;
+  modelList?: string[] | null;
+  modelListError?: string;
+  modelSearchDraft?: string;
   notice?: string;
   savedId?: string | null;
   confirmDeleteId?: string | null;
@@ -406,7 +413,7 @@ type ModalMode =
       error?: string;
     }
   | { kind: "update" }
-  | { kind: "community"; loading: boolean; data: CommunityQrInfo | null; error?: string }
+  | { kind: "community" }
   | { kind: "cue-auth"; providerId?: ProviderId; uuid: string }
   | {
       kind: "wizard";
@@ -3776,7 +3783,6 @@ function removeGroupStagedFile(gid: string, idx: number): void {
   render();
   restoreScrollPosition();
 }
-let lastRenderedUpdateStage: string | null = null;
 const copyingCookies = new Set<string>();
 let downloadToast: DownloadNoticeEvent | null = null;
 let downloadToastTimer: number | undefined;
@@ -3887,45 +3893,6 @@ function closeDownloadToastAnimated(): void {
     beginSurfaceClose("download-toast", () => {
       downloadToast = null;
     });
-  }
-}
-
-const updateState: {
-  checking: boolean;
-  installing: boolean;
-  result: UpdateCheckResult | null;
-  progress: UpdateProgressEvent | null;
-  error: string | null;
-  outcomeStatus: string | null;
-  outcomeMessage: string | null;
-  lastCheckedAt: number;
-  lastFailedAt: number;
-} = {
-  checking: false,
-  installing: false,
-  result: null,
-  progress: null,
-  error: null,
-  outcomeStatus: null,
-  outcomeMessage: null,
-  lastCheckedAt: 0,
-  lastFailedAt: 0,
-};
-
-const AUTO_UPDATE_CHECK_KEY = "maam.autoUpdateCheck";
-
-function isAutoUpdateCheckEnabled(): boolean {
-  try {
-    return localStorage.getItem(AUTO_UPDATE_CHECK_KEY) !== "0";
-  } catch {
-    return true;
-  }
-}
-
-function setAutoUpdateCheckEnabled(v: boolean): void {
-  try {
-    localStorage.setItem(AUTO_UPDATE_CHECK_KEY, v ? "1" : "0");
-  } catch {
   }
 }
 
@@ -4720,20 +4687,10 @@ function renderGroupAvatarGrid(
   return `<div class="wx-group-grid count-${members.length} ${sizeClass}">${cells}</div>`;
 }
 
-async function openCommunityModal(force = false): Promise<void> {
-  await setModal({ kind: "community", loading: true, data: null });
-  try {
-    const data = await invoke<CommunityQrInfo>("get_community_qr", { force });
-    if (modal.kind === "community") {
-      modal = { kind: "community", loading: false, data };
-      rerenderPreservingScroll();
-    }
-  } catch (err) {
-    if (modal.kind === "community") {
-      modal = { kind: "community", loading: false, data: null, error: String(err) };
-      rerenderPreservingScroll();
-    }
-  }
+async function openCommunityModal(): Promise<void> {
+  // Stack v0.5.63: static Telegram community page (bundled QR) —
+  // no network fetch, no QQ/WeChat.
+  await setModal({ kind: "community" });
 }
 
 function renderAppLogoSvg(className: string): string {
@@ -4783,12 +4740,11 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
           ${themeIcon(themeMode)}
           <span>${themeLabel(themeMode)}</span>
         </button>
-        <button id="check-update-btn" class="wx-rail-util-btn ${updateState.result?.hasUpdate ? "has-update" : ""}" title="${updateState.result?.hasUpdate ? t("发现新版本 v{0}（点击更新）", escapeHtml(updateState.result.latestVersion)) : t("检查更新")}" type="button">
+        <button id="check-update-btn" class="wx-rail-util-btn" title="${tHtml("About Stack")}" type="button">
           ${ICON_UPDATE}
-          <span>${updateState.result?.hasUpdate ? t("新版") : t("更新")}</span>
-          ${updateState.result?.hasUpdate ? `<span class="update-dot" aria-hidden="true"></span>` : ""}
+          <span>${tHtml("About Stack")}</span>
         </button>
-        <button id="community-btn" class="wx-rail-util-btn" title="${tHtml("加入 AI 交流群 · QQ 1134249277")}" type="button">
+        <button id="community-btn" class="wx-rail-util-btn" title="${tHtml("Telegram community")}" type="button">
           ${ICON_COMMUNITY}
           <span>${tHtml("交流群")}</span>
         </button>
@@ -8551,102 +8507,6 @@ function formatBytes(bytes: number): string {
   return idx === 0 ? `${Math.round(val)} B` : `${val.toFixed(1)} ${units[idx]}`;
 }
 
-function formatProgressSummary(evt: UpdateProgressEvent): string {
-  if (evt.stage === "verifying") return t("校验中");
-  if (evt.stage === "installing") return t("正在替换");
-  if (evt.stage === "ready") return t("完成");
-  if (evt.stage === "needs_permission") return t("待授权");
-  const pct = typeof evt.percent === "number" ? `${evt.percent}%` : "";
-  const transferred = evt.total
-    ? `${formatBytes(evt.downloaded)} / ${formatBytes(evt.total)}`
-    : evt.downloaded > 0
-      ? formatBytes(evt.downloaded)
-      : "";
-  if (pct && transferred) return `${pct} · ${transferred}`;
-  return pct || transferred;
-}
-
-async function runCheckForUpdates(silent: boolean): Promise<void> {
-  if (updateState.checking || updateState.installing) return;
-  updateState.checking = true;
-  if (!silent) {
-    updateState.error = null;
-    updateState.outcomeStatus = null;
-    updateState.outcomeMessage = null;
-    if (modal.kind === "update") {
-      rerenderPreservingScroll();
-    }
-  }
-  try {
-    const res = await invoke<UpdateCheckResult>("check_stack_update");
-    updateState.result = res;
-    updateState.error = null;
-    updateState.lastCheckedAt = Date.now();
-    updateState.lastFailedAt = 0;
-  } catch (err) {
-    updateState.lastFailedAt = Date.now();
-    if (!silent) {
-      updateState.error = String(err);
-    }
-  } finally {
-    updateState.checking = false;
-    if (!silent || updateState.result?.hasUpdate || modal.kind === "update") {
-      rerenderPreservingScroll();
-    }
-  }
-}
-
-async function maybeAutoCheckForUpdates(): Promise<void> {
-  if (!isAutoUpdateCheckEnabled()) return;
-  if (updateState.checking || updateState.installing) return;
-  const now = Date.now();
-  if (updateState.lastCheckedAt === 0) {
-    if (updateState.lastFailedAt === 0 || now - updateState.lastFailedAt >= 2 * 60 * 1000) {
-      await runCheckForUpdates(true);
-    }
-    return;
-  }
-  const interval = updateState.result?.hasUpdate ? 2 * 60 * 60 * 1000 : 30 * 60 * 1000;
-  if (now - updateState.lastCheckedAt >= interval) {
-    await runCheckForUpdates(true);
-  }
-}
-
-async function runDownloadAndInstall(): Promise<void> {
-  const res = updateState.result;
-  if (!res?.downloadUrl || updateState.checking || updateState.installing) return;
-  updateState.installing = true;
-  updateState.error = null;
-  updateState.outcomeStatus = null;
-  updateState.outcomeMessage = null;
-  lastRenderedUpdateStage = "downloading";
-  updateState.progress = {
-    stage: "downloading",
-    downloaded: 0,
-    total: res.size,
-    percent: 0,
-    message: t("正在准备下载..."),
-  };
-  rerenderPreservingScroll();
-  try {
-    const outcome = await invoke<InstallUpdateOutcome>("download_and_install_update", {
-      request: {
-        version: res.latestVersion,
-        downloadUrl: res.downloadUrl,
-        sha256: res.sha256,
-        filename: res.filename,
-      },
-    });
-    updateState.outcomeStatus = outcome.status;
-    updateState.outcomeMessage = outcome.message;
-  } catch (err) {
-    updateState.error = String(err);
-  } finally {
-    updateState.installing = false;
-    rerenderPreservingScroll();
-  }
-}
-
 async function setModal(next: ModalMode): Promise<void> {
   if (modal.kind === "sync" && next.kind !== "sync" && modal.lanShareInfo) {
     void invoke("stop_lan_sync_share").catch(() => {});
@@ -8928,117 +8788,21 @@ function currentProvider(state: ManagerSnapshot): ProviderInfo {
 }
 
 function renderUpdateModal(): string {
-  const res = updateState.result;
-  const curVer = res ? res.currentVersion : "...";
-  const hasUpdate = Boolean(res?.hasUpdate);
-  const title = hasUpdate
-    ? t("发现新版本 v{0}", escapeHtml(res!.latestVersion))
-    : t("检查更新");
-
-  const versionRow = res
-    ? `
-      <div class="update-version-row">
-        <span class="update-version-pill">${tHtml("当前 v{0}", escapeHtml(curVer))}</span>
-        ${
-          hasUpdate
-            ? `<span>→</span><span class="update-version-pill latest">${tHtml("最新 v{0}", escapeHtml(res.latestVersion))}</span>`
-            : ""
-        }
-        ${res.size ? `<span class="update-size-label">${escapeHtml(formatBytes(res.size))}</span>` : ""}
-      </div>
-    `
-    : `<div class="modal-desc">${tHtml("正在连接 Stack 更新服务检查版本信息...")}</div>`;
-
-  let bodyHtml = "";
-  if (updateState.checking && !res) {
-    bodyHtml = `
-      <div class="update-progress-wrap">
-        <div class="update-progress-track"><div class="update-progress-fill indeterminate"></div></div>
-      </div>
-    `;
-  } else if (res) {
-    if (hasUpdate) {
-      bodyHtml += res.releaseNotes.trim()
-        ? `<div class="update-notes">${escapeHtml(res.releaseNotes.trim())}</div>`
-        : `<div class="update-notes">${escapeHtml(t("包含稳定性改进与问题修复。"))}</div>`;
-      if (!res.downloadUrl && !res.releasePageUrl) {
-        bodyHtml += `<div class="modal-desc">${tHtml("当前发布尚未包含安装包，请稍后再试。")}</div>`;
-      }
-    } else if (res.feedUnreachable) {
-      bodyHtml += `<div class="modal-desc">${escapeHtml(t("没有更新信息，请检查网络后重试。"))}</div>`;
-    } else {
-      bodyHtml += `<div class="modal-desc">${escapeHtml(t("当前已是最新版本。"))}</div>`;
-    }
-  }
-
-  const prog = updateState.progress;
-  const showProgress =
-    prog &&
-    prog.stage !== "error" &&
-    (updateState.installing ||
-      updateState.outcomeStatus === "restarting" ||
-      prog.stage === "ready");
-  if (showProgress) {
-    lastRenderedUpdateStage = prog.stage;
-    const isIndeterminate = prog.percent === null;
-    const widthStyle = isIndeterminate ? "" : `style="transform:scaleX(${Math.max(0, Math.min(100, prog.percent!)) / 100})"`;
-    bodyHtml += `
-      <div class="update-progress-wrap">
-        <div class="update-progress-meta">
-          <span id="update-progress-text">${escapeHtml(prog.message)}</span>
-          <span id="update-progress-pct" class="update-progress-pct">${escapeHtml(formatProgressSummary(prog))}</span>
-        </div>
-        <div class="update-progress-track">
-          <div id="update-progress-bar" class="update-progress-fill ${isIndeterminate ? "indeterminate" : ""}" ${widthStyle}></div>
-        </div>
-      </div>
-    `;
-  }
-
-  if (updateState.outcomeMessage) {
-    bodyHtml += `<div class="update-outcome-box">${escapeHtml(updateState.outcomeMessage)}</div>`;
-  }
-  if (updateState.error) {
-    bodyHtml += `<div class="update-error-box">${escapeHtml(updateState.error)}</div>`;
-  }
-
-  const canInstall = hasUpdate && Boolean(res?.downloadUrl);
-  const disablePrimary =
-    updateState.checking ||
-    updateState.installing ||
-    updateState.outcomeStatus === "restarting";
-  const primaryBtn = canInstall
-    ? `<button id="update-install-btn" class="btn primary" type="button" ${disablePrimary ? "disabled" : ""}>${
-        updateState.installing
-          ? t("更新中...")
-          : updateState.outcomeStatus === "needs_permission"
-            ? t("已授权，继续安装")
-            : snapshot?.platform === "ios"
-              ? t("前往下载 IPA")
-              : t("立即下载并更新")
-      }</button>`
-    : `<button id="update-recheck-btn" class="btn primary" type="button" ${disablePrimary ? "disabled" : ""}>${
-        updateState.checking ? t("检查中...") : t("重新检查")
-      }</button>`;
-
-  const isDownloadPage = Boolean(res?.releasePageUrl) && /gofile\.io\/d\//i.test(res!.releasePageUrl);
-  const pageBtn = res?.releasePageUrl
-    ? `<button id="update-open-page-btn" class="btn" type="button">${tHtml(isDownloadPage ? "打开下载页" : "发布页")}</button>`
-    : "";
-
+  // Stack v0.5.63: upstream update check removed. This is now a
+  // plain About/version page pointing at the Telegram channel,
+  // where new versions are announced.
   return `
     <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
       <div class="modal-card">
-        <div class="modal-title">${title}</div>
-        ${versionRow}
-        ${bodyHtml}
+        <div class="modal-title">${tHtml("About Stack")}</div>
+        <div class="update-version-row">
+          <span class="update-version-pill">${tHtml("当前 v{0}", escapeHtml(__STACK_VERSION__))}</span>
+        </div>
+        <div class="modal-desc">${tHtml("New versions are announced on the Telegram channel.")}</div>
         <div class="modal-footer">
-          <button id="modal-cancel-btn" class="btn" type="button" ${updateState.installing ? "disabled" : ""}>${tHtml("关闭")}</button>
-          ${hasUpdate ? `<button id="update-remind-later-btn" class="btn" type="button">${tHtml("稍后提醒")}</button>` : ""}
-          ${hasUpdate ? `<button id="update-disable-auto-btn" class="btn" type="button">${tHtml("不再自动检查更新")}</button>` : ""}
-          <button id="update-community-btn" class="btn" type="button">${tHtml("交流群")}</button>
-          ${pageBtn}
-          ${primaryBtn}
+          <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
+          <button id="update-community-btn" class="btn" type="button">${tHtml("Telegram community")}</button>
+          <button id="about-open-telegram-btn" class="btn primary" type="button">${tHtml("Open Telegram channel")}</button>
         </div>
       </div>
     </div>
@@ -10521,47 +10285,24 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     return renderSharePickModal(state);
   }
   if (modal.kind === "community") {
-    const info = modal.data;
-    const qqQrSrc = info?.qrDataUrl || "/community-qr.jpg";
-    const wechatQrSrc = info?.wechatQrDataUrl || "/community-wechat-qr.jpg";
-    const groupNumber = info?.wechatId || "1134249277";
-    const telegramUrl = info?.telegramUrl || "https://t.me/+MvesIGdQFGxiODk9";
-    const qrBody = modal.loading
-      ? `<div class="community-qr-placeholder"><div class="community-spinner"></div><span>${tHtml("正在获取最新交流群二维码…")}</span></div>`
-      : `
-        <div class="community-qr-grid">
-          <div class="community-qr-item">
-            <div class="community-qr-label">${tHtml("QQ 交流群")}</div>
-            <div class="community-qr-frame"><img src="${escapeHtml(qqQrSrc)}" alt="${tHtml("QQ交流群二维码")}" class="community-qr-img" /></div>
-          </div>
-          <div class="community-qr-item">
-            <div class="community-qr-label">${tHtml("微信交流群")}</div>
-            <div class="community-qr-frame"><img src="${escapeHtml(wechatQrSrc)}" alt="${tHtml("微信交流群二维码")}" class="community-qr-img" /></div>
-          </div>
-        </div>
-      `;
-
+    // Stack v0.5.63: one Telegram QR (@A_FROOGIES, bundled image),
+    // open/copy buttons, original-project GitHub credit. Clean pill.
     return `
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card community-modal-card">
-          <div class="modal-title">${escapeHtml(t(info?.title || "加入「叠号」AI交流群"))}</div>
-          <div class="modal-desc">${escapeHtml(t(info?.subtitle || "问题反馈 · 许愿新 AI 平台适配 · 交流多账号玩法"))}</div>
-          <div class="community-qr-stage">${qrBody}</div>
-          <div class="community-tip-box">${escapeHtml(t(info?.groupTip || "可扫码加入 QQ 群（群号 1134249277）或微信群，也可直接加入 Telegram 群组。"))}</div>
-          <div class="community-wechat-row">
-            <span>${tHtml("QQ 群号：")}<code>${escapeHtml(groupNumber)}</code></span>
-            <button id="community-copy-wechat-btn" class="btn mini-test-btn" data-copy-wechat="${escapeHtml(groupNumber)}" type="button">${tHtml("复制群号")}</button>
+          <div class="modal-title">${tHtml("Telegram community")}</div>
+          <div class="modal-desc">${tHtml("Scan to join @A_FROOGIES on Telegram")}</div>
+          <div class="community-qr-stage">
+            <div class="community-qr-frame community-qr-frame-single"><img src="/community-telegram-qr.png" alt="${tHtml("Telegram community")}" class="community-qr-img" /></div>
+            <div class="community-telegram-handle">@A_FROOGIES</div>
           </div>
-          <div class="community-wechat-row">
-            <span>${tHtml("Telegram 群组：")}</span>
-            <button id="community-open-telegram-btn" class="btn mini-test-btn" data-telegram-url="${escapeHtml(telegramUrl)}" type="button">${tHtml("打开 Telegram 群")}</button>
-            <button id="community-copy-telegram-btn" class="btn mini-test-btn" data-copy-telegram="${escapeHtml(telegramUrl)}" type="button">${tHtml("复制链接")}</button>
+          <div class="community-actions">
+            <button id="community-open-telegram-btn" class="btn primary" data-telegram-url="${TELEGRAM_COMMUNITY_URL}" type="button">${tHtml("Open Telegram")}</button>
+            <button id="community-copy-telegram-btn" class="btn" data-copy-telegram="${TELEGRAM_COMMUNITY_URL}" type="button">${tHtml("复制链接")}</button>
           </div>
-          ${info?.updatedAt ? `<div class="modal-hint">${tHtml("更新时间：{0}", escapeHtml(info.updatedAt))}</div>` : ""}
-          <div class="modal-footer">
+          <div class="modal-footer community-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
-            <button id="community-open-github-btn" class="btn" data-github-url="${escapeHtml(info?.githubUrl || "https://github.com/ldjx7/multi-agent-account-manager/discussions")}" type="button">${tHtml("GitHub 讨论区")}</button>
-            <button id="community-refresh-btn" class="btn primary" type="button" ${modal.loading ? "disabled" : ""}>${modal.loading ? t("刷新中...") : t("刷新二维码")}</button>
+            <button id="community-open-github-btn" class="btn" data-github-url="${ORIGINAL_GITHUB_URL}" type="button">${tHtml("Original project on GitHub")}</button>
           </div>
         </div>
       </div>
@@ -10876,6 +10617,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <select id="modal-language-select" class="modal-input setting-select">
               <option value="en" lang="en" ${getLanguage() === "en" ? "selected" : ""}>English</option>
               <option value="id" lang="id" ${getLanguage() === "id" ? "selected" : ""}>Bahasa Indonesia</option>
+              <option value="zh" lang="zh" ${getLanguage() === "zh" ? "selected" : ""}>中文</option>
             </select>
           </label>
           <div class="notify-sound-panel">
@@ -13327,7 +13069,6 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
 }
 
 function renderMobileMeTab(state: ManagerSnapshot): string {
-  const hasUpdate = Boolean(updateState.result?.hasUpdate);
   const supportsPool = supportsAccountProxy(state.platform);
   const poolCount = (state.proxyPools ?? []).length;
   const extCount = (state.externalAgents ?? []).length;
@@ -13455,26 +13196,17 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
           <button id="check-update-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_UPDATE}</span>
             <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("检查更新")}</span>
+              <span class="me-cell-label">${tHtml("About Stack")}</span>
+              <span class="me-cell-sub">v${escapeHtml(__STACK_VERSION__)}</span>
             </span>
-            ${hasUpdate ? `<span class="me-update-badge">v${escapeHtml(updateState.result!.latestVersion)}</span>` : ""}
             <span class="me-cell-arrow">›</span>
           </button>
           <button id="community-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_COMMUNITY}</span>
             <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("AI 交流群")}</span>
-              <span class="me-cell-sub">${tHtml("QQ 群 1134249277 · 微信群 · Telegram 群")}</span>
+              <span class="me-cell-label">${tHtml("Telegram community")}</span>
+              <span class="me-cell-sub">@A_FROOGIES</span>
             </span>
-            <span class="me-cell-arrow">›</span>
-          </button>
-          <button id="toggle-auto-update-btn" class="me-cell" type="button">
-            <span class="me-cell-icon">${ICON_UPDATE}</span>
-            <span class="me-cell-main">
-              <span class="me-cell-label">${tHtml("自动检查更新")}</span>
-              <span class="me-cell-sub">${tHtml("启动与使用中定期检查新版本")}</span>
-            </span>
-            <span class="me-cell-val">${isAutoUpdateCheckEnabled() ? t("已开启") : t("已关闭")}</span>
             <span class="me-cell-arrow">›</span>
           </button>
         </div>
@@ -15571,6 +15303,31 @@ async function saveExtAgentForm(form: ExtAgentFormState): Promise<string | null>
   }
 }
 
+/** Stack v0.5.63: searchable model list under the Model field.
+ * Tap a row to fill the field; failure shows an honest message and
+ * manual typing keeps working. */
+function renderModelPicker(form: ExtAgentFormState, saving: boolean): string {
+  if (form.modelListError) {
+    return `<div class="ext-model-error" role="alert">${escapeHtml(form.modelListError)}</div>`;
+  }
+  const list = form.modelList;
+  if (!list) return "";
+  const q = (form.modelSearchDraft ?? "").trim().toLowerCase();
+  const shown = q ? list.filter((m) => m.toLowerCase().includes(q)) : list;
+  const rows = shown
+    .slice(0, 200)
+    .map(
+      (m) =>
+        `<button class="ext-model-item ${m === form.modelDraft.trim() ? "selected" : ""}" data-pick-model="${escapeHtml(m)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(m)}</button>`
+    )
+    .join("");
+  return `<div class="ext-model-picker">
+    <input id="ext-agent-model-search" class="modal-input" type="search" placeholder="${escapeHtml(t("Search models…"))}" value="${escapeHtml(form.modelSearchDraft ?? "")}" autocomplete="off" spellcheck="false" />
+    <div class="modal-hint">${escapeHtml(t("{0} models — tap one to use it", list.length))}</div>
+    <div class="ext-model-list">${rows || `<div class="modal-hint">${escapeHtml(t("No models match your search"))}</div>`}</div>
+  </div>`;
+}
+
 /** Stack v0.5.43 (B5/B7): the ONE labeled external-agent form, used by
  * the Configure modal and wizard step 2. Settings-form language
  * (field-label + modal-input), placeholders are examples only. The
@@ -15614,7 +15371,7 @@ function renderExtAgentForm(state: ManagerSnapshot, form: ExtAgentFormState): st
               </label>`
             : ""
         }
-        ${field(t("Model"), `<input id="ext-agent-model-input" class="modal-input" maxlength="120" placeholder="${escapeHtml(t("e.g. gpt-4o / deepseek-chat"))}" value="${escapeHtml(form.modelDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />`, "model")}
+        ${field(t("Model"), `<div class="ext-model-row"><input id="ext-agent-model-input" class="modal-input" maxlength="120" placeholder="${escapeHtml(t("e.g. gpt-4o / deepseek-chat"))}" value="${escapeHtml(form.modelDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} /><button id="ext-agent-fetch-models-btn" class="btn" type="button" ${saving || form.modelListBusy ? "disabled" : ""}>${form.modelListBusy ? escapeHtml(t("Fetching models…")) : escapeHtml(t("Fetch models"))}</button></div>${renderModelPicker(form, saving)}`, "model")}
       `
       : `
         ${field(t("Command"), `<input id="ext-agent-cmd-input" class="modal-input" maxlength="260" placeholder="${escapeHtml(t("e.g. claude / codex / gemini"))}" value="${escapeHtml(form.commandDraft)}" autocomplete="off" spellcheck="false" ${saving ? "disabled" : ""} />`, "command")}
@@ -17695,7 +17452,6 @@ function render(): void {
   const isGroupsView = viewMode === "groups";
   const anyGroupNeedsAuth = snapshot.groupChats.some(groupHasNeedsAuth);
   const unreadTotal = totalUnreadCount();
-  const hasAppUpdate = Boolean(updateState.result?.hasUpdate);
   const showMobileGroupStage =
     isMobile &&
     isGroupsView &&
@@ -17739,7 +17495,7 @@ function render(): void {
               <span class="mobile-nav-label">${tHtml("联系人")}</span>
             </button>
             <button class="mobile-nav-item ${mobileTab === "me" ? "active" : ""}" data-mobile-tab="me" type="button">
-              <span class="mobile-nav-icon">${ICON_ME}${hasAppUpdate ? `<span class="update-dot" aria-hidden="true"></span>` : ""}</span>
+              <span class="mobile-nav-icon">${ICON_ME}</span>
               <span class="mobile-nav-label">${tHtml("我")}</span>
             </button>
           </nav>
@@ -18261,19 +18017,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     rerenderPreservingScroll();
   });
 
-  document.querySelector("#update-remind-later-btn")?.addEventListener("click", async () => {
-    await setModal({ kind: "none" });
-  });
-
-  document.querySelector("#update-disable-auto-btn")?.addEventListener("click", async () => {
-    setAutoUpdateCheckEnabled(false);
-    await setModal({ kind: "none" });
-  });
-
-  document.querySelector("#toggle-auto-update-btn")?.addEventListener("click", () => {
-    setAutoUpdateCheckEnabled(!isAutoUpdateCheckEnabled());
-    rerenderPreservingScroll();
-  });
 
   document.querySelectorAll<HTMLElement>("[data-mobile-ext-chat-id]").forEach((row) => {
     row.addEventListener("click", async () => {
@@ -18663,23 +18406,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#community-btn")?.addEventListener("click", () => {
     if (modal.kind !== "none") return;
-    void openCommunityModal(false);
+    void openCommunityModal();
   });
 
   document.querySelector("#update-community-btn")?.addEventListener("click", () => {
-    void openCommunityModal(false);
-  });
-
-  document.querySelector("#community-refresh-btn")?.addEventListener("click", () => {
-    if (modal.kind === "community" && !modal.loading) {
-      void openCommunityModal(true);
-    }
-  });
-
-  document.querySelector("#community-copy-wechat-btn")?.addEventListener("click", (ev) => {
-    const btn = ev.currentTarget as HTMLButtonElement;
-    const wechatId = btn.dataset.copyWechat ?? "";
-    void copyTextWithFlash(wechatId, btn, t("已复制群号"));
+    void openCommunityModal();
   });
 
   document.querySelector("#community-copy-telegram-btn")?.addEventListener("click", (ev) => {
@@ -21836,7 +21567,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector<HTMLSelectElement>("#modal-language-select")?.addEventListener("change", (event) => {
     const value = (event.currentTarget as HTMLSelectElement).value;
-    if (value !== "en" && value !== "id") return;
+    if (value !== "en" && value !== "id" && value !== "zh") return;
     setLanguage(value);
     rerenderPreservingScroll();
     // Stack v0.5.60: after the backend re-translates untouched built-in
@@ -24262,16 +23993,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#check-update-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "none") return;
     await setModal({ kind: "update" });
-    const stale =
-      !updateState.result ||
-      (!updateState.result.hasUpdate && Date.now() - updateState.lastCheckedAt > 5 * 60 * 1000);
-    if (stale && !updateState.checking && !updateState.installing) {
-      await runCheckForUpdates(false);
-    }
   });
 
-  document.querySelector("#update-recheck-btn")?.addEventListener("click", async () => {
-    await runCheckForUpdates(false);
+  document.querySelector("#about-open-telegram-btn")?.addEventListener("click", async () => {
+    await invoke("open_external_url", { url: TELEGRAM_COMMUNITY_URL }).catch(() => {});
   });
 
   // Stack v0.5.13 (P0-2): in-app diagnostic log viewer (Me tab). The
@@ -24387,20 +24112,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     await resolveStoreLoadFailed("discard");
   });
 
-  document.querySelector("#update-install-btn")?.addEventListener("click", async () => {
-    await runDownloadAndInstall();
-  });
-
-  document.querySelector("#update-open-page-btn")?.addEventListener("click", async () => {
-    const pageUrl = updateState.result?.releasePageUrl;
-    if (!pageUrl) return;
-    try {
-      await invoke("open_external_url", { url: pageUrl });
-    } catch (err) {
-      updateState.error = String(err);
-      rerenderPreservingScroll();
-    }
-  });
 
   // --- Add-account wizard (Stack v0.5.4) ---
   document.querySelector("#share-pick-cancel-btn")?.addEventListener("click", async () => {
@@ -25947,6 +25658,74 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
+  // Stack v0.5.63: fetch the provider model list (Base URL + key from
+  // the form; saved key when empty). Failure is shown honestly and
+  // manual typing is untouched.
+  document.querySelector("#ext-agent-fetch-models-btn")?.addEventListener("click", async () => {
+    const form = currentExtForm();
+    if (!form || form.saving || form.modelListBusy) return;
+    if (!form.baseUrlDraft.trim()) {
+      form.modelList = null;
+      form.modelListError = t("Fill in the Base URL first, then fetch models.");
+      render();
+      return;
+    }
+    form.modelListBusy = true;
+    form.modelListError = undefined;
+    render();
+    try {
+      const models = await invoke<string[]>("list_external_models", {
+        id: form.editingId,
+        baseUrl: form.baseUrlDraft.trim(),
+        apiKey: form.apiKeyDraft,
+        clearApiKey: form.clearKeyDraft,
+      });
+      form.modelList = models;
+      form.modelSearchDraft = "";
+    } catch (err) {
+      form.modelList = null;
+      form.modelListError = String(err);
+    } finally {
+      form.modelListBusy = false;
+      render();
+    }
+  });
+  document
+    .querySelector<HTMLInputElement>("#ext-agent-model-search")
+    ?.addEventListener("input", (ev) => {
+      const form = currentExtForm();
+      if (!form) return;
+      form.modelSearchDraft = (ev.currentTarget as HTMLInputElement).value;
+      // Re-render only the list rows so the search input keeps focus.
+      const listEl = document.querySelector(".ext-model-list");
+      const list = form.modelList ?? [];
+      const q = form.modelSearchDraft.trim().toLowerCase();
+      const shown = (q ? list.filter((m) => m.toLowerCase().includes(q)) : list).slice(0, 200);
+      if (listEl) {
+        listEl.innerHTML =
+          shown
+            .map(
+              (m) =>
+                `<button class="ext-model-item ${m === form.modelDraft.trim() ? "selected" : ""}" data-pick-model="${escapeHtml(m)}" type="button">${escapeHtml(m)}</button>`
+            )
+            .join("") ||
+          `<div class="modal-hint">${escapeHtml(t("No models match your search"))}</div>`;
+        bindModelPickButtons();
+      }
+    });
+  const bindModelPickButtons = () => {
+    document.querySelectorAll<HTMLElement>("[data-pick-model]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const form = currentExtForm();
+        if (!form || form.saving) return;
+        form.modelDraft = btn.dataset.pickModel ?? "";
+        if (form.fieldErrors) delete form.fieldErrors.model;
+        render();
+      });
+    });
+  };
+  bindModelPickButtons();
+
   document.querySelector("#ext-agent-save-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "external-agents" || modal.saving) return;
     const form = modal;
@@ -26105,7 +25884,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document.querySelector("#modal-cancel-btn")?.addEventListener("click", async () => {
-    if (modal.kind === "update" && updateState.installing) return;
     if (
       modal.kind === "sync" &&
       (modal.lanShareBusy ||
@@ -27186,33 +26964,6 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  await listen<UpdateProgressEvent>("update-progress", (event) => {
-    const evt = event.payload;
-    updateState.progress = evt;
-    if (evt.stage === "error") {
-      updateState.error = evt.message;
-    }
-    if (modal.kind !== "update") {
-      return;
-    }
-    const barEl = document.querySelector<HTMLElement>("#update-progress-bar");
-    const textEl = document.querySelector<HTMLElement>("#update-progress-text");
-    const pctEl = document.querySelector<HTMLElement>("#update-progress-pct");
-    if (barEl && textEl && pctEl && lastRenderedUpdateStage === evt.stage && evt.stage !== "error") {
-      textEl.textContent = evt.message;
-      pctEl.textContent = formatProgressSummary(evt);
-      if (evt.percent === null) {
-        barEl.classList.add("indeterminate");
-        barEl.style.transform = "";
-      } else {
-        barEl.classList.remove("indeterminate");
-        barEl.style.transform = `scaleX(${Math.max(0, Math.min(100, evt.percent)) / 100})`;
-      }
-      return;
-    }
-    lastRenderedUpdateStage = evt.stage;
-    rerenderPreservingScroll();
-  });
 
   document.addEventListener("click", (ev) => {
     const target = ev.target as HTMLElement | null;
@@ -27282,9 +27033,7 @@ async function bootstrap(): Promise<void> {
         const busy =
           (modal as { saving?: boolean }).saving === true ||
           (modal as { cookieImporting?: boolean }).cookieImporting ===
-            true ||
-          (modal.kind === "update" &&
-            (updateState.checking || updateState.installing));
+            true;
         if (!busy) {
           // Stack v0.5.43 (B7): backdrop tap on a dirty ext form
           // (Configure modal or wizard step 2) asks before discarding.
@@ -27399,8 +27148,7 @@ async function bootstrap(): Promise<void> {
             modal.webdavAutoSaving ||
             modal.fileExportBusy ||
             modal.fileImportBusy)
-        ) &&
-        !(modal.kind === "update" && updateState.installing)
+        )
       ) {
         ev.preventDefault();
         // Stack v0.5.43 (B7): Escape on a dirty ext form asks first.
@@ -27497,10 +27245,29 @@ async function bootstrap(): Promise<void> {
   void checkStoreLoadFailed();
   syncViewModeFromSnapshot(snapshot);
   if (isMobilePlatform(snapshot.platform)) {
+    // Stack v0.5.63: keyboard-glitch evidence log (diagnosis only,
+    // no behaviour change — root not proven yet). Logs viewport
+    // geometry on keyboard transitions, throttled, so the next
+    // Diagnosis log shows whether vv/innerHeight/shell disagree
+    // while the keyboard animates.
+    let kbDiagLastAt = 0;
+    let kbDiagWasVisible = false;
     const syncIosViewport = () => {
       const vv = window.visualViewport;
       if (!vv) return;
       const keyboardVisible = vv.height < window.innerHeight - 80;
+      const nowMs = Date.now();
+      if (
+        (keyboardVisible !== kbDiagWasVisible || keyboardVisible) &&
+        nowMs - kbDiagLastAt >= 300
+      ) {
+        kbDiagLastAt = nowMs;
+        const shell = document.querySelector<HTMLElement>(".wx-mobile");
+        logDiag(
+          `[kb-vp] visible=${keyboardVisible} vvH=${Math.round(vv.height)} innerH=${window.innerHeight} vvTop=${Math.round(vv.offsetTop)} shellH=${shell ? Math.round(shell.getBoundingClientRect().height) : -1} platform=${snapshot?.platform ?? "?"}`
+        );
+      }
+      kbDiagWasVisible = keyboardVisible;
       if (keyboardVisible) {
         document.documentElement.style.setProperty("--ios-vv-height", `${Math.round(vv.height)}px`);
         document.documentElement.style.setProperty(
@@ -27550,17 +27317,12 @@ async function bootstrap(): Promise<void> {
   window.visualViewport?.addEventListener("resize", handleDesktopLayoutChange);
   void refreshProxyHealth(snapshot.selectedProviderId);
   setTimeout(() => {
-    if (isAutoUpdateCheckEnabled()) void runCheckForUpdates(true);
     void checkPendingSharedText();
   }, 3000);
-  window.setInterval(() => {
-    void maybeAutoCheckForUpdates();
-  }, 30 * 60 * 1000);
   window.addEventListener("focus", () => {
     if (clearUnreadForActiveSelection(snapshot)) {
       rerenderPreservingScroll();
     }
-    void maybeAutoCheckForUpdates();
     void checkPendingSharedText();
   });
   window.addEventListener("blur", () => {
@@ -27600,15 +27362,13 @@ async function bootstrap(): Promise<void> {
   });
 
   window.addEventListener("online", () => {
-    void maybeAutoCheckForUpdates();
   });
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       if (clearUnreadForActiveSelection(snapshot)) {
         rerenderPreservingScroll();
       }
-      void maybeAutoCheckForUpdates();
-      void checkPendingSharedText();
+        void checkPendingSharedText();
     }
   });
 }
