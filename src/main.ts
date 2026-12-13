@@ -89,7 +89,7 @@ declare const __STACK_VERSION__: string;
 // Stack v0.5.63: one Telegram community/channel + original-project
 // credit. QQ/WeChat and the upstream update check are gone.
 const TELEGRAM_COMMUNITY_URL = "https://t.me/A_FROOGIES";
-const ORIGINAL_GITHUB_URL = "https://github.com/ldjx7/multi-agent-account-manager";
+const STACK_GITHUB_URL = "https://github.com/veldora-smile/multi-agent-account-manager";
 
 type AccountDraft = {
   draft: string;
@@ -2144,13 +2144,13 @@ type ChatBackground =
   | { kind: "preset"; presetId: string }
   | { kind: "photo"; dataUrl: string };
 const CHAT_BG_STORAGE_KEY = "maam_chat_background_v1";
-const CHAT_BG_PRESETS: Array<{ id: string; label: string; css: string }> = [
-  { id: "sage", label: "Sage", css: "linear-gradient(160deg, #eef3ec, #dfe9dc 55%, #cfdfd0)" },
-  { id: "dark-sage", label: "Dark sage", css: "linear-gradient(160deg, #24352a, #18251d 60%, #101a14)" },
-  { id: "mist", label: "Mist", css: "linear-gradient(160deg, #f4f6f3, #e6ece7)" },
-  { id: "forest", label: "Forest", css: "linear-gradient(160deg, #2e4a38, #1d3327 55%, #14241b)" },
-  { id: "charcoal", label: "Charcoal", css: "linear-gradient(160deg, #2b2f2e, #191c1b)" },
-  { id: "dusk", label: "Dusk", css: "linear-gradient(160deg, #e8e2d5, #d9dfd2 50%, #b9c8b4)" },
+const CHAT_BG_PRESETS: Array<{ id: string; label: string; css: string; pill: string; pillText: string }> = [
+  { id: "sage", label: "Sage", css: "linear-gradient(160deg, #eef3ec, #dfe9dc 55%, #cfdfd0)", pill: "#dfe9dc", pillText: "#22301f" },
+  { id: "dark-sage", label: "Dark sage", css: "linear-gradient(160deg, #24352a, #18251d 60%, #101a14)", pill: "#18251d", pillText: "#e8f0e6" },
+  { id: "mist", label: "Mist", css: "linear-gradient(160deg, #f4f6f3, #e6ece7)", pill: "#e6ece7", pillText: "#22301f" },
+  { id: "forest", label: "Forest", css: "linear-gradient(160deg, #2e4a38, #1d3327 55%, #14241b)", pill: "#1d3327", pillText: "#e8f0e6" },
+  { id: "charcoal", label: "Charcoal", css: "linear-gradient(160deg, #2b2f2e, #191c1b)", pill: "#191c1b", pillText: "#eceeed" },
+  { id: "dusk", label: "Dusk", css: "linear-gradient(160deg, #e8e2d5, #d9dfd2 50%, #b9c8b4)", pill: "#d9dfd2", pillText: "#2c3324" },
 ];
 
 /** Pure: validate a stored background; anything unknown -> default.
@@ -2204,10 +2204,26 @@ let chatBgPanelOpen = false;
 function applyChatBackground(): void {
   const layer = chatBackgroundLayer(chatBackground);
   document.documentElement.dataset.chatBg = chatBackground.kind;
+  const root = document.documentElement.style;
   if (layer) {
-    document.documentElement.style.setProperty("--chat-bg-layer", layer);
+    root.setProperty("--chat-bg-layer", layer);
   } else {
-    document.documentElement.style.removeProperty("--chat-bg-layer");
+    root.removeProperty("--chat-bg-layer");
+  }
+  // v0.5.68: header/composer pills share the chat surface color.
+  const preset =
+    chatBackground.kind === "preset"
+      ? CHAT_BG_PRESETS.find((p) => p.id === (chatBackground as { presetId: string }).presetId)
+      : undefined;
+  if (preset) {
+    root.setProperty("--chat-pill-bg", preset.pill);
+    root.setProperty("--chat-pill-text", preset.pillText);
+  } else if (chatBackground.kind === "photo") {
+    root.setProperty("--chat-pill-bg", "rgba(16, 22, 18, 0.82)");
+    root.setProperty("--chat-pill-text", "#f2f5f0");
+  } else {
+    root.removeProperty("--chat-pill-bg");
+    root.removeProperty("--chat-pill-text");
   }
 }
 applyChatBackground();
@@ -9063,12 +9079,15 @@ function renderUpdateModal(): string {
   const features = [
     "Group modes: Parallel, Review, Relay and Discussion",
     "API/CLI members with a model picker — or type any model manually",
+    "Chat background: presets or your own photo, same for every chat",
+    "Photo lightbox with pinch zoom and one back press to exit",
     "Media and file preview inside chats",
+    "Hold a chat for pin, mute, archive and more; multi-select chats",
     "Optional proxy pool, off by default and sticky per account",
     "Encrypted sync between your devices",
     "Auto-approve for routine agent approvals; dangerous actions stay blocked",
     "English, Indonesian and Chinese interface",
-    "New versions are announced on the Telegram channel.",
+    "Updates and releases on GitHub; announcements on the Telegram channel.",
   ];
   const privacy = [
     "Accounts and groups are stored locally on this device. Messages go only to the AI services you connect.",
@@ -9093,7 +9112,7 @@ function renderUpdateModal(): string {
         <div class="modal-footer about-footer">
           <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
           <button id="update-community-btn" class="btn" type="button">${tHtml("Telegram community")}</button>
-          <button id="about-open-github-btn" class="btn" type="button">${tHtml("Original project on GitHub")}</button>
+          <button id="about-open-github-btn" class="btn" type="button">${tHtml("Stack on GitHub")}</button>
           <button id="about-open-virustotal-btn" class="btn" type="button">${tHtml("VirusTotal scan")}</button>
           <button id="about-open-telegram-btn" class="btn primary" type="button">${tHtml("Open Telegram channel")}</button>
         </div>
@@ -10595,7 +10614,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </div>
           <div class="modal-footer community-footer">
             <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
-            <button id="community-open-github-btn" class="btn" data-github-url="${ORIGINAL_GITHUB_URL}" type="button">${tHtml("Original project on GitHub")}</button>
+            <button id="community-open-github-btn" class="btn" data-github-url="${STACK_GITHUB_URL}" type="button">${tHtml("Stack on GitHub")}</button>
           </div>
         </div>
       </div>
@@ -24615,7 +24634,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     await invoke("open_external_url", { url: TELEGRAM_COMMUNITY_URL }).catch(() => {});
   });
   document.querySelector("#about-open-github-btn")?.addEventListener("click", async () => {
-    await invoke("open_external_url", { url: ORIGINAL_GITHUB_URL }).catch(() => {});
+    await invoke("open_external_url", { url: STACK_GITHUB_URL }).catch(() => {});
   });
   document.querySelector("#about-open-virustotal-btn")?.addEventListener("click", async () => {
     await invoke("open_external_url", {

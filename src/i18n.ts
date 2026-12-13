@@ -17,13 +17,7 @@ const translations: Readonly<
 };
 
 function detectFreshLanguage(): AppLanguage {
-  try {
-    const nav = (navigator.language || "").toLowerCase();
-    if (nav.startsWith("id")) return "id";
-    if (nav.startsWith("zh")) return "zh";
-  } catch {
-    // ignore — fall through to English
-  }
+  // v0.5.68: fresh installs default to English; a saved choice wins.
   return "en";
 }
 

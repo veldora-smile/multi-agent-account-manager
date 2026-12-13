@@ -7,11 +7,11 @@ use tauri::Emitter;
 use url::Url;
 
 const LATEST_MANIFEST_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/releases/latest/download/latest.json";
+  "https://github.com/veldora-smile/multi-agent-account-manager/releases/latest/download/latest.json";
 const GITHUB_LATEST_API_URL: &str =
-  "https://api.github.com/repos/ldjx7/multi-agent-account-manager/releases/latest";
+  "https://api.github.com/repos/veldora-smile/multi-agent-account-manager/releases/latest";
 const RELEASES_PAGE_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/releases";
+  "https://github.com/veldora-smile/multi-agent-account-manager/releases";
 
 /// Personal Stack build update feed (NOT the author's GitHub releases).
 /// The page body is HTML wrapping a `<pre id="update-feed">` with one JSON object:
@@ -20,7 +20,7 @@ const RELEASES_PAGE_URL: &str =
 /// parse it as JSON (tolerant parsing). If the fetch or parse fails, the check
 /// reports "no update info" instead of erroring.
 pub const STACK_UPDATE_FEED_URL: &str =
-  "https://muse.ai/s/stack-update-feed-xok71xerzxihxcxe/VGV4kj0dM2QK1IxfbROI3TcfINZHn55bdACuR2Bbits";
+  "https://api.github.com/repos/veldora-smile/multi-agent-account-manager/releases/latest";
 
 static UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
@@ -61,20 +61,6 @@ pub struct UpdateCheckResult {
   /// update" here means "no update info", not "already latest".
   #[serde(default)]
   pub feed_unreachable: bool,
-}
-
-/// The Stack update feed payload (tolerant: every field optional).
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct StackFeed {
-  #[serde(default)]
-  version: String,
-  #[serde(default)]
-  version_code: u64,
-  #[serde(default)]
-  apk_url: String,
-  #[serde(default)]
-  changelog: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -496,36 +482,23 @@ pub async fn check_stack_update(app: &AppHandle) -> Result<UpdateCheckResult, St
     feed_unreachable: true,
   };
   let Ok((status, body)) =
-    fetch_text_with_status(app, STACK_UPDATE_FEED_URL, &user_agent, Some("text/html")).await
+    fetch_text_with_status(app, STACK_UPDATE_FEED_URL, &user_agent, Some("application/vnd.github+json")).await
   else {
     return Ok(no_info());
   };
   if !(200..=299).contains(&status) {
     return Ok(no_info());
   }
-  let Some(start) = body.find('{') else {
+  let Ok(release) = serde_json::from_str::<GithubRelease>(&body) else {
     return Ok(no_info());
   };
-  let Some(end) = body.rfind('}') else {
-    return Ok(no_info());
-  };
-  if end <= start {
-    return Ok(no_info());
-  }
-  let Ok(feed) = serde_json::from_str::<StackFeed>(&body[start..=end]) else {
-    return Ok(no_info());
-  };
-  let latest_version = clean_version(&feed.version).to_string();
-  let has_update = feed.version_code > current_code && !latest_version.is_empty();
-  // A Gofile download-page link cannot be downloaded in-app (Gofile's API
-  // requires a premium token to resolve it), so offer it as a page to open
-  // in the browser instead of a broken in-app download.
-  let is_page_link = is_gofile_page_url(&feed.apk_url);
-  let filename = if has_update && !is_page_link {
-    Some(format!("Stack-v{latest_version}.apk"))
-  } else {
-    None
-  };
+  let latest_version = clean_version(&release.tag_name).to_string();
+  let _ = current_code;
+  let has_update = is_newer_version(&current_version, &latest_version) && !latest_version.is_empty();
+  let apk = release
+    .assets
+    .iter()
+    .find(|a| a.name.to_ascii_lowercase().ends_with(".apk"));
   Ok(UpdateCheckResult {
     current_version,
     latest_version: if latest_version.is_empty() {
@@ -534,21 +507,26 @@ pub async fn check_stack_update(app: &AppHandle) -> Result<UpdateCheckResult, St
       latest_version
     },
     has_update,
-    release_notes: feed.changelog,
-    pub_date: None,
-    download_url: if has_update && !is_page_link && !feed.apk_url.trim().is_empty() {
-      Some(feed.apk_url.clone())
+    release_notes: release.body.unwrap_or_default(),
+    pub_date: release.published_at,
+    download_url: if has_update {
+      apk.map(|a| a.browser_download_url.clone())
     } else {
       None
     },
-    sha256: None,
-    filename,
-    size: None,
-    release_page_url: if has_update && is_page_link {
-      feed.apk_url.clone()
+    sha256: if has_update {
+      apk.and_then(|a| a.digest.clone())
+        .and_then(|d| d.strip_prefix("sha256:").map(|s| s.to_string()))
     } else {
-      String::new()
+      None
     },
+    filename: if has_update {
+      apk.map(|a| a.name.clone())
+    } else {
+      None
+    },
+    size: if has_update { apk.map(|a| a.size) } else { None },
+    release_page_url: if has_update { release.html_url.unwrap_or_else(|| RELEASES_PAGE_URL.to_string()) } else { String::new() },
     feed_unreachable: false,
   })
 }
@@ -1076,9 +1054,9 @@ pub async fn open_external_url(app: &AppHandle, raw_url: &str) -> Result<(), Str
 }
 
 const COMMUNITY_QR_JSON_URL: &str =
-  "https://raw.githubusercontent.com/ldjx7/multi-agent-account-manager/main/community.json";
+  "https://raw.githubusercontent.com/veldora-smile/multi-agent-account-manager/main/community.json";
 const COMMUNITY_DISCUSSIONS_URL: &str =
-  "https://github.com/ldjx7/multi-agent-account-manager/discussions";
+  "https://github.com/veldora-smile/multi-agent-account-manager/discussions";
 const COMMUNITY_TELEGRAM_URL: &str = "https://t.me/+MvesIGdQFGxiODk9";
 const MAX_QR_IMAGE_BYTES: usize = 2 * 1024 * 1024;
 static COMMUNITY_QR_CACHE: tokio::sync::OnceCell<

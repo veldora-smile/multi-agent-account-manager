@@ -15579,3 +15579,37 @@ button.direct-msg-quote {
   border-radius: 999px;
   padding: 0 16px;
 }
+
+/* ===== Stack v0.5.68: pill surfaces match chat background =====
+   Header pill + composer pill use the chat surface color (default
+   --wx-mob-bg, preset/photo via --chat-pill-bg) instead of white.
+   All circular header buttons (back/search/...) share one style. */
+.wx-mobile .wx-mob-chat-header,
+.wx-mobile .wx-mob-group-header,
+.wx-mobile .group-input-row,
+.wx-mobile .ngobrol-progress-bar {
+  background: var(--chat-pill-bg, var(--wx-mob-bg));
+  color: var(--chat-pill-text, inherit);
+}
+.wx-mobile .mobile-chat-back-btn,
+.wx-mobile .wx-mob-group-right .wx-hdr-btn,
+.wx-mobile .wx-mob-hdr-ops .wx-hdr-btn {
+  width: 40px;
+  height: 40px;
+  flex: 0 0 40px;
+  border: none;
+  border-radius: 50%;
+  padding: 0;
+  background: var(--wx-mob-accent-soft);
+  color: var(--wx-mob-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: none;
+}
+.wx-mobile .mobile-chat-back-btn svg,
+.wx-mobile .wx-mob-group-right .wx-hdr-btn svg,
+.wx-mobile .wx-mob-hdr-ops .wx-hdr-btn svg {
+  width: 20px;
+  height: 20px;
+}
