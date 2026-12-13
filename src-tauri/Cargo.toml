@@ -1,6 +1,6 @@
 [package]
 name = "multi-agent-account-manager"
-version = "0.5.61"
+version = "0.5.62"
 edition = "2021"
 rust-version = "1.85"
 
@@ -22,6 +22,7 @@ url = "2"
 uuid = { version = "1", features = ["v4"] }
 sha2 = "0.10"
 aes-gcm = "0.10"
+argon2 = "0.5"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 hmac = "0.12"
 base64 = "0.22"

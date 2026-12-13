@@ -16,6 +16,7 @@ mod singbox_sidecar;
 mod site_adapters;
 mod storage;
 mod sync_bundle;
+mod sync_v2;
 mod ui_strings;
 mod updater;
 
@@ -1372,6 +1373,43 @@ async fn delete_custom_provider(
     return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.delete_custom_provider(&app, &provider_id).await
+}
+
+
+#[tauri::command]
+async fn configure_sync_server(
+  app: AppHandle,
+  state: State<'_, Arc<SessionManager>>,
+  url: String,
+  pair_code: String,
+  passphrase: String,
+) -> Result<session_manager::SyncServerActionResult, String> {
+  state.configure_sync_server(&app, &url, &pair_code, &passphrase).await
+}
+
+#[tauri::command]
+async fn push_sync_server(
+  app: AppHandle,
+  state: State<'_, Arc<SessionManager>>,
+) -> Result<session_manager::SyncServerActionResult, String> {
+  state.push_sync_server(&app).await
+}
+
+#[tauri::command]
+async fn preview_pull_sync_server(
+  app: AppHandle,
+  state: State<'_, Arc<SessionManager>>,
+  passphrase: String,
+) -> Result<session_manager::SyncPullPreviewResult, String> {
+  state.preview_pull_sync_server(&app, &passphrase).await
+}
+
+#[tauri::command]
+async fn confirm_pull_sync_server(
+  app: AppHandle,
+  state: State<'_, Arc<SessionManager>>,
+) -> Result<session_manager::SyncServerActionResult, String> {
+  state.confirm_pull_sync_server(&app).await
 }
 
 #[tauri::command]
@@ -3141,6 +3179,10 @@ pub fn run() {
       test_webdav_sync,
       push_webdav_sync,
       pull_webdav_sync,
+      configure_sync_server,
+      push_sync_server,
+      preview_pull_sync_server,
+      confirm_pull_sync_server,
       get_storage_info,
       get_diag_log,
       clear_diag_log,

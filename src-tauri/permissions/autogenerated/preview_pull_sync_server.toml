@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-preview-pull-sync-server"
+description = "Enables the preview_pull_sync_server command without any pre-configured scope."
+commands.allow = ["preview_pull_sync_server"]
+
+[[permission]]
+identifier = "deny-preview-pull-sync-server"
+description = "Denies the preview_pull_sync_server command without any pre-configured scope."
+commands.deny = ["preview_pull_sync_server"]

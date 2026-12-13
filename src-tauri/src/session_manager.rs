@@ -4415,6 +4415,8 @@ pub struct ManagerSnapshot {
   /// k/N + Berhenti). Empty when no round is running.
   #[serde(default)]
   pub ngobrol_rounds: Vec<NgobrolRoundInfo>,
+  #[serde(default)]
+  pub sync_server: crate::sync_v2::SyncServerPublicState,
 }
 
 /// Stack v0.5.43 (B7): upsert returns the snapshot AND the member
@@ -4879,6 +4881,8 @@ struct InnerState {
   /// instead of paying a failed request every turn. Cleared when
   /// the record is edited (toggle/model/key change).
   ext_image_rejected: HashSet<String>,
+  sync_server_state: crate::sync_v2::SyncServerLocalState,
+  pending_sync_pull: Option<PendingSyncPull>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -4897,6 +4901,28 @@ pub struct ExportProtocolCaptureResponse {
 pub struct ImportSyncBundleResponse {
   pub snapshot: ManagerSnapshot,
   pub summary: crate::sync_bundle::SyncImportSummary,
+}
+
+pub struct PendingSyncPull {
+  version: u64,
+  payload: crate::sync_v2::SyncV2Payload,
+  candidate_salt_b64: String,
+  candidate_key_b64: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncServerActionResult {
+  pub snapshot: ManagerSnapshot,
+  pub message: String,
+  pub version: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncPullPreviewResult {
+  pub snapshot: ManagerSnapshot,
+  pub diff: crate::sync_v2::SyncDiffSummary,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -6608,6 +6634,17 @@ impl SessionManager {
     let initial_minimize = loaded.store.settings.minimize_to_tray;
     let initial_auto_approve = loaded.store.settings.auto_approve;
     let initial_ui_zoom = normalize_ui_zoom_percent(loaded.store.settings.ui_zoom_percent);
+    let sync_server_state = {
+      let path = app_data_dir.join("sync-server.json");
+      let mut state: crate::sync_v2::SyncServerLocalState = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+      if state.device_id.is_empty() {
+        state.device_id = Uuid::new_v4().hyphenated().to_string();
+      }
+      state
+    };
     let initial_provider = loaded
       .store
       .last_committed
@@ -6712,6 +6749,8 @@ impl SessionManager {
         pending_open_urls: HashMap::new(),
         protocol_capture_enabled: false,
         ext_image_rejected: HashSet::new(),
+        sync_server_state,
+        pending_sync_pull: None,
       }),
     }
   }
@@ -7178,6 +7217,7 @@ impl SessionManager {
           closing: live.closing,
         })
         .collect(),
+      sync_server: locked.sync_server_state.public(),
     }
   }
 
@@ -18348,6 +18388,420 @@ impl SessionManager {
       )
       .await;
     self.apply_sync_bundle(app, payload, include_proxy).await
+  }
+
+  // --- Stack v0.5.62: sync server tahap A (snapshot manual) ---
+
+  fn save_sync_server_state(locked: &InnerState) -> Result<(), String> {
+    let path = locked.app_data_dir.join("sync-server.json");
+    let tmp = locked.app_data_dir.join("sync-server.json.tmp");
+    let raw = serde_json::to_string(&locked.sync_server_state)
+      .map_err(|e| format!("Failed to save sync server settings: {e}"))?;
+    std::fs::write(&tmp, raw).map_err(|e| format!("Failed to save sync server settings: {e}"))?;
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path)
+      .map_err(|e| format!("Failed to save sync server settings: {e}"))
+  }
+
+  pub async fn configure_sync_server(
+    &self,
+    app: &AppHandle,
+    url: &str,
+    pair_code: &str,
+    passphrase: &str,
+  ) -> Result<SyncServerActionResult, String> {
+    let base_url = crate::sync_bundle::normalize_sync_server_url(url)?;
+    let (mut state, url_changed) = {
+      let locked = self.inner.lock().await;
+      let changed = locked.sync_server_state.server_url != base_url;
+      (locked.sync_server_state.clone(), changed)
+    };
+    if url_changed {
+      state.server_url = base_url.clone();
+      state.device_token.clear();
+      state.last_version = 0;
+    }
+    let mut paired_now = false;
+    if !pair_code.trim().is_empty() {
+      let (token, _server_device_id) =
+        crate::sync_bundle::sync_server_pair(app, &base_url, pair_code).await?;
+      state.device_token = token;
+      paired_now = true;
+    }
+    if !passphrase.trim().is_empty() {
+      let pass = crate::sync_bundle::validate_sync_server_passphrase(passphrase)?;
+      let salt: Vec<u8> = if state.salt_b64.is_empty() {
+        let mut buf = vec![0u8; 16];
+        use rand::RngCore;
+        rand::rngs::OsRng.fill_bytes(&mut buf);
+        buf
+      } else {
+        base64::engine::general_purpose::STANDARD
+          .decode(state.salt_b64.trim())
+          .map_err(|_| crate::ui_strings::tr("Sync snapshot data is damaged"))?
+      };
+      let key = crate::sync_bundle::derive_sync_key(
+        &pass,
+        &salt,
+        crate::sync_bundle::ARGON2_M_KIB,
+        crate::sync_bundle::ARGON2_T,
+        crate::sync_bundle::ARGON2_P,
+      )?;
+      state.salt_b64 = base64::engine::general_purpose::STANDARD.encode(&salt);
+      state.derived_key_b64 = base64::engine::general_purpose::STANDARD.encode(key);
+    }
+    let message = if paired_now {
+      crate::ui_strings::tr("Sync server saved and this device is paired")
+    } else {
+      crate::ui_strings::tr("Sync server saved")
+    };
+    state.last_status = message.clone();
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      locked.sync_server_state = state;
+      Self::save_sync_server_state(&locked)?;
+      locked.notice = Some(message.clone());
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(SyncServerActionResult { snapshot: snap, message, version: 0 })
+  }
+
+  async fn sync_server_ready_state(
+    &self,
+  ) -> Result<crate::sync_v2::SyncServerLocalState, String> {
+    let locked = self.inner.lock().await;
+    let state = locked.sync_server_state.clone();
+    if state.server_url.is_empty() {
+      return Err(crate::ui_strings::tr("Configure the sync server first"));
+    }
+    if state.device_token.is_empty() {
+      return Err(crate::ui_strings::tr(
+        "Pair this device with the sync server first",
+      ));
+    }
+    Ok(state)
+  }
+
+  pub async fn push_sync_server(
+    self: &Arc<Self>,
+    app: &AppHandle,
+  ) -> Result<SyncServerActionResult, String> {
+    let state = self.sync_server_ready_state().await?;
+    if state.derived_key_b64.is_empty() || state.salt_b64.is_empty() {
+      return Err(crate::ui_strings::tr("Enter the sync passphrase for this device"));
+    }
+    let _guard = self.webdav_sync_lock.lock().await;
+    // Optimistic lock: server tidak boleh lebih baru dari yang kita tahu.
+    if let Some((remote_version, _)) = crate::sync_bundle::sync_server_get_snapshot(
+      app,
+      &state.server_url,
+      &state.device_token,
+    )
+    .await?
+    {
+      if remote_version != state.last_version {
+        return Err(crate::ui_strings::tr(
+          "The server snapshot changed on another device. Pull first, then push again.",
+        ));
+      }
+    } else if state.last_version > 0 {
+      return Err(crate::ui_strings::tr(
+        "The server snapshot changed on another device. Pull first, then push again.",
+      ));
+    }
+    let (bundle, _) = self.build_sync_bundle_payload(app, false, None).await?;
+    let now = now_ms();
+    let (meta, _hashes) = crate::sync_v2::effective_meta(
+      &bundle,
+      &state,
+      now,
+      state.last_version == 0,
+    );
+    let payload = crate::sync_v2::SyncV2Payload {
+      schema_version: crate::sync_v2::SYNC_V2_SCHEMA,
+      exported_at_ms: now,
+      device_id: state.device_id.clone(),
+      bundle: bundle.clone(),
+      meta: meta.clone(),
+    };
+    let key_bytes = base64::engine::general_purpose::STANDARD
+      .decode(state.derived_key_b64.trim())
+      .map_err(|_| crate::ui_strings::tr("Sync snapshot data is damaged"))?;
+    let key: [u8; 32] = key_bytes
+      .try_into()
+      .map_err(|_| crate::ui_strings::tr("Sync snapshot data is damaged"))?;
+    let salt = base64::engine::general_purpose::STANDARD
+      .decode(state.salt_b64.trim())
+      .map_err(|_| crate::ui_strings::tr("Sync snapshot data is damaged"))?;
+    let blob = crate::sync_bundle::encrypt_sync_v2(&payload, &key, &salt)?;
+    let version = crate::sync_bundle::sync_server_put_snapshot(
+      app,
+      &state.server_url,
+      &state.device_token,
+      blob,
+      state.last_version,
+    )
+    .await?;
+    let message = crate::ui_strings::tr_fmt(
+      "Pushed encrypted snapshot version {0} to your sync server",
+      &[&version.to_string()],
+    );
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let (baseline, stamps) = crate::sync_v2::baseline_after(&bundle, &meta);
+      locked.sync_server_state.baseline_hashes = baseline;
+      locked.sync_server_state.stamps = stamps;
+      locked.sync_server_state.tombstones = meta.tombstones.clone();
+      locked.sync_server_state.last_version = version;
+      locked.sync_server_state.last_sync_at_ms = now;
+      locked.sync_server_state.last_status = message.clone();
+      Self::save_sync_server_state(&locked)?;
+      locked.notice = Some(message.clone());
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(SyncServerActionResult { snapshot: snap, message, version })
+  }
+
+  pub async fn preview_pull_sync_server(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    passphrase: &str,
+  ) -> Result<SyncPullPreviewResult, String> {
+    let state = self.sync_server_ready_state().await?;
+    let _guard = self.webdav_sync_lock.lock().await;
+    let Some((version, blob)) = crate::sync_bundle::sync_server_get_snapshot(
+      app,
+      &state.server_url,
+      &state.device_token,
+    )
+    .await?
+    else {
+      return Err(crate::ui_strings::tr(
+        "No snapshot on the sync server yet. Push from the first device.",
+      ));
+    };
+    let env = crate::sync_bundle::parse_sync_v2_envelope(&blob)?;
+    let (key, candidate_salt_b64, candidate_key_b64) = if !passphrase.trim().is_empty() {
+      let pass = crate::sync_bundle::validate_sync_server_passphrase(passphrase)?;
+      let salt = base64::engine::general_purpose::STANDARD
+        .decode(env.salt_b64.trim())
+        .map_err(|_| crate::ui_strings::tr("Sync snapshot data is damaged"))?;
+      let key = crate::sync_bundle::derive_sync_key(
+        &pass, &salt, env.m_kib, env.t_cost, env.p_cost,
+      )?;
+      (
+        key,
+        env.salt_b64.clone(),
+        base64::engine::general_purpose::STANDARD.encode(key),
+      )
+    } else if state.salt_b64 == env.salt_b64 && !state.derived_key_b64.is_empty() {
+      let key_bytes = base64::engine::general_purpose::STANDARD
+        .decode(state.derived_key_b64.trim())
+        .map_err(|_| crate::ui_strings::tr("Sync snapshot data is damaged"))?;
+      let key: [u8; 32] = key_bytes
+        .try_into()
+        .map_err(|_| crate::ui_strings::tr("Sync snapshot data is damaged"))?;
+      (key, state.salt_b64.clone(), state.derived_key_b64.clone())
+    } else {
+      return Err(crate::ui_strings::tr("Enter the sync passphrase for this device"));
+    };
+    let payload = crate::sync_bundle::decrypt_sync_v2_with_key(&env, &key)?;
+    let (local_bundle, _) = self.build_sync_bundle_payload(app, false, None).await?;
+    let (local_meta, _) =
+      crate::sync_v2::effective_meta(&local_bundle, &state, now_ms(), false);
+    let (diff, snap) = {
+      let mut locked = self.inner.lock().await;
+      let outcome = crate::sync_v2::merge_v2(&locked.store, &local_meta, &payload)?;
+      let mut diff = outcome.diff;
+      diff.remote_version = version;
+      locked.pending_sync_pull = Some(PendingSyncPull {
+        version,
+        payload,
+        candidate_salt_b64,
+        candidate_key_b64,
+      });
+      (diff, Self::snapshot_from_locked(&locked))
+    };
+    Ok(SyncPullPreviewResult { snapshot: snap, diff })
+  }
+
+  pub async fn confirm_pull_sync_server(
+    self: &Arc<Self>,
+    app: &AppHandle,
+  ) -> Result<SyncServerActionResult, String> {
+    let state = self.sync_server_ready_state().await?;
+    let _guard = self.webdav_sync_lock.lock().await;
+    let pending = {
+      let mut locked = self.inner.lock().await;
+      locked.pending_sync_pull.take()
+    }
+    .ok_or_else(|| crate::ui_strings::tr("Pull preview expired. Preview the pull again."))?;
+    // Versi server tidak boleh berubah sejak preview.
+    match crate::sync_bundle::sync_server_get_snapshot(
+      app,
+      &state.server_url,
+      &state.device_token,
+    )
+    .await?
+    {
+      Some((version, _)) if version == pending.version => {}
+      _ => {
+        return Err(crate::ui_strings::tr(
+          "The server snapshot changed on another device. Pull first, then push again.",
+        ))
+      }
+    }
+    let (local_bundle, _) = self.build_sync_bundle_payload(app, false, None).await?;
+    let now = now_ms();
+    let (local_meta, _) =
+      crate::sync_v2::effective_meta(&local_bundle, &state, now, false);
+    let (outcome, app_data_dir, store_path) = {
+      let locked = self.inner.lock().await;
+      if !locked.conflicts.is_empty() {
+        return Err(crate::ui_strings::tr("存在 UUID 归属冲突，请先处理冲突后再导入"));
+      }
+      let outcome = crate::sync_v2::merge_v2(&locked.store, &local_meta, &pending.payload)?;
+      (outcome, locked.app_data_dir.clone(), locked.store_path.clone())
+    };
+    // Snapshot sebelum apply (simpan 3 terakhir) — titik pulih manual.
+    {
+      let backup = store_path.with_file_name(format!("accounts.json.pre-sync-{now}"));
+      let _ = std::fs::copy(&store_path, &backup);
+      if let Some(dir) = store_path.parent() {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+          let mut backups: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+              p.file_name()
+                .map(|n| n.to_string_lossy().starts_with("accounts.json.pre-sync-"))
+                .unwrap_or(false)
+            })
+            .collect();
+          backups.sort();
+          while backups.len() > 3 {
+            let old = backups.remove(0);
+            let _ = std::fs::remove_file(old);
+          }
+        }
+      }
+    }
+    let cookie_writes: Vec<(AccountKey, ProviderSpec, String, PathBuf, Vec<platform::ImportedCookieSpec>)> = {
+      let mut writes = Vec::new();
+      for raw_key in &outcome.cookie_keys {
+        let Some(specs) = pending.payload.bundle.account_cookies.get(raw_key) else {
+          continue;
+        };
+        let Some((provider, uuid)) = raw_key.split_once(':') else { continue };
+        let Some(pid) = ProviderId::parse(provider) else { continue };
+        let Some(spec) = resolve_provider(&pid) else { continue };
+        if !spec.info.enabled {
+          continue;
+        }
+        writes.push((
+          AccountKey { provider_id: pid, uuid: uuid.to_string() },
+          spec,
+          String::new(),
+          app_data_dir.join("profiles").join(uuid),
+          specs.clone(),
+        ));
+      }
+      writes
+    };
+    let diff = outcome.diff.clone();
+    {
+      let mut locked = self.inner.lock().await;
+      let mut merged = outcome.store.clone();
+      // Pengaturan + proxy pool lokal tidak ikut sync.
+      merged.settings = locked.store.settings.clone();
+      merged.proxy_pools = locked.store.proxy_pools.clone();
+      merged.last_committed = locked.store.last_committed.clone();
+      merged.pending_cleanup = locked.store.pending_cleanup.clone();
+      if let Some(active) = &locked.active_group_id {
+        if !merged.group_chats.iter().any(|g| &g.id == active) {
+          locked.active_group_id = None;
+        }
+      }
+      locked.store = merged;
+      save_store_atomic(&locked.store_path, &locked.store)?;
+      self.mark_store_dirty();
+    }
+    let mut imported_cookies = 0usize;
+    for (key, spec, proxy_raw, profile_dir, specs) in &cookie_writes {
+      if let Ok(url) = Url::parse(&spec.info.entry_url) {
+        if self
+          .write_imported_cookies_to_store(app, key, &url, proxy_raw, profile_dir, specs)
+          .await
+          .is_ok()
+        {
+          imported_cookies += 1;
+        }
+      }
+    }
+    let message = crate::ui_strings::tr_fmt(
+      "Sync pull applied: {0} new accounts, {1} new groups, {2} sessions updated",
+      &[
+        &diff.new_accounts.to_string(),
+        &diff.new_groups.to_string(),
+        &imported_cookies.to_string(),
+      ],
+    );
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      for raw_key in &outcome.cookie_keys {
+        if let Some((provider, uuid)) = raw_key.split_once(':') {
+          if let Some(pid) = ProviderId::parse(provider) {
+            if let Some(acc) = locked
+              .store
+              .accounts
+              .iter_mut()
+              .find(|a| a.provider_id == pid && a.uuid == uuid)
+            {
+              acc.auth_state = AuthState::Unknown;
+              acc.cookie_expires_at_ms = None;
+              acc.cookie_session_only = false;
+            }
+          }
+        }
+      }
+      let _ = save_store_atomic(&locked.store_path, &locked.store);
+      // Baseline = keadaan akhir (cookie lokal + yang baru diterapkan).
+      let mut merged_bundle = crate::sync_v2::payload_from_store(&locked.store, now);
+      merged_bundle.account_cookies = local_bundle.account_cookies.clone();
+      for raw_key in &outcome.cookie_keys {
+        if let Some(specs) = pending.payload.bundle.account_cookies.get(raw_key) {
+          merged_bundle
+            .account_cookies
+            .insert(raw_key.clone(), specs.clone());
+        }
+      }
+      let (baseline, stamps) = crate::sync_v2::baseline_after(&merged_bundle, &outcome.meta);
+      locked.sync_server_state.baseline_hashes = baseline;
+      locked.sync_server_state.stamps = stamps;
+      locked.sync_server_state.tombstones = outcome.meta.tombstones.clone();
+      locked.sync_server_state.last_version = pending.version;
+      locked.sync_server_state.last_sync_at_ms = now;
+      locked.sync_server_state.last_status = message.clone();
+      if !pending.candidate_key_b64.is_empty() {
+        locked.sync_server_state.salt_b64 = pending.candidate_salt_b64.clone();
+        locked.sync_server_state.derived_key_b64 = pending.candidate_key_b64.clone();
+      }
+      Self::save_sync_server_state(&locked)?;
+      locked.notice = Some(message.clone());
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(SyncServerActionResult {
+      snapshot: snap,
+      message,
+      version: pending.version,
+    })
   }
 
   #[allow(clippy::too_many_arguments)]

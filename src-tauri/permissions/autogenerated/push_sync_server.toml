@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-push-sync-server"
+description = "Enables the push_sync_server command without any pre-configured scope."
+commands.allow = ["push_sync_server"]
+
+[[permission]]
+identifier = "deny-push-sync-server"
+description = "Denies the push_sync_server command without any pre-configured scope."
+commands.deny = ["push_sync_server"]

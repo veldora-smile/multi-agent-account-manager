@@ -57,6 +57,9 @@ import type {
   GroupSharedSkill,
   GroupWorkflowMode,
   ImportSyncBundleResponse,
+  SyncDiffSummary,
+  SyncPullPreviewResult,
+  SyncServerActionResult,
   InstallUpdateOutcome,
   LanSyncShareInfo,
   ManagerSnapshot,
@@ -358,7 +361,7 @@ type ModalMode =
     }
   | {
       kind: "sync";
-      tab: "lan" | "webdav" | "file";
+      tab: "lan" | "webdav" | "server" | "file";
       includeProxy: boolean;
       selectedAccountKeys: string[];
       accountPickerExpanded: boolean;
@@ -385,6 +388,12 @@ type ModalMode =
       webdavPullBusy?: boolean;
       webdavAutoSaving?: boolean;
       webdavHint?: string;
+      serverUrlDraft: string;
+      serverPairCodeDraft: string;
+      serverPassDraft: string;
+      serverBusy?: boolean;
+      serverHint?: string;
+      serverDiff?: SyncDiffSummary | null;
       fileExportPassDraft: string;
       fileExportResult?: ExportSyncBundleResponse | null;
       fileExportBusy?: boolean;
@@ -10568,7 +10577,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         modal.webdavPullBusy ||
         modal.webdavAutoSaving ||
         modal.fileExportBusy ||
-        modal.fileImportBusy
+        modal.fileImportBusy ||
+        modal.serverBusy
     );
     const shareInfo = modal.lanShareInfo;
     const isRelayActive = shareInfo?.mode === "relay";
@@ -10744,6 +10754,33 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             }
           </div>
         `
+          : modal.tab === "server"
+            ? `
+          <div class="sync-section">
+            <div class="sync-section-title">${tHtml("Your own sync server (VPS)")}</div>
+            <div class="sync-privacy-note">${tHtml("The server only stores an encrypted snapshot. It cannot read your accounts. Push and Pull are manual; before a Pull is applied you see a summary and confirm it. Proxy and settings stay on this device.")}</div>
+            <input id="sync-server-url" class="modal-input" maxlength="512" placeholder="${tHtml("Sync server URL (https://sync.example.com)")}" value="${escapeHtml(modal.serverUrlDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+            <input id="sync-server-pair-code" class="modal-input" maxlength="128" placeholder="${tHtml("Pairing code (once per device)")}" value="${escapeHtml(modal.serverPairCodeDraft)}" autocomplete="off" spellcheck="false" ${busyAny ? "disabled" : ""} />
+            <input id="sync-server-pass" class="modal-input" type="password" maxlength="256" placeholder="${tHtml("Sync passphrase (at least 12 characters)")}" value="${escapeHtml(modal.serverPassDraft)}" autocomplete="off" ${busyAny ? "disabled" : ""} />
+            <div class="modal-hint">${tHtml("If you forget the passphrase, the snapshot on the server cannot be opened. Keep it somewhere safe.")}</div>
+            <div class="modal-hint">${escapeHtml(state.syncServer?.paired ? t("Paired") : t("Not paired yet"))} · ${escapeHtml(state.syncServer?.hasKey ? t("Passphrase key saved on this device") : t("No passphrase key on this device yet"))} · ${tHtml("Last snapshot version {0}", state.syncServer?.lastVersion ?? 0)}</div>
+            ${state.syncServer?.lastStatus ? `<div class="modal-hint">${escapeHtml(state.syncServer.lastStatus)}</div>` : ""}
+            <div class="sync-ops-row">
+              <button id="sync-server-save-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.serverBusy ? t("Saving...") : t("Save & pair")}</button>
+              <button id="sync-server-push-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.serverBusy ? t("Pushing...") : t("Push snapshot")}</button>
+              <button id="sync-server-pull-btn" class="btn" type="button" ${busyAny ? "disabled" : ""}>${modal.serverBusy ? t("Checking server...") : t("Preview Pull")}</button>
+            </div>
+            ${modal.serverHint ? `<div class="modal-hint">${escapeHtml(modal.serverHint)}</div>` : ""}
+            ${
+              modal.serverDiff
+                ? `<div class="sync-summary-box">${tHtml("Pull summary (version {0}): {1} new accounts, {2} changed accounts, {3} deleted accounts, {4} new groups, {5} changed groups, {6} deleted groups, {7} new messages, {8} sessions updated, {9} other changes. Nothing is applied until you confirm.", modal.serverDiff.remoteVersion, modal.serverDiff.newAccounts, modal.serverDiff.changedAccounts, modal.serverDiff.deletedAccounts, modal.serverDiff.newGroups, modal.serverDiff.changedGroups, modal.serverDiff.deletedGroups, modal.serverDiff.newMessages, modal.serverDiff.cookieUpdates, modal.serverDiff.otherChanges)}</div>
+            <div class="sync-ops-row">
+              <button id="sync-server-confirm-btn" class="btn primary" type="button" ${busyAny ? "disabled" : ""}>${modal.serverBusy ? t("Applying...") : t("Apply Pull")}</button>
+            </div>`
+                : ""
+            }
+          </div>
+        `
           : `
           <div class="sync-section">
             <div class="sync-section-title">${tHtml("导出加密备份（.maam）")}</div>
@@ -10783,13 +10820,15 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="sync-tabs">
             <button id="sync-tab-lan" class="sync-tab-btn ${modal.tab === "lan" ? "active" : ""}" type="button" ${busyAny ? "disabled" : ""}>${tHtml("扫码 / 局域网")}</button>
             <button id="sync-tab-webdav" class="sync-tab-btn ${modal.tab === "webdav" ? "active" : ""}" type="button" ${busyAny ? "disabled" : ""}>${tHtml("WebDAV 云同步")}</button>
+            <button id="sync-tab-server" class="sync-tab-btn ${modal.tab === "server" ? "active" : ""}" type="button" ${busyAny ? "disabled" : ""}>${tHtml("Sync server")}</button>
             <button id="sync-tab-file" class="sync-tab-btn ${modal.tab === "file" ? "active" : ""}" type="button" ${busyAny ? "disabled" : ""}>${tHtml("加密备份文件")}</button>
           </div>
+          ${modal.tab === "server" ? "" : `
           <label class="sync-relay-toggle">
             <input id="sync-include-proxy-toggle" type="checkbox" ${modal.includeProxy ? "checked" : ""} ${busyAny ? "disabled" : ""} />
             <span>${tHtml("同步 / 导出时包含账号代理配置（默认关闭，跨设备建议关闭）")}</span>
           </label>
-          ${syncAccountPickerHtml}
+          ${syncAccountPickerHtml}`}
           ${tabBody}
           ${
             summary
@@ -17883,6 +17922,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       webdavAutoIntervalMins: state.settings.webdav?.autoPushIntervalMins ?? 15,
       webdavAutoIncludeProxy: Boolean(state.settings.webdav?.autoIncludeProxy),
       webdavHint: undefined,
+      serverUrlDraft: state.syncServer?.serverUrl ?? "",
+      serverPairCodeDraft: "",
+      serverPassDraft: "",
+      serverHint: undefined,
+      serverDiff: null,
       fileExportPassDraft: "",
       fileExportResult: null,
       fileImportJsonDraft: "",
@@ -21948,6 +21992,135 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.copyHint = undefined;
     modal.webdavHint = undefined;
     render();
+  });
+
+
+  document.querySelector("#sync-tab-server")?.addEventListener("click", () => {
+    if (modal.kind !== "sync") return;
+    modal.tab = "server";
+    modal.error = undefined;
+    modal.copyHint = undefined;
+    modal.webdavHint = undefined;
+    render();
+  });
+
+  document.querySelector<HTMLInputElement>("#sync-server-url")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "sync") return;
+    modal.serverUrlDraft = (ev.currentTarget as HTMLInputElement).value;
+    modal.error = undefined;
+  });
+  document.querySelector<HTMLInputElement>("#sync-server-pair-code")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "sync") return;
+    modal.serverPairCodeDraft = (ev.currentTarget as HTMLInputElement).value;
+    modal.error = undefined;
+  });
+  document.querySelector<HTMLInputElement>("#sync-server-pass")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "sync") return;
+    modal.serverPassDraft = (ev.currentTarget as HTMLInputElement).value;
+    modal.error = undefined;
+  });
+
+  document.querySelector("#sync-server-save-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "sync" || cur.serverBusy) return;
+    cur.serverBusy = true;
+    cur.error = undefined;
+    cur.serverHint = undefined;
+    render();
+    try {
+      const res = await invoke<SyncServerActionResult>("configure_sync_server", {
+        url: cur.serverUrlDraft.trim(),
+        pairCode: cur.serverPairCodeDraft.trim(),
+        passphrase: cur.serverPassDraft,
+      });
+      snapshot = res.snapshot;
+      syncViewModeFromSnapshot(snapshot);
+      if (modal === cur) {
+        cur.serverHint = res.message;
+        cur.serverPairCodeDraft = "";
+        cur.serverPassDraft = "";
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      if (modal === cur) {
+        cur.serverBusy = false;
+        render();
+      }
+    }
+  });
+
+  document.querySelector("#sync-server-push-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "sync" || cur.serverBusy) return;
+    cur.serverBusy = true;
+    cur.error = undefined;
+    cur.serverHint = undefined;
+    cur.serverDiff = null;
+    render();
+    try {
+      const res = await invoke<SyncServerActionResult>("push_sync_server");
+      snapshot = res.snapshot;
+      syncViewModeFromSnapshot(snapshot);
+      if (modal === cur) cur.serverHint = res.message;
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      if (modal === cur) {
+        cur.serverBusy = false;
+        render();
+      }
+    }
+  });
+
+  document.querySelector("#sync-server-pull-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "sync" || cur.serverBusy) return;
+    cur.serverBusy = true;
+    cur.error = undefined;
+    cur.serverHint = undefined;
+    cur.serverDiff = null;
+    render();
+    try {
+      const res = await invoke<SyncPullPreviewResult>("preview_pull_sync_server", {
+        passphrase: cur.serverPassDraft,
+      });
+      snapshot = res.snapshot;
+      syncViewModeFromSnapshot(snapshot);
+      if (modal === cur) cur.serverDiff = res.diff;
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      if (modal === cur) {
+        cur.serverBusy = false;
+        render();
+      }
+    }
+  });
+
+  document.querySelector("#sync-server-confirm-btn")?.addEventListener("click", async () => {
+    const cur = modal;
+    if (cur.kind !== "sync" || cur.serverBusy) return;
+    cur.serverBusy = true;
+    cur.error = undefined;
+    render();
+    try {
+      const res = await invoke<SyncServerActionResult>("confirm_pull_sync_server");
+      snapshot = res.snapshot;
+      syncViewModeFromSnapshot(snapshot);
+      if (modal === cur) {
+        cur.serverHint = res.message;
+        cur.serverDiff = null;
+        cur.serverPassDraft = "";
+      }
+    } catch (err) {
+      if (modal === cur) cur.error = String(err);
+    } finally {
+      if (modal === cur) {
+        cur.serverBusy = false;
+        render();
+      }
+    }
   });
 
   document.querySelector<HTMLInputElement>("#sync-webdav-url")?.addEventListener("input", (ev) => {

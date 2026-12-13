@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-confirm-pull-sync-server"
+description = "Enables the confirm_pull_sync_server command without any pre-configured scope."
+commands.allow = ["confirm_pull_sync_server"]
+
+[[permission]]
+identifier = "deny-confirm-pull-sync-server"
+description = "Denies the confirm_pull_sync_server command without any pre-configured scope."
+commands.deny = ["confirm_pull_sync_server"]

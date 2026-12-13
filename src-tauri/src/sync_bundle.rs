@@ -1100,7 +1100,7 @@ fn build_webdav_headers(
   headers
 }
 
-async fn webdav_http_request(
+pub(crate) async fn webdav_http_request(
   app: &tauri::AppHandle,
   method: &str,
   url: &str,
@@ -1276,6 +1276,297 @@ pub async fn download_webdav_bundle(
   }
 }
 
+// --- Stack v0.5.62: sync server tahap A (zero-knowledge snapshot) ---
+// Envelope v2: Argon2id (m=64 MiB, t=3, p=1) -> AES-256-GCM.
+// Passphrase tidak pernah dikirim ke server; server hanya menyimpan
+// blob + versi. Kunci turunan disimpan di perangkat (sync-server.json).
+
+pub const SYNC_V2_MAGIC: &str = "STACK_SYNC";
+pub const ARGON2_M_KIB: u32 = 64 * 1024;
+pub const ARGON2_T: u32 = 3;
+pub const ARGON2_P: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncV2Envelope {
+  pub magic: String,
+  pub version: u32,
+  pub kdf: String,
+  pub m_kib: u32,
+  pub t_cost: u32,
+  pub p_cost: u32,
+  pub cipher: String,
+  pub salt_b64: String,
+  pub nonce_b64: String,
+  pub ciphertext_b64: String,
+  pub created_at_ms: u64,
+  pub account_count: usize,
+}
+
+pub fn validate_sync_server_passphrase(raw: &str) -> Result<String, String> {
+  let trimmed = raw.trim();
+  if trimmed.chars().count() < 12 {
+    return Err(crate::ui_strings::tr(
+      "The sync passphrase needs at least 12 characters",
+    ));
+  }
+  if trimmed.len() > 256 {
+    return Err(crate::ui_strings::tr("The sync passphrase is too long"));
+  }
+  Ok(trimmed.to_string())
+}
+
+pub fn derive_sync_key(
+  passphrase: &str,
+  salt: &[u8],
+  m_kib: u32,
+  t_cost: u32,
+  p_cost: u32,
+) -> Result<[u8; 32], String> {
+  let params = argon2::Params::new(m_kib, t_cost, p_cost, Some(32))
+    .map_err(|_| crate::ui_strings::tr("Invalid sync encryption parameters"))?;
+  let argon = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+  let mut key = [0u8; 32];
+  argon
+    .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+    .map_err(|_| crate::ui_strings::tr("Failed to derive the sync key"))?;
+  Ok(key)
+}
+
+pub fn encrypt_sync_v2(
+  payload: &crate::sync_v2::SyncV2Payload,
+  key: &[u8; 32],
+  salt: &[u8],
+) -> Result<String, String> {
+  let plaintext =
+    serde_json::to_vec(payload).map_err(|e| format!("Failed to serialize sync data: {e}"))?;
+  let mut nonce_bytes = [0u8; 12];
+  OsRng.fill_bytes(&mut nonce_bytes);
+  let cipher = Aes256Gcm::new_from_slice(key)
+    .map_err(|_| crate::ui_strings::tr("Failed to initialize the encryptor"))?;
+  let ciphertext = cipher
+    .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_ref())
+    .map_err(|_| crate::ui_strings::tr("Failed to encrypt sync data"))?;
+  let env = SyncV2Envelope {
+    magic: SYNC_V2_MAGIC.to_string(),
+    version: 2,
+    kdf: "argon2id".to_string(),
+    m_kib: ARGON2_M_KIB,
+    t_cost: ARGON2_T,
+    p_cost: ARGON2_P,
+    cipher: "aes-256-gcm".to_string(),
+    salt_b64: B64.encode(salt),
+    nonce_b64: B64.encode(nonce_bytes),
+    ciphertext_b64: B64.encode(ciphertext),
+    created_at_ms: payload.exported_at_ms,
+    account_count: payload.bundle.accounts.len(),
+  };
+  let out =
+    serde_json::to_string(&env).map_err(|e| format!("Failed to build the encrypted package: {e}"))?;
+  if out.len() > crate::sync_v2::MAX_SYNC_V2_BODY_BYTES {
+    return Err(crate::ui_strings::tr(
+      "The sync snapshot exceeds the 32 MB limit. Media blobs arrive in stage B.",
+    ));
+  }
+  Ok(out)
+}
+
+pub fn parse_sync_v2_envelope(blob: &str) -> Result<SyncV2Envelope, String> {
+  if blob.len() > crate::sync_v2::MAX_SYNC_V2_BODY_BYTES {
+    return Err(crate::ui_strings::tr("The sync snapshot exceeds the size limit"));
+  }
+  let env: SyncV2Envelope = serde_json::from_str(blob.trim())
+    .map_err(|_| crate::ui_strings::tr("Invalid sync snapshot format"))?;
+  if env.magic != SYNC_V2_MAGIC || env.version != 2 || env.kdf != "argon2id"
+    || env.cipher != "aes-256-gcm"
+  {
+    return Err(crate::ui_strings::tr("Sync snapshot version is not supported"));
+  }
+  if !(8 * 1024..=256 * 1024).contains(&env.m_kib)
+    || !(1..=10).contains(&env.t_cost)
+    || !(1..=8).contains(&env.p_cost)
+  {
+    return Err(crate::ui_strings::tr("Invalid sync encryption parameters"));
+  }
+  Ok(env)
+}
+
+pub fn decrypt_sync_v2_with_key(
+  env: &SyncV2Envelope,
+  key: &[u8; 32],
+) -> Result<crate::sync_v2::SyncV2Payload, String> {
+  let nonce_bytes = B64
+    .decode(env.nonce_b64.trim())
+    .map_err(|_| crate::ui_strings::tr("Sync snapshot data is damaged"))?;
+  let ciphertext = B64
+    .decode(env.ciphertext_b64.trim())
+    .map_err(|_| crate::ui_strings::tr("Sync snapshot data is damaged"))?;
+  if nonce_bytes.len() != 12 {
+    return Err(crate::ui_strings::tr("Sync snapshot data is damaged"));
+  }
+  let cipher = Aes256Gcm::new_from_slice(key)
+    .map_err(|_| crate::ui_strings::tr("Failed to initialize the decryptor"))?;
+  let plaintext = cipher
+    .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_ref())
+    .map_err(|_| crate::ui_strings::tr("Wrong passphrase or the sync snapshot is damaged"))?;
+  serde_json::from_slice(&plaintext)
+    .map_err(|_| crate::ui_strings::tr("Failed to parse the sync snapshot content"))
+}
+
+pub fn normalize_sync_server_url(raw: &str) -> Result<String, String> {
+  let trimmed = raw.trim().trim_end_matches('/');
+  if trimmed.is_empty() {
+    return Err(crate::ui_strings::tr("Enter your sync server URL"));
+  }
+  let candidate = if trimmed.contains("://") {
+    trimmed.to_string()
+  } else {
+    format!("https://{trimmed}")
+  };
+  let parsed = Url::parse(&candidate)
+    .map_err(|_| crate::ui_strings::tr("Invalid sync server URL format"))?;
+  let host = parsed.host_str().unwrap_or("").to_string();
+  let allow_http = parsed.scheme() == "http" && is_local_or_private_host(&host);
+  if parsed.scheme() != "https" && !allow_http {
+    return Err(crate::ui_strings::tr(
+      "The sync server must use HTTPS (HTTP is only allowed on a local network)",
+    ));
+  }
+  if !parsed.username().is_empty() || parsed.password().is_some() {
+    return Err(crate::ui_strings::tr("Do not put credentials in the sync server URL"));
+  }
+  if parsed.query().is_some() || parsed.fragment().is_some() {
+    return Err(crate::ui_strings::tr("The sync server URL should not contain a query or fragment"));
+  }
+  Ok(candidate.trim_end_matches('/').to_string())
+}
+
+fn sync_server_headers(token: &str) -> HashMap<String, String> {
+  let mut headers = HashMap::new();
+  headers.insert("Authorization".to_string(), format!("Bearer {token}"));
+  headers.insert("Content-Type".to_string(), "application/json".to_string());
+  headers
+}
+
+pub async fn sync_server_pair(
+  app: &tauri::AppHandle,
+  base_url: &str,
+  pair_code: &str,
+) -> Result<(String, String), String> {
+  let body = serde_json::json!({ "code": pair_code.trim() }).to_string();
+  let mut headers = HashMap::new();
+  headers.insert("Content-Type".to_string(), "application/json".to_string());
+  let (status, text) =
+    webdav_http_request(app, "POST", &format!("{base_url}/v1/pair"), headers, Some(body)).await?;
+  if status == 401 || status == 403 {
+    return Err(crate::ui_strings::tr("The pairing code was rejected by the sync server"));
+  }
+  if !(200..300).contains(&status) {
+    return Err(crate::ui_strings::tr_fmt(
+      "Sync server error (HTTP {status})",
+      &[&status.to_string()],
+    ));
+  }
+  let value: serde_json::Value = serde_json::from_str(&text)
+    .map_err(|_| crate::ui_strings::tr("Invalid response from the sync server"))?;
+  let token = value.get("token").and_then(|v| v.as_str()).unwrap_or("").to_string();
+  let device_id = value
+    .get("deviceId")
+    .and_then(|v| v.as_str())
+    .unwrap_or("")
+    .to_string();
+  if token.is_empty() {
+    return Err(crate::ui_strings::tr("Invalid response from the sync server"));
+  }
+  Ok((token, device_id))
+}
+
+/// Ok(None) = belum ada snapshot di server.
+pub async fn sync_server_get_snapshot(
+  app: &tauri::AppHandle,
+  base_url: &str,
+  token: &str,
+) -> Result<Option<(u64, String)>, String> {
+  let (status, text) = webdav_http_request(
+    app,
+    "GET",
+    &format!("{base_url}/v1/snapshot"),
+    sync_server_headers(token),
+    None,
+  )
+  .await?;
+  match status {
+    404 => Ok(None),
+    401 | 403 => Err(crate::ui_strings::tr(
+      "The sync server rejected this device. Pair it again.",
+    )),
+    200..=299 => {
+      let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|_| crate::ui_strings::tr("Invalid response from the sync server"))?;
+      let version = value.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
+      let blob = value
+        .get("blob")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+      if version == 0 || blob.is_empty() {
+        return Err(crate::ui_strings::tr("Invalid response from the sync server"));
+      }
+      Ok(Some((version, blob)))
+    }
+    _ => Err(crate::ui_strings::tr_fmt(
+      "Sync server error (HTTP {status})",
+      &[&status.to_string()],
+    )),
+  }
+}
+
+pub async fn sync_server_put_snapshot(
+  app: &tauri::AppHandle,
+  base_url: &str,
+  token: &str,
+  blob: String,
+  if_match_version: u64,
+) -> Result<u64, String> {
+  let mut headers = sync_server_headers(token);
+  if if_match_version == 0 {
+    headers.insert("If-None-Match".to_string(), "*".to_string());
+  } else {
+    headers.insert("If-Match".to_string(), format!("\"{if_match_version}\""));
+  }
+  let (status, text) = webdav_http_request(
+    app,
+    "PUT",
+    &format!("{base_url}/v1/snapshot"),
+    headers,
+    Some(blob),
+  )
+  .await?;
+  match status {
+    200..=299 => {
+      let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|_| crate::ui_strings::tr("Invalid response from the sync server"))?;
+      value
+        .get("version")
+        .and_then(|v| v.as_u64())
+        .filter(|v| *v > 0)
+        .ok_or_else(|| crate::ui_strings::tr("Invalid response from the sync server"))
+    }
+    409 => Err(crate::ui_strings::tr(
+      "The server snapshot changed on another device. Pull first, then push again.",
+    )),
+    401 | 403 => Err(crate::ui_strings::tr(
+      "The sync server rejected this device. Pair it again.",
+    )),
+    413 => Err(crate::ui_strings::tr("The sync snapshot exceeds the server size limit")),
+    _ => Err(crate::ui_strings::tr_fmt(
+      "Sync server error (HTTP {status})",
+      &[&status.to_string()],
+    )),
+  }
+}
+
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -1342,6 +1633,42 @@ mod tests {
       dec.account_cookies["muse:11111111-1111-4111-8111-111111111111"][0].value,
       "secret-val"
     );
+  }
+
+  #[test]
+  fn sync_v2_encryption_roundtrip_and_wrong_passphrase_fails() {
+    let payload = crate::sync_v2::SyncV2Payload {
+      schema_version: crate::sync_v2::SYNC_V2_SCHEMA,
+      exported_at_ms: 123,
+      device_id: "dev-a".to_string(),
+      bundle: SyncBundlePayload {
+        schema_version: 1,
+        exported_at_ms: 123,
+        source_platform: "android".to_string(),
+        accounts: Vec::new(),
+        account_cookies: std::collections::BTreeMap::new(),
+        group_chats: Vec::new(),
+        external_agents: Vec::new(),
+        cue_direct_chats: Vec::new(),
+        custom_providers: Vec::new(),
+        prompt_templates: Vec::new(),
+      },
+      meta: Default::default(),
+    };
+    let salt = [7u8; 16];
+    let key = derive_sync_key("passphrase-yang-panjang", &salt, 8192, 1, 1).unwrap();
+    let blob = encrypt_sync_v2(&payload, &key, &salt).unwrap();
+    assert!(!blob.contains("passphrase-yang-panjang"));
+    let env = parse_sync_v2_envelope(&blob).unwrap();
+    let wrong = derive_sync_key("passphrase-yang-salah!!", &salt, 8192, 1, 1).unwrap();
+    assert!(decrypt_sync_v2_with_key(&env, &wrong).is_err());
+    let back = decrypt_sync_v2_with_key(&env, &key).unwrap();
+    assert_eq!(back.exported_at_ms, 123);
+    assert!(validate_sync_server_passphrase("pendek").is_err());
+    assert!(validate_sync_server_passphrase("dua belas karakter").is_ok());
+    assert!(normalize_sync_server_url("sync.example.com").is_ok());
+    assert!(normalize_sync_server_url("http://sync.example.com").is_err());
+    assert!(normalize_sync_server_url("http://192.168.1.5:8787").is_ok());
   }
 
   #[test]

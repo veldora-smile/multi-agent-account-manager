@@ -451,6 +451,7 @@ export interface ManagerSnapshot {
   // Stack v0.5.55 (Ngobrol Tahap 2): live Ngobrol rounds (progress
   // k/N + Berhenti button). Empty/absent when no round is running.
   ngobrolRounds?: NgobrolRoundInfo[];
+  syncServer?: SyncServerPublicState;
 }
 
 export interface NgobrolRoundInfo {
@@ -581,4 +582,38 @@ export interface MediaPreviewResult {
   truncated: boolean;
   bytesBase64: string | null;
   tooLargeForBytes: boolean;
+}
+
+export interface SyncServerPublicState {
+  serverUrl: string;
+  paired: boolean;
+  hasKey: boolean;
+  lastVersion: number;
+  lastSyncAtMs: number;
+  lastStatus: string;
+}
+
+export interface SyncDiffSummary {
+  newAccounts: number;
+  changedAccounts: number;
+  deletedAccounts: number;
+  newGroups: number;
+  changedGroups: number;
+  deletedGroups: number;
+  newMessages: number;
+  cookieUpdates: number;
+  otherChanges: number;
+  remoteVersion: number;
+  remoteExportedAtMs: number;
+}
+
+export interface SyncServerActionResult {
+  snapshot: ManagerSnapshot;
+  message: string;
+  version: number;
+}
+
+export interface SyncPullPreviewResult {
+  snapshot: ManagerSnapshot;
+  diff: SyncDiffSummary;
 }
