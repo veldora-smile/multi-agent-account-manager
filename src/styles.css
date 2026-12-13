@@ -15360,3 +15360,222 @@ button.direct-msg-quote {
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
 }
 .wx-mobile .cue-direct-actions { flex-shrink: 0; flex-wrap: nowrap; }
+
+/* ===== Stack v0.5.67 ===== */
+/* --- 1. Chat header pill: ONE fixed geometry for group + direct +
+   API/CLI. The direct chat is a fullscreen overlay whose old rule
+   put the status-bar offset into padding-top, stretching the pill
+   tall/oval; the offset is margin now, height never changes.
+   Name/subtitle/badge ellipsize inside; search/... stay circles. --- */
+.wx-mobile .wx-mob-chat-header,
+.wx-mobile .wx-mob-group-header {
+  height: 56px;
+  min-height: 56px;
+  max-height: 56px;
+  box-sizing: border-box;
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  align-items: center;
+  margin: 10px 12px 4px;
+  padding: 8px 10px;
+  border-radius: 999px;
+}
+.wx-mobile .direct-fullscreen-overlay .wx-mob-chat-header {
+  margin-top: calc(max(env(safe-area-inset-top, 0px), 48px) + 6px);
+  padding: 8px 10px;
+}
+:root[data-platform="ios"] .wx-mobile .direct-fullscreen-overlay .wx-mob-chat-header {
+  margin-top: calc(env(safe-area-inset-top, 0px) + 6px);
+  padding: 8px 10px;
+}
+.wx-mobile .wx-mob-group-top-row { height: 40px; min-width: 0; }
+.wx-mobile .wx-mob-group-left,
+.wx-mobile .cue-direct-identity {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  align-items: center;
+}
+.wx-mobile .wx-mob-group-avatars {
+  flex: 0 0 auto;
+  max-width: 68px;
+  overflow: hidden;
+}
+.wx-mobile .wx-mob-group-title-btn { min-width: 0; overflow: hidden; }
+.wx-mobile .wx-mob-group-title-line { max-width: 100%; min-width: 0; }
+.wx-mobile .wx-mob-group-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  line-height: 1.15;
+}
+.wx-mobile .wx-mob-group-title-btn .wx-group-count-txt {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wx-mobile .cue-direct-title-col {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  gap: 1px;
+}
+.wx-mobile .cue-direct-title-row {
+  flex-wrap: nowrap;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  align-items: center;
+}
+.wx-mobile .cue-direct-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15.5px;
+  font-weight: 750;
+  line-height: 1.15;
+}
+/* Badge (API · model) shrinks first and ellipsizes; it never pushes
+   the pill wider or the action buttons out. */
+.wx-mobile .cue-direct-title-row > :not(.cue-direct-name) {
+  flex: 0 2 auto;
+  min-width: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.wx-mobile .cue-direct-title-row .ext-badge {
+  display: inline-block;
+  line-height: 1.5;
+}
+.wx-mobile .cue-direct-sub {
+  display: block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  line-height: 1.25;
+}
+.wx-mobile .cue-direct-sub > * {
+  display: inline-block;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: top;
+}
+.wx-mobile .cue-direct-identity .avatar,
+.wx-mobile .cue-direct-identity .cue-direct-avatar,
+.wx-mobile .cue-direct-identity .cue-direct-logo,
+.wx-mobile .mobile-chat-back-btn {
+  flex: 0 0 auto;
+}
+.wx-mobile .wx-mob-group-right,
+.wx-mobile .wx-mob-hdr-ops {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  align-items: center;
+}
+.wx-mobile .wx-mob-group-right .wx-hdr-btn,
+.wx-mobile .wx-mob-hdr-ops .wx-hdr-btn,
+.wx-mobile .mobile-chat-back-btn {
+  width: 40px;
+  height: 40px;
+  flex: 0 0 40px;
+  border-radius: 50%;
+  padding: 0;
+}
+
+/* --- 2. Lightbox pinch/pan: transform-driven, no scroll stage. --- */
+.media-lightbox-stage {
+  overflow: hidden;
+  touch-action: none;
+}
+.media-lightbox-img {
+  max-width: 100%;
+  max-height: 100%;
+  transition: transform 180ms ease-out;
+  will-change: transform;
+  user-select: none;
+  -webkit-user-select: none;
+  -webkit-user-drag: none;
+}
+.media-lightbox-stage.is-gesturing .media-lightbox-img {
+  transition: none;
+}
+.media-lightbox-stage.is-zoomed {
+  align-items: center;
+  justify-content: center;
+}
+.media-lightbox-stage.is-zoomed .media-lightbox-img {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  cursor: grab;
+}
+
+/* --- 3. Global chat background (preset/photo, all chats). --- */
+:root[data-chat-bg="preset"] .group-chat-stage,
+:root[data-chat-bg="photo"] .group-chat-stage,
+:root[data-chat-bg="preset"] .cue-direct-stage,
+:root[data-chat-bg="photo"] .cue-direct-stage,
+:root[data-chat-bg="preset"] .cue-direct-modal,
+:root[data-chat-bg="photo"] .cue-direct-modal,
+:root[data-chat-bg="preset"] .group-messages,
+:root[data-chat-bg="photo"] .group-messages {
+  background: var(--chat-bg-layer);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+}
+.chat-bg-panel {
+  padding: 10px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.chat-bg-panel-hint {
+  font-size: 12.5px;
+  color: var(--text-sub);
+}
+.chat-bg-swatches {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 8px;
+}
+.chat-bg-swatch {
+  height: 52px;
+  border-radius: 16px;
+  border: 2px solid transparent;
+  cursor: pointer;
+  display: flex;
+  align-items: flex-end;
+  padding: 6px 8px;
+  box-shadow: inset 0 0 0 1px rgba(20, 30, 22, 0.12);
+}
+.chat-bg-swatch span {
+  font-size: 11px;
+  font-weight: 700;
+  color: #ffffff;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+}
+.chat-bg-swatch.active {
+  border-color: var(--primary);
+  box-shadow: 0 0 0 2px var(--primary-soft);
+}
+.chat-bg-actions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.chat-bg-actions .btn {
+  min-height: 40px;
+  border-radius: 999px;
+  padding: 0 16px;
+}

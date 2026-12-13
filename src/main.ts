@@ -1969,10 +1969,81 @@ let mediaLightbox: {
     groupId: string | null;
   }>;
   index: number;
-  zoomed: boolean;
-  zoomOrigin?: { x: number; y: number };
+  // Stack v0.5.67: real pinch/pan transform (was a boolean 180% zoom).
+  scale: number;
+  panX: number;
+  panY: number;
 } | null = null;
 let lastLightboxStepKey: string | null = null;
+
+const LIGHTBOX_MIN_SCALE = 1;
+const LIGHTBOX_MAX_SCALE = 4;
+const LIGHTBOX_DOUBLE_TAP_SCALE = 2.5;
+
+/** Stack v0.5.67 (pure): pinch/pan/double-tap math for the lightbox.
+ * Transform is translate(panX, panY) scale(scale) around the stage
+ * centre. Node-tested verbatim. */
+function lightboxClampScale(scale: number): number {
+  if (!Number.isFinite(scale)) return LIGHTBOX_MIN_SCALE;
+  return Math.max(LIGHTBOX_MIN_SCALE, Math.min(LIGHTBOX_MAX_SCALE, scale));
+}
+function lightboxClampPan(
+  scale: number,
+  panX: number,
+  panY: number,
+  stageW: number,
+  stageH: number
+): { panX: number; panY: number } {
+  const s = lightboxClampScale(scale);
+  const maxX = ((s - 1) * Math.max(0, stageW)) / 2;
+  const maxY = ((s - 1) * Math.max(0, stageH)) / 2;
+  return {
+    panX: Math.max(-maxX, Math.min(maxX, panX)),
+    panY: Math.max(-maxY, Math.min(maxY, panY)),
+  };
+}
+function lightboxPinchTransform(
+  start: { scale: number; panX: number; panY: number },
+  startDist: number,
+  curDist: number,
+  startMid: { x: number; y: number },
+  curMid: { x: number; y: number },
+  stageW: number,
+  stageH: number
+): { scale: number; panX: number; panY: number } {
+  const scale = lightboxClampScale(
+    (start.scale * curDist) / Math.max(1, startDist)
+  );
+  // Keep the image point under the starting midpoint under the
+  // current midpoint (focal pinch + two-finger pan in one move).
+  const px = (startMid.x - start.panX) / Math.max(0.01, start.scale);
+  const py = (startMid.y - start.panY) / Math.max(0.01, start.scale);
+  const pan = lightboxClampPan(
+    scale,
+    curMid.x - scale * px,
+    curMid.y - scale * py,
+    stageW,
+    stageH
+  );
+  return { scale, panX: pan.panX, panY: pan.panY };
+}
+function lightboxDoubleTapTransform(
+  scale: number,
+  tapX: number,
+  tapY: number,
+  stageW: number,
+  stageH: number
+): { scale: number; panX: number; panY: number } {
+  if (scale > 1.01) return { scale: 1, panX: 0, panY: 0 };
+  const s = LIGHTBOX_DOUBLE_TAP_SCALE;
+  const pan = lightboxClampPan(s, -(s - 1) * tapX, -(s - 1) * tapY, stageW, stageH);
+  return { scale: s, panX: pan.panX, panY: pan.panY };
+}
+function lightboxSwipeStep(scale: number, dx: number, dy: number): number {
+  if (scale > 1.01) return 0;
+  if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy)) return dx < 0 ? 1 : -1;
+  return 0;
+}
 
 /** Stack v0.5.26 (W4/B8): diagnosis log viewer — view-only text filter
  * (applied straight to the <pre>, no re-render so focus is kept) and an
@@ -2062,6 +2133,166 @@ function cycleThemeMode(): void {
 }
 
 applyTheme();
+
+/** Stack v0.5.67: one global chat background for every chat (group,
+ * direct, API/CLI). Stored only in localStorage on this device —
+ * never in the synced store, so sync is untouched. A photo is
+ * downscaled before saving and gets a dark overlay layer so bubbles
+ * stay readable. */
+type ChatBackground =
+  | { kind: "default" }
+  | { kind: "preset"; presetId: string }
+  | { kind: "photo"; dataUrl: string };
+const CHAT_BG_STORAGE_KEY = "maam_chat_background_v1";
+const CHAT_BG_PRESETS: Array<{ id: string; label: string; css: string }> = [
+  { id: "sage", label: "Sage", css: "linear-gradient(160deg, #eef3ec, #dfe9dc 55%, #cfdfd0)" },
+  { id: "dark-sage", label: "Dark sage", css: "linear-gradient(160deg, #24352a, #18251d 60%, #101a14)" },
+  { id: "mist", label: "Mist", css: "linear-gradient(160deg, #f4f6f3, #e6ece7)" },
+  { id: "forest", label: "Forest", css: "linear-gradient(160deg, #2e4a38, #1d3327 55%, #14241b)" },
+  { id: "charcoal", label: "Charcoal", css: "linear-gradient(160deg, #2b2f2e, #191c1b)" },
+  { id: "dusk", label: "Dusk", css: "linear-gradient(160deg, #e8e2d5, #d9dfd2 50%, #b9c8b4)" },
+];
+
+/** Pure: validate a stored background; anything unknown -> default.
+ * Node-tested verbatim. */
+function parseChatBackground(raw: string | null): ChatBackground {
+  if (!raw) return { kind: "default" };
+  try {
+    const v = JSON.parse(raw) as Record<string, unknown>;
+    if (v.kind === "preset" && typeof v.presetId === "string") {
+      if (CHAT_BG_PRESETS.some((p) => p.id === v.presetId)) {
+        return { kind: "preset", presetId: v.presetId };
+      }
+      return { kind: "default" };
+    }
+    if (
+      v.kind === "photo" &&
+      typeof v.dataUrl === "string" &&
+      v.dataUrl.startsWith("data:image/") &&
+      v.dataUrl.length < 2_500_000
+    ) {
+      return { kind: "photo", dataUrl: v.dataUrl };
+    }
+  } catch {
+    // corrupted storage -> default
+  }
+  return { kind: "default" };
+}
+
+/** Pure: the CSS background layer for a choice (null = default).
+ * Photos always carry a dark overlay. Node-tested verbatim. */
+function chatBackgroundLayer(bg: ChatBackground): string | null {
+  if (bg.kind === "preset") {
+    return CHAT_BG_PRESETS.find((p) => p.id === bg.presetId)?.css ?? null;
+  }
+  if (bg.kind === "photo") {
+    return `linear-gradient(rgba(8, 12, 10, 0.48), rgba(8, 12, 10, 0.48)), url("${bg.dataUrl}")`;
+  }
+  return null;
+}
+
+function loadChatBackground(): ChatBackground {
+  try {
+    return parseChatBackground(localStorage.getItem(CHAT_BG_STORAGE_KEY));
+  } catch {
+    return { kind: "default" };
+  }
+}
+let chatBackground: ChatBackground = loadChatBackground();
+let chatBgPanelOpen = false;
+
+function applyChatBackground(): void {
+  const layer = chatBackgroundLayer(chatBackground);
+  document.documentElement.dataset.chatBg = chatBackground.kind;
+  if (layer) {
+    document.documentElement.style.setProperty("--chat-bg-layer", layer);
+  } else {
+    document.documentElement.style.removeProperty("--chat-bg-layer");
+  }
+}
+applyChatBackground();
+
+function setChatBackground(bg: ChatBackground): boolean {
+  try {
+    if (bg.kind === "default") {
+      localStorage.removeItem(CHAT_BG_STORAGE_KEY);
+    } else {
+      localStorage.setItem(CHAT_BG_STORAGE_KEY, JSON.stringify(bg));
+    }
+  } catch {
+    return false;
+  }
+  chatBackground = bg;
+  applyChatBackground();
+  return true;
+}
+
+function chatBackgroundLabel(): string {
+  if (chatBackground.kind === "photo") return t("My photo");
+  if (chatBackground.kind === "preset") {
+    const preset = CHAT_BG_PRESETS.find(
+      (p) => p.id === (chatBackground as { presetId: string }).presetId
+    );
+    return preset ? t(preset.label) : t("Default background");
+  }
+  return t("Default background");
+}
+
+function renderChatBackgroundPanel(): string {
+  const swatches = CHAT_BG_PRESETS.map((preset) => {
+    const active =
+      chatBackground.kind === "preset" && chatBackground.presetId === preset.id;
+    return `<button class="chat-bg-swatch${active ? " active" : ""}" type="button" data-chat-bg-preset="${preset.id}" style="background:${preset.css}" aria-label="${escapeHtml(t(preset.label))}" title="${escapeHtml(t(preset.label))}"><span>${escapeHtml(t(preset.label))}</span></button>`;
+  }).join("");
+  return `
+    <div class="chat-bg-panel">
+      <div class="chat-bg-panel-hint">${tHtml("Same background for every chat")}</div>
+      <div class="chat-bg-swatches">${swatches}</div>
+      <div class="chat-bg-actions">
+        <input class="chat-bg-file-input" type="file" accept="image/*" hidden />
+        <button class="btn chat-bg-photo-btn" type="button" data-chat-bg-photo="1">${tHtml("Use my photo")}</button>
+        <button class="btn" type="button" data-chat-bg-default="1" ${chatBackground.kind === "default" ? "disabled" : ""}>${tHtml("Back to default")}</button>
+      </div>
+    </div>`;
+}
+
+async function handleChatBackgroundPhoto(file: File): Promise<void> {
+  const dataUrl = await new Promise<string | null>((resolve) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const maxSide = 1280;
+        const ratio = Math.min(1, maxSide / Math.max(img.naturalWidth, img.naturalHeight, 1));
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(img.naturalWidth * ratio));
+        canvas.height = Math.max(1, Math.round(img.naturalHeight * ratio));
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          resolve(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL("image/jpeg", 0.82));
+      } catch {
+        resolve(null);
+      } finally {
+        URL.revokeObjectURL(url);
+      }
+    };
+    img.onerror = () => {
+      URL.revokeObjectURL(url);
+      resolve(null);
+    };
+    img.src = url;
+  });
+  if (!dataUrl || !setChatBackground({ kind: "photo", dataUrl })) {
+    setSnapshotNotice(t("That photo could not be saved. Try a smaller photo."));
+    return;
+  }
+  render();
+}
+
 systemDarkQuery.addEventListener("change", () => {
   if (themeMode === "system") {
     applyTheme();
@@ -10301,8 +10532,8 @@ function renderMediaLightbox(): string {
         <span class="media-lightbox-count">${lb.index + 1} / ${lb.items.length}</span>
         <button class="media-lightbox-close" id="media-lightbox-close-btn" type="button" aria-label="${tHtml("关闭")}">×</button>
       </div>
-      <div class="media-lightbox-stage ${lb.zoomed ? "is-zoomed" : ""}" id="media-lightbox-stage">
-        <img class="media-lightbox-img${stepClass}" src="${escapeHtml(cur.url)}" alt="${escapeHtml(cur.name)}"${lb.zoomed && lb.zoomOrigin ? ` style="transform-origin:${lb.zoomOrigin.x}% ${lb.zoomOrigin.y}%"` : ""} />
+      <div class="media-lightbox-stage ${lb.scale > 1.01 ? "is-zoomed" : ""}" id="media-lightbox-stage">
+        <img class="media-lightbox-img${stepClass}" src="${escapeHtml(cur.url)}" alt="${escapeHtml(cur.name)}" draggable="false" style="transform:translate(${lb.panX}px, ${lb.panY}px) scale(${lb.scale})" />
       </div>
       <div class="media-lightbox-caption">${escapeHtml(cur.name)}</div>
       <div class="media-lightbox-nav">
@@ -10682,6 +10913,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <option value="zh" lang="zh" ${getLanguage() === "zh" ? "selected" : ""}>中文</option>
             </select>
           </label>
+          <div class="setting-field">
+            <div class="setting-field-head">
+              <span class="modal-desc">${tHtml("Chat background")}</span>
+              <span class="modal-hint">${escapeHtml(chatBackgroundLabel())}</span>
+            </div>
+            ${renderChatBackgroundPanel()}
+          </div>
           <div class="notify-sound-panel">
             <div class="notify-sound-row">
               <span class="notify-sound-label">${tHtml("字体与界面缩放")}</span>
@@ -13255,6 +13493,16 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-val">${themeLabel(themeMode)}</span>
             <span class="me-cell-arrow">›</span>
           </button>
+          <button id="chat-bg-toggle-btn" class="me-cell" type="button">
+            <span class="me-cell-icon">${ICON_SETTINGS}</span>
+            <span class="me-cell-main">
+              <span class="me-cell-label">${tHtml("Chat background")}</span>
+              <span class="me-cell-sub">${tHtml("Same background for every chat")}</span>
+            </span>
+            <span class="me-cell-val">${escapeHtml(chatBackgroundLabel())}</span>
+            <span class="me-cell-arrow">${chatBgPanelOpen ? "▾" : "›"}</span>
+          </button>
+          ${chatBgPanelOpen ? renderChatBackgroundPanel() : ""}
           <button id="check-update-btn" class="me-cell" type="button">
             <span class="me-cell-icon">${ICON_UPDATE}</span>
             <span class="me-cell-main">
@@ -19797,7 +20045,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
         clicked.url = resolvedClicked ?? clicked.url;
         cancelSurfaceClose("lightbox");
-        mediaLightbox = { items, index, zoomed: false };
+        mediaLightbox = { items, index, scale: 1, panX: 0, panY: 0 };
         render();
         // Resolve the rest in the background so ‹ › / swipe show the
         // real asset URL (not a daemon/sandbox URL the webview cannot
@@ -19841,7 +20089,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     mediaLightbox = {
       ...mediaLightbox,
       index: (mediaLightbox.index + d + n) % n,
-      zoomed: false,
+      scale: 1,
+      panX: 0,
+      panY: 0,
     };
     render();
   };
@@ -19987,58 +20237,214 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   const lbStage = document.querySelector<HTMLElement>("#media-lightbox-stage");
   if (lbStage) {
-    let lbStartX = 0;
-    let lbStartY = 0;
-    let lbSwiped = false;
+    // Stack v0.5.67: pinch zoom (1-4x, focal), pan while zoomed,
+    // double-tap zoom/reset, swipe between photos only at scale 1.
+    // Gestures update the <img> transform in place (no render(), so
+    // the pinch stays smooth); state is mirrored into mediaLightbox
+    // so a snapshot re-render keeps the same transform.
+    const lbImg = lbStage.querySelector<HTMLImageElement>(".media-lightbox-img");
+    const applyLbTransform = (): void => {
+      if (!mediaLightbox || !lbImg) return;
+      lbImg.style.transform = `translate(${mediaLightbox.panX}px, ${mediaLightbox.panY}px) scale(${mediaLightbox.scale})`;
+      lbStage.classList.toggle("is-zoomed", mediaLightbox.scale > 1.01);
+    };
+    const stageCentre = (): { x: number; y: number; w: number; h: number } => {
+      const rect = lbStage.getBoundingClientRect();
+      return {
+        x: rect.left + rect.width / 2,
+        y: rect.top + rect.height / 2,
+        w: rect.width,
+        h: rect.height,
+      };
+    };
+    let lbTouchStartX = 0;
+    let lbTouchStartY = 0;
+    let lbTouchStartAt = 0;
+    let lbMoved = false;
+    let lbPinch: {
+      dist: number;
+      mid: { x: number; y: number };
+      scale: number;
+      panX: number;
+      panY: number;
+    } | null = null;
+    let lbPan: { x: number; y: number; panX: number; panY: number } | null = null;
+    let lbLastTapAt = 0;
+    let lbLastTapX = 0;
+    let lbLastTapY = 0;
+    const touchMid = (a: Touch, b: Touch): { x: number; y: number } => {
+      const c = stageCentre();
+      return {
+        x: (a.clientX + b.clientX) / 2 - c.x,
+        y: (a.clientY + b.clientY) / 2 - c.y,
+      };
+    };
+    const touchDist = (a: Touch, b: Touch): number =>
+      Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
     lbStage.addEventListener(
       "touchstart",
       (e) => {
-        const t0 = e.changedTouches[0];
-        lbStartX = t0.clientX;
-        lbStartY = t0.clientY;
-        lbSwiped = false;
+        if (!mediaLightbox) return;
+        lbStage.classList.add("is-gesturing");
+        if (e.touches.length === 2) {
+          lbPinch = {
+            dist: touchDist(e.touches[0], e.touches[1]),
+            mid: touchMid(e.touches[0], e.touches[1]),
+            scale: mediaLightbox.scale,
+            panX: mediaLightbox.panX,
+            panY: mediaLightbox.panY,
+          };
+          lbPan = null;
+          lbMoved = true;
+        } else if (e.touches.length === 1) {
+          const t0 = e.touches[0];
+          lbTouchStartX = t0.clientX;
+          lbTouchStartY = t0.clientY;
+          lbTouchStartAt = Date.now();
+          lbMoved = false;
+          lbPan =
+            mediaLightbox.scale > 1.01
+              ? { x: t0.clientX, y: t0.clientY, panX: mediaLightbox.panX, panY: mediaLightbox.panY }
+              : null;
+        }
       },
       { passive: true }
     );
     lbStage.addEventListener(
       "touchmove",
       (e) => {
-        const t0 = e.changedTouches[0];
-        if (Math.abs(t0.clientX - lbStartX) > 10 || Math.abs(t0.clientY - lbStartY) > 10) {
-          lbSwiped = true;
+        if (!mediaLightbox) return;
+        const c = stageCentre();
+        if (e.touches.length === 2 && lbPinch) {
+          e.preventDefault();
+          const next = lightboxPinchTransform(
+            lbPinch,
+            lbPinch.dist,
+            touchDist(e.touches[0], e.touches[1]),
+            lbPinch.mid,
+            touchMid(e.touches[0], e.touches[1]),
+            c.w,
+            c.h
+          );
+          mediaLightbox = { ...mediaLightbox, ...next };
+          applyLbTransform();
+        } else if (e.touches.length === 1) {
+          const t0 = e.touches[0];
+          if (
+            Math.abs(t0.clientX - lbTouchStartX) > 10 ||
+            Math.abs(t0.clientY - lbTouchStartY) > 10
+          ) {
+            lbMoved = true;
+          }
+          if (lbPan && mediaLightbox.scale > 1.01) {
+            e.preventDefault();
+            const pan = lightboxClampPan(
+              mediaLightbox.scale,
+              lbPan.panX + (t0.clientX - lbPan.x),
+              lbPan.panY + (t0.clientY - lbPan.y),
+              c.w,
+              c.h
+            );
+            mediaLightbox = { ...mediaLightbox, ...pan };
+            applyLbTransform();
+          }
         }
       },
-      { passive: true }
+      { passive: false }
     );
-    lbStage.addEventListener(
-      "touchend",
-      (e) => {
-        const t0 = e.changedTouches[0];
-        const dx = t0.clientX - lbStartX;
-        const dy = t0.clientY - lbStartY;
-        if (Math.abs(dx) > 60 && Math.abs(dx) > Math.abs(dy)) {
-          stepLightbox(dx < 0 ? 1 : -1);
+    const lbTouchEnd = (e: TouchEvent): void => {
+      if (!mediaLightbox) return;
+      if (e.touches.length === 1 && lbPinch) {
+        // Pinch -> one finger left: continue as pan, never swipe/tap.
+        const t0 = e.touches[0];
+        lbPinch = null;
+        lbTouchStartX = t0.clientX;
+        lbTouchStartY = t0.clientY;
+        lbMoved = true;
+        lbPan =
+          mediaLightbox.scale > 1.01
+            ? { x: t0.clientX, y: t0.clientY, panX: mediaLightbox.panX, panY: mediaLightbox.panY }
+            : null;
+        return;
+      }
+      if (e.touches.length > 0) return;
+      lbStage.classList.remove("is-gesturing");
+      const wasPinch = lbPinch !== null;
+      lbPinch = null;
+      lbPan = null;
+      if (mediaLightbox.scale <= 1.01 && (mediaLightbox.panX !== 0 || mediaLightbox.panY !== 0)) {
+        mediaLightbox = { ...mediaLightbox, scale: 1, panX: 0, panY: 0 };
+        applyLbTransform();
+      }
+      if (wasPinch) return;
+      const t0 = e.changedTouches[0];
+      if (!t0) return;
+      const dx = t0.clientX - lbTouchStartX;
+      const dy = t0.clientY - lbTouchStartY;
+      const step = lightboxSwipeStep(mediaLightbox.scale, dx, dy);
+      if (step !== 0) {
+        stepLightbox(step);
+        return;
+      }
+      // Double-tap: two short, still taps close together.
+      const now = Date.now();
+      if (!lbMoved && now - lbTouchStartAt < 300) {
+        if (
+          now - lbLastTapAt < 350 &&
+          Math.hypot(t0.clientX - lbLastTapX, t0.clientY - lbLastTapY) < 48
+        ) {
+          lbLastTapAt = 0;
+          const c = stageCentre();
+          const next = lightboxDoubleTapTransform(
+            mediaLightbox.scale,
+            t0.clientX - c.x,
+            t0.clientY - c.y,
+            c.w,
+            c.h
+          );
+          mediaLightbox = { ...mediaLightbox, ...next };
+          applyLbTransform();
+        } else {
+          lbLastTapAt = now;
+          lbLastTapX = t0.clientX;
+          lbLastTapY = t0.clientY;
         }
-      },
-      { passive: true }
-    );
-    // Tap toggles zoom; a swipe never toggles it (see lbSwiped above).
-    // Stack v0.5.46 (motion): zoom is a transform scale around the tap
-    // point (focal origin), transitioned in CSS.
-    lbStage.addEventListener("click", (e) => {
-      if (!mediaLightbox || lbSwiped) return;
-      const rect = lbStage.getBoundingClientRect();
-      const zoomOrigin = {
-        x: rect.width ? ((e.clientX - rect.left) / rect.width) * 100 : 50,
-        y: rect.height ? ((e.clientY - rect.top) / rect.height) * 100 : 50,
-      };
-      mediaLightbox = {
-        ...mediaLightbox,
-        zoomed: !mediaLightbox.zoomed,
-        zoomOrigin,
-      };
-      render();
+      }
+    };
+    lbStage.addEventListener("touchend", lbTouchEnd, { passive: true });
+    lbStage.addEventListener("touchcancel", lbTouchEnd, { passive: true });
+    // Desktop: double-click zoom/reset, wheel zoom around centre.
+    lbStage.addEventListener("dblclick", (e) => {
+      if (!mediaLightbox) return;
+      const c = stageCentre();
+      const next = lightboxDoubleTapTransform(
+        mediaLightbox.scale,
+        e.clientX - c.x,
+        e.clientY - c.y,
+        c.w,
+        c.h
+      );
+      mediaLightbox = { ...mediaLightbox, ...next };
+      applyLbTransform();
     });
+    lbStage.addEventListener(
+      "wheel",
+      (e) => {
+        if (!mediaLightbox) return;
+        e.preventDefault();
+        const c = stageCentre();
+        const scale = lightboxClampScale(
+          mediaLightbox.scale * (e.deltaY < 0 ? 1.12 : 1 / 1.12)
+        );
+        const pan =
+          scale <= 1.01
+            ? { panX: 0, panY: 0 }
+            : lightboxClampPan(scale, mediaLightbox.panX, mediaLightbox.panY, c.w, c.h);
+        mediaLightbox = { ...mediaLightbox, scale, ...pan };
+        applyLbTransform();
+      },
+      { passive: false }
+    );
   }
   const armMediaImg = (img: HTMLImageElement): void => {
     if (img.dataset.mediaArmed) return;
@@ -21637,6 +22043,39 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#theme-toggle-btn")?.addEventListener("click", () => {
     cycleThemeMode();
+  });
+
+  // Stack v0.5.67: chat background (Me panel + Settings modal share
+  // the panel markup; data-attribute binds cover both copies).
+  document.querySelector("#chat-bg-toggle-btn")?.addEventListener("click", () => {
+    chatBgPanelOpen = !chatBgPanelOpen;
+    render();
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-chat-bg-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const presetId = btn.dataset.chatBgPreset ?? "";
+      if (setChatBackground({ kind: "preset", presetId })) render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-chat-bg-default]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (setChatBackground({ kind: "default" })) render();
+    });
+  });
+  document.querySelectorAll<HTMLButtonElement>("[data-chat-bg-photo]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      btn
+        .closest(".chat-bg-panel")
+        ?.querySelector<HTMLInputElement>(".chat-bg-file-input")
+        ?.click();
+    });
+  });
+  document.querySelectorAll<HTMLInputElement>(".chat-bg-file-input").forEach((input) => {
+    input.addEventListener("change", () => {
+      const file = input.files?.[0];
+      input.value = "";
+      if (file) void handleChatBackgroundPhoto(file);
+    });
   });
 
   document.querySelector("#settings-btn")?.addEventListener("click", async () => {
@@ -26774,115 +27213,166 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
  * 1-on-1 account chat -> Messages list (root) -> double-tap to exit.
  * The in-app <- arrow keeps working exactly as before.
  */
+/** Stack v0.5.67 (pure): which layer one Android back press pops.
+ * Top surfaces (lightbox, file preview, video, sheets, header menus,
+ * topics) sit ABOVE the modal layer — on mobile the direct/API chat
+ * itself is a fullscreen modal, so checking the modal first closed
+ * the whole chat under an open photo (back once = chat gone, back
+ * twice = main menu). Node-tested verbatim. */
+function androidBackTopLayer(f: {
+  directTextSelect: boolean;
+  textSelect: boolean;
+  directSheet: boolean;
+  groupSheet: boolean;
+  chatRowMenu: boolean;
+  filePreview: boolean;
+  lightbox: boolean;
+  video: boolean;
+  topicsSheet: boolean;
+  directMenu: boolean;
+  groupMenu: boolean;
+  modelDropdown: boolean;
+  modal: boolean;
+  groupTools: boolean;
+  groupSearch: boolean;
+  targetPopover: boolean;
+  quickMenu: boolean;
+  groupStage: boolean;
+  providerStage: boolean;
+}): string {
+  if (f.directTextSelect) return "direct-text-select";
+  if (f.textSelect) return "text-select";
+  if (f.directSheet) return "direct-sheet";
+  if (f.groupSheet) return "group-sheet";
+  if (f.chatRowMenu) return "chat-row-menu";
+  if (f.filePreview) return "file-preview";
+  if (f.lightbox) return "lightbox";
+  if (f.video) return "video";
+  if (f.topicsSheet) return "topics-sheet";
+  if (f.directMenu) return "direct-menu";
+  if (f.groupMenu) return "group-menu";
+  if (f.modelDropdown) return "model-dropdown";
+  if (f.modal) return "modal";
+  if (f.groupTools) return "group-tools";
+  if (f.groupSearch) return "group-search";
+  if (f.targetPopover) return "target-popover";
+  if (f.quickMenu) return "quick-menu";
+  if (f.groupStage) return "group-stage";
+  if (f.providerStage) return "provider-stage";
+  return "exit-confirm";
+}
+
 function handleAndroidBackPress(): "handled" | "exit" {
   const s = snapshot;
   if (!s || !isMobilePlatform(s.platform)) return "exit";
-  // Stack v0.5.45 (B6-long-press): back closes the direct sheet /
-  // direct text-select FIRST — on mobile the direct chat itself is
-  // a fullscreen modal, so without this the modal branch below
-  // would close the whole chat under the open sheet. New state
-  // only; every existing branch keeps its order.
-  // Stack v0.5.48 (B): back from selection goes straight to the
-  // chat (one layer), never back to the action menu, never out of
-  // the group/direct chat.
-  if (directTextSelectMode) {
-    exitDirectTextSelectMode("back");
-    render();
-    return "handled";
-  }
-  if (textSelectMode) {
-    exitTextSelectMode("back");
-    render();
-    return "handled";
-  }
-  if (directActionSheet) {
-    dismissDirectActionSheetAnimated();
-    return "handled";
-  }
-  // Stack v0.5.64: back closes the open model dropdown first, the
-  // form underneath stays open.
   const extFormForBack = currentExtForm();
-  if (extFormForBack?.modelDropdownOpen) {
-    extFormForBack.modelDropdownOpen = false;
-    render();
-    return "handled";
+  const layer = androidBackTopLayer({
+    directTextSelect: Boolean(directTextSelectMode),
+    textSelect: Boolean(textSelectMode),
+    directSheet: Boolean(directActionSheet),
+    groupSheet: Boolean(groupActionSheet),
+    chatRowMenu: Boolean(chatRowMenu),
+    filePreview: Boolean(filePreview),
+    lightbox: Boolean(mediaLightbox),
+    video: Boolean(videoFullscreen),
+    topicsSheet: directTopicsSheetOpen,
+    directMenu: directHeaderMenuOpen,
+    groupMenu: mobileGroupHeaderMenuOpen,
+    modelDropdown: Boolean(extFormForBack?.modelDropdownOpen),
+    modal: modal.kind !== "none",
+    groupTools: mobileGroupToolsOpen,
+    groupSearch: groupSearchOpen,
+    targetPopover: groupTargetPopoverOpen,
+    quickMenu: mobileQuickMenuOpen,
+    groupStage:
+      viewMode === "groups" &&
+      !mobileGroupListOpen &&
+      Boolean(s.activeGroupId && s.groupChats.some((g) => g.id === s.activeGroupId)),
+    providerStage: viewMode === "provider" && Boolean(s.activeAccount),
+  });
+  switch (layer) {
+    case "direct-text-select":
+      exitDirectTextSelectMode("back");
+      render();
+      return "handled";
+    case "text-select":
+      exitTextSelectMode("back");
+      render();
+      return "handled";
+    case "direct-sheet":
+      dismissDirectActionSheetAnimated();
+      return "handled";
+    case "group-sheet":
+      dismissGroupActionSheetAnimated();
+      return "handled";
+    case "chat-row-menu":
+      chatRowMenu = null;
+      render();
+      return "handled";
+    case "file-preview":
+      closeFilePreview();
+      return "handled";
+    case "lightbox":
+      // One back closes only the photo; the same chat stays open.
+      closeLightboxAnimated();
+      return "handled";
+    case "video":
+      closeVideoFullscreenAnimated();
+      return "handled";
+    case "topics-sheet":
+      closeTopicsSheetAnimated();
+      return "handled";
+    case "direct-menu":
+      closeDirectHeaderMenuAnimated();
+      return "handled";
+    case "group-menu":
+      setMobileHeaderMenuOpen(false);
+      return "handled";
+    case "model-dropdown":
+      if (extFormForBack) extFormForBack.modelDropdownOpen = false;
+      render();
+      return "handled";
+    case "modal":
+      void setModal({ kind: "none" });
+      return "handled";
+    case "group-tools":
+      mobileGroupToolsOpen = false;
+      render();
+      return "handled";
+    case "group-search":
+      groupSearchOpen = false;
+      render();
+      return "handled";
+    case "target-popover":
+      groupTargetPopoverOpen = false;
+      render();
+      return "handled";
+    case "quick-menu":
+      closeQuickMenuAnimated();
+      return "handled";
+    case "group-stage":
+      mobileGroupToolsOpen = false;
+      mobileGroupHeaderMenuOpen = false;
+      mobileMembersExpanded = false;
+      mobileGroupListOpen = true;
+      void callCommand("exit_group_chat").catch(() => {});
+      render();
+      return "handled";
+    case "provider-stage":
+      mobileTab = "messages";
+      mobileGroupListOpen = true;
+      viewMode = "groups";
+      render();
+      return "handled";
+    default: {
+      const now = Date.now();
+      if (now < androidBackConfirmUntil) return "exit";
+      androidBackConfirmUntil = now + 2000;
+      if (snapshot) snapshot = { ...snapshot, notice: t("再按一次退出") };
+      render();
+      return "handled";
+    }
   }
-  if (modal.kind !== "none") {
-    void setModal({ kind: "none" });
-    return "handled";
-  }
-  // Stack v0.5.26 (W4/D1+D4): back closes the long-press sheet / the
-  // media lightbox before anything else below them.
-  if (groupActionSheet) {
-    // Stack v0.5.38: back dismisses with the exit animation.
-    dismissGroupActionSheetAnimated();
-    return "handled";
-  }
-  if (mediaLightbox) {
-    closeLightboxAnimated();
-    return "handled";
-  }
-  // Stack v0.5.45 (B10): back closes the file preview sheet (same
-  // layer as the lightbox, right after it; nothing else reordered).
-  if (filePreview) {
-    closeFilePreview();
-    return "handled";
-  }
-  // Stack v0.5.30 (D4): back closes the video fullscreen overlay.
-  if (videoFullscreen) {
-    closeVideoFullscreenAnimated();
-    return "handled";
-  }
-  if (mobileGroupHeaderMenuOpen) {
-    // Stack v0.5.30 (D10): close without rebuilding #app.
-    setMobileHeaderMenuOpen(false);
-    return "handled";
-  }
-  if (mobileGroupToolsOpen) {
-    mobileGroupToolsOpen = false;
-    render();
-    return "handled";
-  }
-  if (groupSearchOpen) {
-    groupSearchOpen = false;
-    render();
-    return "handled";
-  }
-  if (groupTargetPopoverOpen) {
-    groupTargetPopoverOpen = false;
-    render();
-    return "handled";
-  }
-  if (mobileQuickMenuOpen) {
-    closeQuickMenuAnimated();
-    return "handled";
-  }
-  const inGroupStage =
-    viewMode === "groups" &&
-    !mobileGroupListOpen &&
-    Boolean(s.activeGroupId && s.groupChats.some((g) => g.id === s.activeGroupId));
-  if (inGroupStage) {
-    mobileGroupToolsOpen = false;
-    mobileGroupHeaderMenuOpen = false;
-    mobileMembersExpanded = false;
-    mobileGroupListOpen = true;
-    void callCommand("exit_group_chat").catch(() => {});
-    render();
-    return "handled";
-  }
-  if (viewMode === "provider" && s.activeAccount) {
-    mobileTab = "messages";
-    mobileGroupListOpen = true;
-    viewMode = "groups";
-    render();
-    return "handled";
-  }
-  const now = Date.now();
-  if (now < androidBackConfirmUntil) return "exit";
-  androidBackConfirmUntil = now + 2000;
-  if (snapshot) snapshot = { ...snapshot, notice: t("再按一次退出") };
-  render();
-  return "handled";
 }
 
 // Exposed for MainActivity.kt — see handleAndroidBackPress above.
