@@ -2664,6 +2664,17 @@ let mobileGroupDrawerScrollTop = 0;
  * snapshot update. Seeded per group: switching groups (or first paint)
  * shows the history without animating it. */
 const seenGroupMsgIds = new Set<string>();
+// Stack v0.5.65 (audit): session sets were add-only. Seen ids only gate
+// the new-message animation, so dropping a cleared group's ids is
+// safe (those messages no longer exist); loggedRenderFailures only
+// gates re-logging, so a coarse cap is safe there too.
+function pruneSeenGroupMessages(groupId: string): void {
+  const g = snapshot?.groupChats.find((x) => x.id === groupId);
+  if (g) for (const m of g.messages) seenGroupMsgIds.delete(m.id);
+}
+function capLoggedRenderFailures(): void {
+  if (loggedRenderFailures.size > 1000) loggedRenderFailures.clear();
+}
 let seenGroupMsgGroupId: string | null = null;
 
 /** Stack v0.5.46 (motion): one gating + exit system for every floating
@@ -6538,6 +6549,10 @@ async function repairCachedMedia(
       { groupId, msgId, mediaIndex }
     );
     const status = res?.status === "ok" || res?.status === "gone" ? res.status : "failed";
+    // Stack v0.5.65 (audit): a successful rebuild un-marks the media —
+    // lostMediaKeys was add-only, so a healed cache kept showing the
+    // "gone" placeholder until app restart.
+    if (status === "ok") lostMediaKeys.delete(videoKey(msgId, mediaIndex));
     logFeatureFailure(
       "repair-media",
       `group=${groupId} msg=${msgId} index=${mediaIndex} status=${res?.status ?? "null"}`
@@ -6716,11 +6731,16 @@ async function resolveMediaCacheFile(ref: MediaRef): Promise<string | null> {
       // read cache_file, which is always undefined, so a successful
       // materialize was reported as a failure.
       const materialized = res?.cacheFile ?? res?.cache_file ?? null;
-      if (res?.ok && materialized) return materialized;
+      if (res?.ok && materialized) {
+        // Stack v0.5.65 (audit): same un-mark as repair success above.
+        lostMediaKeys.delete(videoKey(ref.msgId, ref.mediaIndex));
+        return materialized;
+      }
       // Stack v0.5.28 (S6): materialize was attempted and failed.
       // Stack v0.5.35 (R6): log ONCE per (group,msg,index) — the old path
       // logged on every render and flooded the 400-line Diagnosis ring.
       const matKey = `mat:${ref.groupId}:${ref.msgId}:${ref.mediaIndex}`;
+      capLoggedRenderFailures();
       if (!loggedRenderFailures.has(matKey)) {
         loggedRenderFailures.add(matKey);
         logFeatureFailure(
@@ -7073,6 +7093,16 @@ type PdfPreviewCache = {
 };
 let pdfPreviewCache: PdfPreviewCache | null = null;
 let pdfWorkerConfigured = false;
+// Stack v0.5.65 (audit): ONE module-level PDF page observer. bindEvents
+// used to create a fresh IntersectionObserver per render and never
+// disconnect it, so dead observers piled up watching detached nodes.
+let pdfPreviewIO: IntersectionObserver | null = null;
+function disconnectPdfPreviewObserver(): void {
+  if (pdfPreviewIO) {
+    pdfPreviewIO.disconnect();
+    pdfPreviewIO = null;
+  }
+}
 
 function base64ToUint8Array(dataBase64: string): Uint8Array {
   const bin = atob(dataBase64);
@@ -7345,6 +7375,7 @@ async function renderPdfPreviewPage(cache: PdfPreviewCache, pageNum: number): Pr
 function closeFilePreview(): void {
   // Stack v0.5.46 (motion): exit slide-down from JS closing state.
   if (!filePreview) return;
+  disconnectPdfPreviewObserver();
   beginSurfaceClose("file-preview", () => {
     filePreview = null;
     filePreviewSeq += 1;
@@ -15864,7 +15895,33 @@ function stripNgobrolMarkerForDisplay(content: string): string {
   return content;
 }
 
+// Stack v0.5.65 (perf): LRU cache for rendered message markdown.
+// render() re-parsed every message (up to 120 per group) on each
+// snapshot; finished messages never change, so the cached HTML is
+// identical. Key = language (copy-code label) + alias signature +
+// content. Streaming bubbles change content per chunk, so they miss
+// and evict naturally; the cap bounds memory.
+const markdownRenderCache = new Map<string, string>();
+const MARKDOWN_RENDER_CACHE_MAX = 300;
 function renderMessageTextWithMentions(content: string, memberAliases: string[]): string {
+  const cacheKey = `${getLanguage()}\u0000${memberAliases.join("\u0001")}\u0000${content}`;
+  const cached = markdownRenderCache.get(cacheKey);
+  if (cached !== undefined) {
+    // Refresh recency (Map keeps insertion order).
+    markdownRenderCache.delete(cacheKey);
+    markdownRenderCache.set(cacheKey, cached);
+    return cached;
+  }
+  const html = renderMessageTextWithMentionsUncached(content, memberAliases);
+  markdownRenderCache.set(cacheKey, html);
+  if (markdownRenderCache.size > MARKDOWN_RENDER_CACHE_MAX) {
+    const oldest = markdownRenderCache.keys().next().value;
+    if (oldest !== undefined) markdownRenderCache.delete(oldest);
+  }
+  return html;
+}
+
+function renderMessageTextWithMentionsUncached(content: string, memberAliases: string[]): string {
   content = stripNgobrolMarkerForDisplay(content);
   const normalized = content.replace(/\r\n/g, "\n");
   const fenceRegex = /```([a-zA-Z0-9_.+-]*)[ \t]*\n([\s\S]*?)```/g;
@@ -17349,6 +17406,12 @@ function streamingOnlyChanges(
   return changes;
 }
 
+const pendingStreamBubbleHtml = new Map<
+  HTMLElement,
+  { content: string; memberAliases: string[] }
+>();
+let streamBubbleRafId: number | null = null;
+
 function tryUpdateStreamingBubblesInPlace(
   snap: ManagerSnapshot,
   changes: StreamingContentChange[]
@@ -17370,6 +17433,9 @@ function tryUpdateStreamingBubblesInPlace(
   const wasAtBottom =
     listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight <= 64;
   const forceBottom = forceChatScrollBottomKeys.has(`group:${activeGroup.id}`);
+  // Resolve every target first: a missing node must fall back to a
+  // full render BEFORE anything is patched.
+  const targets: Array<{ el: HTMLElement; content: string }> = [];
   for (const ch of changes) {
     const textEl = listEl.querySelector<HTMLElement>(
       `.group-msg[data-msg-id="${CSS.escape(ch.msgId)}"] .group-msg-text`
@@ -17377,10 +17443,27 @@ function tryUpdateStreamingBubblesInPlace(
     // No text node yet (still showing the "typing…" pending state) or a
     // collapsed review bubble — fall back to a full render.
     if (!textEl) return false;
-    textEl.innerHTML = renderMessageTextWithMentions(ch.content, memberAliases);
+    targets.push({ el: textEl, content: ch.content });
   }
-  if (wasAtBottom || forceBottom) {
-    listEl.scrollTop = listEl.scrollHeight;
+  // Stack v0.5.65 (perf): one markdown parse per animation frame.
+  // Snapshots can arrive faster than frames; re-parsing the whole
+  // bubble per snapshot is quadratic on long replies. The latest
+  // content per bubble wins; a newer snapshot replaces the pending
+  // frame instead of queueing another parse.
+  for (const t of targets) pendingStreamBubbleHtml.set(t.el, { content: t.content, memberAliases });
+  if (streamBubbleRafId === null) {
+    streamBubbleRafId = requestAnimationFrame(() => {
+      streamBubbleRafId = null;
+      const pending = [...pendingStreamBubbleHtml.entries()];
+      pendingStreamBubbleHtml.clear();
+      for (const [el, job] of pending) {
+        if (!el.isConnected) continue;
+        el.innerHTML = renderMessageTextWithMentions(job.content, job.memberAliases);
+      }
+      if (wasAtBottom || forceBottom) {
+        listEl.scrollTop = listEl.scrollHeight;
+      }
+    });
   }
   return true;
 }
@@ -18384,7 +18467,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const g =
       state.groupChats.find((x) => x.id === state.activeGroupId) ??
       state.groupChats[0];
-    if (g) await callCommand("clear_group_messages", { groupId: g.id });
+    if (g) {
+      pruneSeenGroupMessages(g.id);
+      await callCommand("clear_group_messages", { groupId: g.id });
+    }
   });
 
   document.querySelector("#drawer-group-mute-btn")?.addEventListener("click", async () => {
@@ -19825,6 +19911,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         ...fpBodyEl.querySelectorAll<HTMLElement>(".file-preview-pdf-page.is-pending"),
       ];
       if (pending.length > 0 && "IntersectionObserver" in window) {
+        disconnectPdfPreviewObserver();
         const io = new IntersectionObserver(
           (entries) => {
             for (const entry of entries) {
@@ -19838,6 +19925,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           },
           { root: fpBodyEl, rootMargin: "600px 0px" }
         );
+        pdfPreviewIO = io;
         pending.forEach((el) => io.observe(el));
       } else if (pending.length > 0) {
         // No IntersectionObserver (old WebView): first pages only,
@@ -20185,6 +20273,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#group-clear-msgs-btn")?.addEventListener("click", async () => {
     if (!state.activeGroupId) return;
+    pruneSeenGroupMessages(state.activeGroupId);
     await callCommand("clear_group_messages", { groupId: state.activeGroupId });
   });
 

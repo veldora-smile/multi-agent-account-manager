@@ -22,3 +22,6 @@ keystore.properties
 promo-video/
 
 src-tauri/binaries
+
+# Stack v0.5.65: build logs stay out of the repo/ZIP
+build*.log

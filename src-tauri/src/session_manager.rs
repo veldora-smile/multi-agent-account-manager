@@ -14963,7 +14963,8 @@ impl SessionManager {
       }
       let _ = fwd_handle.await;
 
-      match outcome_opt.unwrap() {
+      let Some(outcome) = outcome_opt else { return };
+      match outcome {
         crate::protocol_client::ProtocolOutcome::Ok(reply) => {
           let media = if reply.media.is_empty() {
             None
@@ -15669,7 +15670,8 @@ impl SessionManager {
       }
       let _ = fwd_handle.await;
 
-      match outcome_opt.unwrap() {
+      let Some(outcome) = outcome_opt else { return };
+      match outcome {
         crate::protocol_client::ProtocolOutcome::Ok(reply) => {
           let final_text = merge_protocol_reply_text(&base_text, &reply.text);
           let media = if reply.media.is_empty() {
@@ -35617,6 +35619,18 @@ impl SessionManager {
       // Thinking...; OK restores the pre-outage state (Streaming once
       // reply text arrived, else Sending).
       let mut saw_text = false;
+      // Stack v0.5.65 (perf): coalesce group streaming emits to one
+      // per 120 ms, same pattern as the direct-chat forwarder. Every
+      // chunk used to clone+emit the whole snapshot; in Parallel with
+      // several members streaming that multiplied. Content is
+      // cumulative, so keeping only the latest text loses nothing,
+      // and the pending text flushes when the channel closes — the
+      // caller awaits this task before stamping the terminal status,
+      // so Done/Error can never overtake the final text.
+      let mut last_emit = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+      let mut latest_text: Option<String> = None;
       while let Some(partial) = prog_rx.recv().await {
         if partial == crate::protocol_muse::MUSE_PROGRESS_CONN_DOWN {
           let _ = mgr_prog
@@ -35653,13 +35667,32 @@ impl SessionManager {
         if !partial.trim().is_empty() {
           saw_text = true;
         }
+        latest_text = Some(partial);
+        if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+          if let Some(txt) = latest_text.take() {
+            last_emit = std::time::Instant::now();
+            let _ = mgr_prog
+              .update_group_message_state(
+                &app_prog,
+                &gid_prog,
+                &mid_prog,
+                GroupReplyStatus::Streaming,
+                Some(txt),
+                None,
+                false,
+              )
+              .await;
+          }
+        }
+      }
+      if let Some(txt) = latest_text {
         let _ = mgr_prog
           .update_group_message_state(
             &app_prog,
             &gid_prog,
             &mid_prog,
             GroupReplyStatus::Streaming,
-            Some(partial),
+            Some(txt),
             None,
             false,
           )
@@ -37189,14 +37222,40 @@ impl SessionManager {
     let gid_prog = group_id.to_string();
     let mid_prog = msg_id.to_string();
     let fwd_handle = tauri::async_runtime::spawn(async move {
+      // Stack v0.5.65 (perf): same 120 ms coalescing as the web-member
+      // group forwarder above — latest cumulative text wins, pending
+      // text flushes on channel close before the terminal status.
+      let mut last_emit = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
+      let mut latest_text: Option<String> = None;
       while let Some(partial) = prog_rx.recv().await {
+        latest_text = Some(partial);
+        if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
+          if let Some(txt) = latest_text.take() {
+            last_emit = std::time::Instant::now();
+            let _ = mgr_prog
+              .update_group_message_state(
+                &app_prog,
+                &gid_prog,
+                &mid_prog,
+                GroupReplyStatus::Streaming,
+                Some(txt),
+                None,
+                false,
+              )
+              .await;
+          }
+        }
+      }
+      if let Some(txt) = latest_text {
         let _ = mgr_prog
           .update_group_message_state(
             &app_prog,
             &gid_prog,
             &mid_prog,
             GroupReplyStatus::Streaming,
-            Some(partial),
+            Some(txt),
             None,
             false,
           )
