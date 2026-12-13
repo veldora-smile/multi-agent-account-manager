@@ -4745,9 +4745,9 @@ body,
 /* Stack v0.5.6 (item 6): swipe-to-reply — quote above the user's reply
    message (WhatsApp-style) and the composer reply preview. */
 .group-msg-quote {
-  border-left: 3px solid var(--hatch-widget-accent, #7d9b76);
-  background: rgba(0, 0, 0, 0.05);
-  border-radius: 4px;
+  border-left: 3px solid var(--wx-accent, #8fae94);
+  background: rgba(143, 174, 148, 0.14);
+  border-radius: 8px;
   padding: 4px 8px;
   margin-bottom: 6px;
   display: flex;
@@ -13768,6 +13768,26 @@ button.direct-msg-quote {
   font: inherit;
   color: inherit;
   cursor: pointer;
+  /* Stack v0.5.66: kill the UA button border/background — the quote
+     is a soft sage inset inside the bubble, not a hard black box. */
+  border: none;
+  border-left: 3px solid var(--wx-accent, #8fae94);
+  background: rgba(143, 174, 148, 0.14);
+  border-radius: 8px;
+  padding: 5px 9px;
+  margin-bottom: 6px;
+  appearance: none;
+  -webkit-appearance: none;
+}
+/* Stack v0.5.66: markdown blockquote had no style at all (UA margin
+   only) — same soft sage inset as the reply quote. */
+.md-quote {
+  border-left: 3px solid var(--wx-accent, #8fae94);
+  background: rgba(143, 174, 148, 0.12);
+  border-radius: 8px;
+  padding: 5px 10px;
+  margin: 4px 0 6px;
+  opacity: 0.92;
 }
 .group-msg.direct-quote-flash .group-bubble {
   outline: 2px solid var(--hatch-widget-accent, #7d9b76);
@@ -15320,3 +15340,23 @@ button.direct-msg-quote {
   font-size: 12.5px; line-height: 1.5; color: var(--text-sub);
 }
 .about-footer { flex-wrap: wrap; }
+
+/* Stack v0.5.66: API/CLI direct header — one title line + small
+   subtitle, never wrapping into the search/... buttons. Name and
+   badge ellipsize instead of stacking. */
+.wx-mobile .cue-direct-identity { flex: 1 1 auto; min-width: 0; overflow: hidden; }
+.wx-mobile .cue-direct-title-col { flex: 1 1 auto; min-width: 0; overflow: hidden; }
+.wx-mobile .cue-direct-title-row { flex-wrap: nowrap; min-width: 0; overflow: hidden; }
+.wx-mobile .cue-direct-name { flex: 0 1 auto; min-width: 0; }
+.wx-mobile .cue-direct-title-row > :not(.cue-direct-name) {
+  flex: 0 1 auto; min-width: 0; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap;
+}
+.wx-mobile .cue-direct-sub {
+  flex-wrap: nowrap; overflow: hidden; text-overflow: ellipsis;
+  white-space: nowrap; min-width: 0;
+}
+.wx-mobile .cue-direct-sub > * {
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0;
+}
+.wx-mobile .cue-direct-actions { flex-shrink: 0; flex-wrap: nowrap; }

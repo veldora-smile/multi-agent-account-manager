@@ -7388,6 +7388,86 @@ impl SessionManager {
     let _ = app.emit("manager-state-changed", snap);
   }
 
+  /// Stack v0.5.66 (perf tahap 2): light streaming event. A coalesced
+  /// chunk used to clone+serialize the WHOLE snapshot (all groups,
+  /// accounts, settings) just to grow one bubble. Now the chunk
+  /// updates the store in place and emits only {scope, ids, content};
+  /// the frontend patches its in-memory snapshot + the bubble node.
+  /// Full snapshots still carry every status transition, new message,
+  /// media and error, so the terminal state can never be lost — and
+  /// an unknown bubble on the frontend falls back to get_manager_state.
+  async fn emit_group_stream_chunk(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    content: String,
+  ) {
+    {
+      let mut locked = self.inner.lock().await;
+      let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) else {
+        return;
+      };
+      let Some(m) = g.messages.iter_mut().find(|m| m.id == msg_id) else {
+        return;
+      };
+      if m.content == content && m.status == GroupReplyStatus::Streaming {
+        return;
+      }
+      m.content = content.clone();
+      m.status = GroupReplyStatus::Streaming;
+    }
+    let _ = app.emit(
+      "stream-chunk",
+      serde_json::json!({
+        "scope": "group",
+        "groupId": group_id,
+        "msgId": msg_id,
+        "content": content,
+        "status": "streaming",
+      }),
+    );
+  }
+
+  async fn emit_direct_stream_chunk(
+    &self,
+    app: &AppHandle,
+    provider_id: &ProviderId,
+    account_uuid: &str,
+    msg_id: &str,
+    content: String,
+  ) {
+    {
+      let mut locked = self.inner.lock().await;
+      let Some(chat) = locked.store.cue_direct_chats.iter_mut().find(|c| {
+        c.provider_id.as_ref().unwrap_or(&ProviderId::cue()) == provider_id
+          && c.account_uuid == account_uuid
+      }) else {
+        return;
+      };
+      let Some(msg) = chat.messages.iter_mut().find(|m| m.id == msg_id) else {
+        return;
+      };
+      if msg.content == content && msg.status == GroupReplyStatus::Streaming {
+        return;
+      }
+      msg.content = content.clone();
+      msg.status = GroupReplyStatus::Streaming;
+      msg.stage_label = Some(crate::ui_strings::tr("输入中…"));
+    }
+    let _ = app.emit(
+      "stream-chunk",
+      serde_json::json!({
+        "scope": "direct",
+        "providerId": provider_id.as_str(),
+        "accountUuid": account_uuid,
+        "msgId": msg_id,
+        "content": content,
+        "status": "streaming",
+      }),
+    );
+  }
+
   pub async fn get_snapshot(&self) -> ManagerSnapshot {
     let locked = self.inner.lock().await;
     Self::snapshot_from_locked(&locked)
@@ -14803,38 +14883,14 @@ impl SessionManager {
             if let Some(txt) = latest_text.take() {
               last_emit = std::time::Instant::now();
               mgr_prog
-                .update_direct_reply(
-                  &app_prog,
-                  &pid_prog,
-                  &uuid_prog,
-                  &mid_prog,
-                  GroupReplyStatus::Streaming,
-                  Some(txt),
-                  None,
-                  None,
-                  None,
-                  None,
-                  false,
-                )
+                .emit_direct_stream_chunk(&app_prog, &pid_prog, &uuid_prog, &mid_prog, txt)
                 .await;
             }
           }
         }
         if let Some(txt) = latest_text {
           mgr_prog
-            .update_direct_reply(
-              &app_prog,
-              &pid_prog,
-              &uuid_prog,
-              &mid_prog,
-              GroupReplyStatus::Streaming,
-              Some(txt),
-              None,
-              None,
-              None,
-              None,
-              false,
-            )
+            .emit_direct_stream_chunk(&app_prog, &pid_prog, &uuid_prog, &mid_prog, txt)
             .await;
         }
       });
@@ -15572,38 +15628,14 @@ impl SessionManager {
             if let Some(txt) = latest_text.take() {
               last_emit = std::time::Instant::now();
               mgr_prog
-                .update_direct_reply(
-                  &app_prog,
-                  &pid_prog,
-                  &uuid_prog,
-                  &mid_prog,
-                  GroupReplyStatus::Streaming,
-                  Some(txt),
-                  None,
-                  None,
-                  None,
-                  None,
-                  false,
-                )
+                .emit_direct_stream_chunk(&app_prog, &pid_prog, &uuid_prog, &mid_prog, txt)
                 .await;
             }
           }
         }
         if let Some(txt) = latest_text {
           mgr_prog
-            .update_direct_reply(
-              &app_prog,
-              &pid_prog,
-              &uuid_prog,
-              &mid_prog,
-              GroupReplyStatus::Streaming,
-              Some(txt),
-              None,
-              None,
-              None,
-              None,
-              false,
-            )
+            .emit_direct_stream_chunk(&app_prog, &pid_prog, &uuid_prog, &mid_prog, txt)
             .await;
         }
       });
@@ -32620,7 +32652,8 @@ impl SessionManager {
         // is a label too — same fold, no info lost.
         if !bubble.media.is_empty()
           && (crate::protocol_muse::muse_is_media_label_text(&bubble.text)
-            || Self::media_text_is_filename_label(&bubble.text, &bubble.media))
+            || Self::media_text_is_filename_label(&bubble.text, &bubble.media)
+            || Self::media_text_is_label_list(&bubble.text, &bubble.media))
         {
           if let Some(start) = dedup_start {
             let anchor_id = g.messages[start].id.clone();
@@ -33177,8 +33210,24 @@ impl SessionManager {
     anchor_media_names: &std::collections::HashSet<String>,
   ) -> bool {
     let tt_lower = tt_stripped.to_ascii_lowercase();
+    // Stack v0.5.66: a label LIST ("foto 1, foto 2, ...") is the
+    // caption of the anchor's media set, same as a bare label.
+    let label_list = {
+      let items: Vec<&str> = tt_stripped
+        .split([',', '\n'])
+        .map(|i| i.trim().trim_end_matches(['.', '!', '?', ':']).trim())
+        .filter(|i| !i.is_empty())
+        .collect();
+      items.len() >= 2
+        && items.iter().all(|item| {
+          crate::protocol_muse::muse_is_media_label_text(item)
+            || crate::protocol_muse::muse_numbered_media_label_kind(item).is_some()
+            || anchor_media_names.contains(&item.to_ascii_lowercase())
+            || sweep_media_names.contains(&item.to_ascii_lowercase())
+        })
+    };
     ((sweep_had_media || anchor_has_media)
-      && crate::protocol_muse::muse_is_media_label_text(tt_stripped))
+      && (crate::protocol_muse::muse_is_media_label_text(tt_stripped) || label_list))
       || sweep_media_names.contains(&tt_lower)
       || anchor_media_names.contains(&tt_lower)
   }
@@ -34111,6 +34160,34 @@ impl SessionManager {
       Self::media_item_filename(m)
         .map(|n| n.trim().to_ascii_lowercase() == norm)
         .unwrap_or(false)
+    })
+  }
+
+  /// Stack v0.5.66: text that is ONLY a comma/newline list of media
+  /// captions (numbered labels or the names of the media it carries)
+  /// — same fold as a bare label. Mirror of
+  /// protocol_muse::muse_is_media_label_list for attached media.
+  fn media_text_is_label_list(
+    text: &str,
+    media: &[crate::storage::GroupMediaAttachment],
+  ) -> bool {
+    let items: Vec<&str> = text
+      .split([',', '\n'])
+      .map(|i| i.trim().trim_end_matches(['.', '!', '?', ':']).trim())
+      .filter(|i| !i.is_empty())
+      .collect();
+    if items.len() < 2 {
+      return false;
+    }
+    let names: Vec<String> = media
+      .iter()
+      .filter_map(|m| Self::media_item_filename(m))
+      .map(|n| n.trim().to_ascii_lowercase())
+      .collect();
+    items.iter().all(|item| {
+      crate::protocol_muse::muse_is_media_label_text(item)
+        || crate::protocol_muse::muse_numbered_media_label_kind(item).is_some()
+        || names.contains(&item.to_ascii_lowercase())
     })
   }
 
@@ -35671,31 +35748,15 @@ impl SessionManager {
         if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
           if let Some(txt) = latest_text.take() {
             last_emit = std::time::Instant::now();
-            let _ = mgr_prog
-              .update_group_message_state(
-                &app_prog,
-                &gid_prog,
-                &mid_prog,
-                GroupReplyStatus::Streaming,
-                Some(txt),
-                None,
-                false,
-              )
+            mgr_prog
+              .emit_group_stream_chunk(&app_prog, &gid_prog, &mid_prog, txt)
               .await;
           }
         }
       }
       if let Some(txt) = latest_text {
-        let _ = mgr_prog
-          .update_group_message_state(
-            &app_prog,
-            &gid_prog,
-            &mid_prog,
-            GroupReplyStatus::Streaming,
-            Some(txt),
-            None,
-            false,
-          )
+        mgr_prog
+          .emit_group_stream_chunk(&app_prog, &gid_prog, &mid_prog, txt)
           .await;
       }
     });
@@ -36094,6 +36155,30 @@ impl SessionManager {
               })
               .filter(|t| !t.is_empty())
               .collect();
+          // Stack v0.5.66 (diagnosis Ahli, log HP 20:24): the sweep's
+          // skip set only covered the anchor (text-only bubble 0),
+          // while this turn's media sat on reply.extra_bubbles
+          // (label-list bubble 1) — the sweep re-downloaded the same
+          // 4 images and attached them to the anchor, media twice.
+          // Carry the extra bubbles' media identity keys (keys only,
+          // never bytes) into every sweep run. Same-turn scope only:
+          // the cross-message retain removed in v0.5.37 (R23) stays
+          // removed — a re-sent file in a NEW reply still shows.
+          let turn_extra_media_keys: std::collections::HashSet<String> = reply
+            .extra_bubbles
+            .iter()
+            .flat_map(|b| Self::media_identity_key_set(&b.media))
+            .collect();
+          let turn_extra_media_names: std::collections::HashSet<String> = reply
+            .extra_bubbles
+            .iter()
+            .flat_map(|b| b.media.iter())
+            .filter_map(|item| Self::media_item_filename(item))
+            .map(|n| n.trim().to_ascii_lowercase())
+            .filter(|n| !n.is_empty())
+            .collect();
+          let turn_extra_has_media =
+            reply.extra_bubbles.iter().any(|b| !b.media.is_empty());
           tauri::async_runtime::spawn(async move {
             // Run 1 at +25 s, run 2 at +60 s (35 s after run 1).
             for (run_no, delay_secs) in [(1u8, late_media_sweep_delay_secs()), (2u8, 35u64)] {
@@ -36118,10 +36203,26 @@ impl SessionManager {
                   .group_chats
                   .iter()
                   .find(|g| g.id == gid)
-                  .and_then(|g| g.messages.iter().find(|m| m.id == mid))
-                  .map(|m| {
+                  .and_then(|g| {
+                    // Stack v0.5.66: skip media already on the anchor
+                    // AND on its contiguous same-sender extra bubbles
+                    // (the label-list bubble carried the 4 images;
+                    // skipping only the anchor let the sweep attach
+                    // the same 4 to the anchor — media twice).
+                    let pos = g.messages.iter().position(|m| m.id == mid)?;
+                    let anchor = &g.messages[pos];
+                    let mut skip = Self::media_identity_key_set(&anchor.media);
+                    for m in g.messages.iter().skip(pos + 1) {
+                      if m.sender != anchor.sender || m.role != "assistant" {
+                        break;
+                      }
+                      skip.extend(Self::media_identity_key_set(&m.media));
+                    }
+                    Some((anchor, skip))
+                  })
+                  .map(|(m, skip_media)| {
                     (
-                      Self::media_identity_key_set(&m.media),
+                      skip_media,
                       m.media
                         .iter()
                         .filter_map(|item| Self::media_item_filename(item))
@@ -36133,6 +36234,16 @@ impl SessionManager {
                   })
                   .unwrap_or_default()
               };
+              let skip_media: std::collections::HashSet<String> = skip_media
+                .union(&turn_extra_media_keys)
+                .cloned()
+                .collect();
+              let anchor_media_names: std::collections::HashSet<String> =
+                anchor_media_names
+                  .union(&turn_extra_media_names)
+                  .cloned()
+                  .collect();
+              let anchor_has_media = anchor_has_media || turn_extra_has_media;
               let sweep = crate::protocol_muse::sweep_late_side_chat_media(
                 proxy_sweep.as_ref(),
                 &cookie_sweep,
@@ -37234,31 +37345,15 @@ impl SessionManager {
         if last_emit.elapsed() >= std::time::Duration::from_millis(120) {
           if let Some(txt) = latest_text.take() {
             last_emit = std::time::Instant::now();
-            let _ = mgr_prog
-              .update_group_message_state(
-                &app_prog,
-                &gid_prog,
-                &mid_prog,
-                GroupReplyStatus::Streaming,
-                Some(txt),
-                None,
-                false,
-              )
+            mgr_prog
+              .emit_group_stream_chunk(&app_prog, &gid_prog, &mid_prog, txt)
               .await;
           }
         }
       }
       if let Some(txt) = latest_text {
-        let _ = mgr_prog
-          .update_group_message_state(
-            &app_prog,
-            &gid_prog,
-            &mid_prog,
-            GroupReplyStatus::Streaming,
-            Some(txt),
-            None,
-            false,
-          )
+        mgr_prog
+          .emit_group_stream_chunk(&app_prog, &gid_prog, &mid_prog, txt)
           .await;
       }
     });

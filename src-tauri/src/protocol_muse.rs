@@ -9757,7 +9757,9 @@ fn muse_turn_bubbles(
     // loses nothing (proven HP 2026-12-10: 4 files split into 2
     // bubbles because "test2.txt" is not in the label list).
     if i != cand_idx
-      && (muse_is_media_label_text(&text) || muse_is_filename_label_parts(&text, &new_parts))
+      && (muse_is_media_label_text(&text)
+        || muse_is_filename_label_parts(&text, &new_parts)
+        || muse_is_media_label_list(&text, &new_parts))
     {
       if new_parts.is_empty() {
         continue;
@@ -9866,6 +9868,14 @@ pub(crate) fn muse_is_media_label_text(text: &str) -> bool {
       | "gambarnya"
       | "videonya"
       | "fotonya"
+      | "audio"
+      | "suara"
+      | "file"
+      | "dokumen"
+      | "audionya"
+      | "filenya"
+      | "ini audionya"
+      | "ini filenya"
   )
 }
 
@@ -9894,6 +9904,9 @@ pub(crate) fn muse_numbered_media_label_kind(text: &str) -> Option<&'static str>
   let kind = match word {
     "video" => "video",
     "gambar" | "foto" | "image" | "picture" => "image",
+    // Stack v0.5.66: audio/file travel as kind "file" in the
+    // extractor, so their numbered labels fold/drop the same way.
+    "audio" | "suara" | "file" | "dokumen" => "file",
     _ => return None,
   };
   // Optional single number, and nothing else.
@@ -9910,6 +9923,46 @@ pub(crate) fn muse_numbered_media_label_kind(text: &str) -> Option<&'static str>
   } else {
     None
   }
+}
+
+/// Stack v0.5.66: is this text ONLY a LIST of media captions —
+/// comma/newline separated items that are each a bare/numbered media
+/// label ("foto 1, foto 2, foto 3, foto 4") or the name of a part the
+/// event carries ("Ilmuwan sistematis di lab, Hero riset FYP, ...")?
+/// Proven HP 2026-12-13 20:24: bubble 0 "Ini 4 fotonya, King."
+/// (0 media) + bubble 1 label-list carrying the 4 images, then the
+/// late sweep attached the same 4 to bubble 0 — one reply showed as
+/// two bubbles with the media twice. A list where EVERY item is a
+/// caption carries no information of its own: fold like a bare label.
+/// Any item that is real prose keeps the bubble. Pure, harness-tested.
+pub(crate) fn muse_is_media_label_list(text: &str, parts: &[Value]) -> bool {
+  let items: Vec<&str> = text
+    .split([',', '\n'])
+    .map(|i| i.trim().trim_end_matches(['.', '!', '?', ':']).trim())
+    .filter(|i| !i.is_empty())
+    .collect();
+  if items.len() < 2 {
+    return false;
+  }
+  let part_names: Vec<String> = parts
+    .iter()
+    .filter_map(|p| {
+      p.get("name")
+        .and_then(|v| v.as_str())
+        .map(|n| n.trim().to_ascii_lowercase())
+        .filter(|n| !n.is_empty())
+        .or_else(|| {
+          muse_part_media_url(p)
+            .and_then(|u| crate::protocol_client::media_filename_from_url(&u))
+            .map(|n| n.trim().to_ascii_lowercase())
+        })
+    })
+    .collect();
+  items.iter().all(|item| {
+    muse_is_media_label_text(item)
+      || muse_numbered_media_label_kind(item).is_some()
+      || part_names.contains(&item.to_ascii_lowercase())
+  })
 }
 
 /// Stack v0.5.35 (R9): is this text ONLY the file name of a file the

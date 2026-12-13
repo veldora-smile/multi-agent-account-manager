@@ -13644,7 +13644,6 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                         ${displayText.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(displayText, [])}</div>` : ""}
                         ${bubbleTimeHtml(msg)}
                       </div>
-                      ${msg.content.trim() ? `<div class="chat-msg-actions user"><button class="mini-link-btn" data-copy-direct-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("复制")}</button></div>` : ""}
                     </div>
                     ${renderUserAvatarHtml()}
                   </div>
@@ -13708,16 +13707,10 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                 msg.status === "conn_down"
                   ? `<button class="mini-link-btn" data-direct-cancel-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("停止")}</button>`
                   : "";
-              const copyBtnHtml = msg.content.trim()
-                ? `<button class="mini-link-btn" data-copy-direct-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("复制")}</button>`
-                : "";
               // Stack v0.5.45 (B6-long-press): direct Reply gets its
               // own attribute — data-reply-msg-id is the GROUP
               // handler (looks the message up in the active group,
               // so this button was dead in direct chat).
-              const replyBtnHtml = msg.content.trim()
-                ? `<button class="mini-link-btn" data-direct-reply-msg-id="${escapeHtml(msg.id)}" type="button">${tHtml("回复")}</button>`
-                : "";
               const metaParts = [
                 !isMobile ? `<span class="group-msg-name">${escapeHtml(cfg.displayName)}</span>` : "",
                 statusPill,
@@ -13737,7 +13730,6 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                       ${errHtml}
                       ${bubbleTimeHtml(msg)}
                     </div>
-                    ${copyBtnHtml || replyBtnHtml ? `<div class="chat-msg-actions assistant">${replyBtnHtml}${copyBtnHtml}</div>` : ""}
                   </div>
                 </div>
               `;
@@ -17356,6 +17348,41 @@ interface StreamingContentChange {
   content: string;
 }
 
+// Stack v0.5.66 (perf tahap 2): section signatures are computed once
+// per snapshot object and cached in a WeakMap — the previous snapshot
+// reuses the signatures computed when it was "next", instead of
+// JSON.stringify-ing accounts/settings/every group twice per emit.
+// The compared strings are byte-identical to the old comparisons, so
+// the streaming-only vs full-render decision cannot change.
+interface SnapshotSignatures {
+  accounts: string;
+  activeAccount: string;
+  switchingAccount: string;
+  settings: string;
+  ngobrolRounds: string;
+  externalAgents: string;
+  groupMeta: string[];
+}
+const snapshotSignatureCache = new WeakMap<ManagerSnapshot, SnapshotSignatures>();
+function snapshotSignatures(snap: ManagerSnapshot): SnapshotSignatures {
+  let sig = snapshotSignatureCache.get(snap);
+  if (!sig) {
+    sig = {
+      accounts: JSON.stringify(snap.accounts ?? []),
+      activeAccount: JSON.stringify(snap.activeAccount ?? null),
+      switchingAccount: JSON.stringify(snap.switchingAccount ?? null),
+      settings: JSON.stringify(snap.settings),
+      ngobrolRounds: JSON.stringify(snap.ngobrolRounds ?? []),
+      externalAgents: JSON.stringify(snap.externalAgents ?? []),
+      groupMeta: snap.groupChats.map((g) =>
+        JSON.stringify({ ...g, messages: undefined })
+      ),
+    };
+    snapshotSignatureCache.set(snap, sig);
+  }
+  return sig;
+}
+
 function streamingOnlyChanges(
   prev: ManagerSnapshot,
   next: ManagerSnapshot
@@ -17363,29 +17390,28 @@ function streamingOnlyChanges(
   if (prev.activeGroupId !== next.activeGroupId) return null;
   if (!next.activeGroupId) return null;
   if (prev.groupChats.length !== next.groupChats.length) return null;
-  if (JSON.stringify(prev.accounts ?? []) !== JSON.stringify(next.accounts ?? [])) return null;
-  if (JSON.stringify(prev.activeAccount ?? null) !== JSON.stringify(next.activeAccount ?? null)) return null;
-  if (JSON.stringify(prev.switchingAccount ?? null) !== JSON.stringify(next.switchingAccount ?? null)) return null;
-  if (JSON.stringify(prev.settings) !== JSON.stringify(next.settings)) return null;
+  const prevSig = snapshotSignatures(prev);
+  const nextSig = snapshotSignatures(next);
+  if (prevSig.accounts !== nextSig.accounts) return null;
+  if (prevSig.activeAccount !== nextSig.activeAccount) return null;
+  if (prevSig.switchingAccount !== nextSig.switchingAccount) return null;
+  if (prevSig.settings !== nextSig.settings) return null;
   if (prev.notice !== next.notice) return null;
   // Stack v0.5.57: a Ngobrol round starting/stepping/finishing only
   // changes ngobrolRounds; without this the in-place streaming patch
   // swallowed the final snapshot and the Discussion progress + Stop
   // bar stayed on screen after the round ended.
-  if (JSON.stringify(prev.ngobrolRounds ?? []) !== JSON.stringify(next.ngobrolRounds ?? [])) return null;
+  if (prevSig.ngobrolRounds !== nextSig.ngobrolRounds) return null;
   if (prev.modalActive !== next.modalActive) return null;
   if (prev.providers.length !== next.providers.length) return null;
-  if (JSON.stringify(prev.externalAgents ?? []) !== JSON.stringify(next.externalAgents ?? [])) return null;
+  if (prevSig.externalAgents !== nextSig.externalAgents) return null;
   const changes: StreamingContentChange[] = [];
   for (let gi = 0; gi < next.groupChats.length; gi += 1) {
     const pg = prev.groupChats[gi];
     const ng = next.groupChats[gi];
     if (!pg || pg.id !== ng.id) return null;
     // Whole group record except messages must be identical.
-    if (
-      JSON.stringify({ ...pg, messages: undefined }) !==
-      JSON.stringify({ ...ng, messages: undefined })
-    ) {
+    if (prevSig.groupMeta[gi] !== nextSig.groupMeta[gi]) {
       return null;
     }
     if (pg.messages.length !== ng.messages.length) return null;
@@ -26912,6 +26938,95 @@ async function bootstrap(): Promise<void> {
       restoreScrollPosition();
     }, delay);
   };
+
+  // Stack v0.5.66 (perf tahap 2): light streaming chunks. Rust no
+  // longer clones+emits the whole snapshot per coalesced chunk; it
+  // sends {scope, ids, content} and we patch the in-memory snapshot
+  // plus the bubble node in place (same rAF markdown patch as the
+  // snapshot fast path). Unknown bubble/message -> full snapshot
+  // fallback, so final text can never be lost. Terminal status,
+  // media and errors still arrive as full snapshots.
+  interface StreamChunkEvent {
+    scope: "group" | "direct";
+    groupId?: string;
+    providerId?: string;
+    accountUuid?: string;
+    msgId: string;
+    content: string;
+    status: string;
+  }
+  await listen<StreamChunkEvent>("stream-chunk", async (event) => {
+    const chunk = event.payload;
+    if (!snapshot || modal.kind !== "none") return;
+    let patched = false;
+    if (chunk.scope === "group" && chunk.groupId) {
+      const group = snapshot.groupChats.find((g) => g.id === chunk.groupId);
+      const msg = group?.messages.find((m) => m.id === chunk.msgId);
+      if (group && msg) {
+        msg.content = chunk.content;
+        msg.status = "streaming";
+        patched =
+          snapshot.activeGroupId !== chunk.groupId ||
+          tryUpdateStreamingBubblesInPlace(snapshot, [
+            { gid: chunk.groupId, msgId: chunk.msgId, content: chunk.content },
+          ]);
+      }
+    } else if (chunk.scope === "direct") {
+      const chat = (snapshot.cueDirectChats ?? []).find(
+        (c) =>
+          (c.providerId ?? "cue") === chunk.providerId &&
+          c.accountUuid === chunk.accountUuid
+      );
+      const msg = chat?.messages.find((m) => m.id === chunk.msgId);
+      if (chat && msg) {
+        msg.content = chunk.content;
+        msg.status = "streaming";
+        const textEl = document.querySelector<HTMLElement>(
+          `.group-msg[data-msg-id="${CSS.escape(chunk.msgId)}"] .group-msg-text`
+        );
+        if (textEl) {
+          pendingStreamBubbleHtml.set(textEl, {
+            content: chunk.content,
+            memberAliases: [],
+          });
+          if (streamBubbleRafId === null) {
+            streamBubbleRafId = requestAnimationFrame(() => {
+              streamBubbleRafId = null;
+              const pending = [...pendingStreamBubbleHtml.entries()];
+              pendingStreamBubbleHtml.clear();
+              for (const [el, job] of pending) {
+                if (!el.isConnected) continue;
+                el.innerHTML = renderMessageTextWithMentions(
+                  job.content,
+                  job.memberAliases
+                );
+              }
+            });
+          }
+          patched = true;
+        } else if (
+          !document.querySelector(
+            `.group-msg[data-msg-id="${CSS.escape(chunk.msgId)}"]`
+          )
+        ) {
+          // Bubble not on screen (other chat open): in-memory patch
+          // is enough; the next full snapshot/render shows it.
+          patched = true;
+        }
+        // Bubble on screen but still in pending state (no text node
+        // yet): patched stays false -> full snapshot fallback renders
+        // the first chunk, exactly like the old snapshot path.
+      }
+    }
+    if (!patched) {
+      try {
+        snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+        render();
+      } catch {
+        // Next full snapshot (terminal status) still arrives.
+      }
+    }
+  });
 
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;
