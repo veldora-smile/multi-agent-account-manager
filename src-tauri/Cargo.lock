@@ -2684,7 +2684,7 @@ dependencies = [
 
 [[package]]
 name = "multi-agent-account-manager"
-version = "0.5.57"
+version = "0.5.58"
 dependencies = [
  "aes-gcm",
  "arboard",

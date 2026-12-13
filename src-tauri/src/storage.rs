@@ -220,6 +220,11 @@ pub struct AppSettings {
   /// (provider ids). Empty/absent = registry order, never dirty.
   #[serde(default, skip_serializing_if = "Vec::is_empty")]
   pub provider_order: Vec<String>,
+  /// Stack v0.5.58: one-shot marker — the v0.5.58 built-in prompt
+  /// shortcuts (audit/bug/plan/compare/check) were seeded into this
+  /// store once. After that, deleting one keeps it deleted.
+  #[serde(default)]
+  pub prompt_shortcuts_v2_seeded: bool,
 }
 
 impl Default for AppSettings {
@@ -244,6 +249,7 @@ impl Default for AppSettings {
       webdav: WebDavConfig::default(),
       gofile_guest_token: None,
       provider_order: Vec::new(),
+      prompt_shortcuts_v2_seeded: false,
     }
   }
 }
@@ -1576,6 +1582,36 @@ pub fn default_prompt_templates_for(lang: &str) -> Vec<PromptTemplate> {
         title: "Rapikan & padatkan teks".to_string(),
         content: "Rapikan teks berikut tanpa mengubah maknanya, supaya lebih ringkas, profesional, dan fokus:\n".to_string(),
       },
+      PromptTemplate {
+        id: "builtin-audit".to_string(),
+        shortcut: "audit".to_string(),
+        title: "Audit menyeluruh".to_string(),
+        content: "Audit hal berikut secara menyeluruh: temukan masalahnya, buktikan dari sumbernya, urutkan dari yang paling berisiko, dan beri usulan perbaikan. Jangan menebak tanpa bukti:\n".to_string(),
+      },
+      PromptTemplate {
+        id: "builtin-bug".to_string(),
+        shortcut: "bug".to_string(),
+        title: "Cari penyebab bug".to_string(),
+        content: "Cari penyebab bug berikut dari bukti yang ada (log, kode, atau gejala persisnya). Pisahkan yang terbukti dari yang belum terbukti, lalu beri perbaikan terkecil yang aman:\n".to_string(),
+      },
+      PromptTemplate {
+        id: "builtin-plan".to_string(),
+        shortcut: "plan".to_string(),
+        title: "Buat rencana".to_string(),
+        content: "Buat rencana langkah demi langkah untuk hal berikut: urutan kerja, risiko tiap langkah, dan keputusan yang perlu diambil sebelum mulai:\n".to_string(),
+      },
+      PromptTemplate {
+        id: "builtin-compare".to_string(),
+        shortcut: "compare".to_string(),
+        title: "Bandingkan opsi".to_string(),
+        content: "Bandingkan opsi-opsi berikut: kelebihan, kekurangan, risiko, dan rekomendasi akhir beserta alasannya:\n".to_string(),
+      },
+      PromptTemplate {
+        id: "builtin-check".to_string(),
+        shortcut: "check".to_string(),
+        title: "Cek ulang jawaban".to_string(),
+        content: "Cek ulang jawaban atau pekerjaan di atas: cari yang salah, yang belum terbukti, dan yang kelewat. Koreksi terang-terangan bila ada yang keliru:\n".to_string(),
+      },
     ];
   }
   vec![
@@ -1603,7 +1639,57 @@ pub fn default_prompt_templates_for(lang: &str) -> Vec<PromptTemplate> {
       title: "Polish & tighten wording".to_string(),
       content: "Polish the following text without changing its meaning, making it more concise, professional, and focused:\n".to_string(),
     },
+    PromptTemplate {
+      id: "builtin-audit".to_string(),
+      shortcut: "audit".to_string(),
+      title: "Full audit".to_string(),
+      content: "Audit the following thoroughly: find the problems, prove each from its source, order them by risk, and propose fixes. Do not guess without evidence:\n".to_string(),
+    },
+    PromptTemplate {
+      id: "builtin-bug".to_string(),
+      shortcut: "bug".to_string(),
+      title: "Find the bug cause".to_string(),
+      content: "Find the cause of the following bug from the available evidence (logs, code, or the exact symptoms). Separate what is proven from what is not, then give the smallest safe fix:\n".to_string(),
+    },
+    PromptTemplate {
+      id: "builtin-plan".to_string(),
+      shortcut: "plan".to_string(),
+      title: "Make a plan".to_string(),
+      content: "Make a step-by-step plan for the following: work order, the risk of each step, and the decisions needed before starting:\n".to_string(),
+    },
+    PromptTemplate {
+      id: "builtin-compare".to_string(),
+      shortcut: "compare".to_string(),
+      title: "Compare options".to_string(),
+      content: "Compare the following options: pros, cons, risks, and a final recommendation with reasons:\n".to_string(),
+    },
+    PromptTemplate {
+      id: "builtin-check".to_string(),
+      shortcut: "check".to_string(),
+      title: "Recheck the answer".to_string(),
+      content: "Recheck the answer or work above: find what is wrong, unproven, or missed. Correct it openly if anything is off:\n".to_string(),
+    },
   ]
+}
+
+/// Stack v0.5.58: append the new built-in shortcuts to an existing
+/// store exactly once (guarded by `prompt_shortcuts_v2_seeded` at the
+/// call site). A shortcut the user already has — built-in or their
+/// own — is never duplicated or overwritten. Pure for tests.
+pub fn seed_new_builtin_prompt_templates(
+  mut templates: Vec<PromptTemplate>,
+  lang: &str,
+) -> Vec<PromptTemplate> {
+  for fresh in default_prompt_templates_for(lang) {
+    let is_new_v2 = matches!(
+      fresh.shortcut.as_str(),
+      "audit" | "bug" | "plan" | "compare" | "check"
+    );
+    if is_new_v2 && !templates.iter().any(|t| t.shortcut == fresh.shortcut) {
+      templates.push(fresh);
+    }
+  }
+  templates
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2179,6 +2265,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       .filter(|s| matches!(*s, "id" | "en" | "zh-CN"))
     {
       settings.app_language = lang.to_string();
+    }
+    if let Some(seeded) = settings_obj
+      .get("promptShortcutsV2Seeded")
+      .or_else(|| settings_obj.get("prompt_shortcuts_v2_seeded"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.prompt_shortcuts_v2_seeded = seeded;
     }
     if let Some(notif) = settings_obj
       .get("replyNotificationEnabled")
@@ -3248,7 +3341,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
 
   // Stack v0.5.26 (A3): same per-entry quarantine for prompt
   // templates — one bad template no longer wipes the whole list.
-  let prompt_templates = match obj
+  let mut prompt_templates = match obj
     .get("promptTemplates")
     .or_else(|| obj.get("prompt_templates"))
     .and_then(|v| v.as_array())
@@ -3268,6 +3361,15 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     }
     None => default_prompt_templates_for(&settings.app_language),
   };
+
+  // Stack v0.5.58: seed the new built-in prompt shortcuts once into
+  // existing stores; the flag keeps a later delete deleted.
+  if !settings.prompt_shortcuts_v2_seeded {
+    prompt_templates =
+      seed_new_builtin_prompt_templates(prompt_templates, &settings.app_language);
+    settings.prompt_shortcuts_v2_seeded = true;
+    dirty = true;
+  }
 
   // Stack v0.5.50 (A4): one-shot rules migration — a store written before
   // the `rules` field existed gets its shared_context copied into rules
@@ -3576,6 +3678,41 @@ fn finish_loaded_store_with_notice(
 mod tests {
   use super::migrate_from_value;
   use serde_json::json;
+
+  #[test]
+  fn v0558_seed_new_builtin_prompt_templates() {
+    use super::{default_prompt_templates_for, seed_new_builtin_prompt_templates, PromptTemplate};
+    let existing = vec![
+      PromptTemplate {
+        id: "builtin-sum".to_string(),
+        shortcut: "sum".to_string(),
+        title: "Ringkas poin penting".to_string(),
+        content: "x".to_string(),
+      },
+      PromptTemplate {
+        id: "user-1".to_string(),
+        shortcut: "audit".to_string(),
+        title: "Audit versi saya".to_string(),
+        content: "punya user".to_string(),
+      },
+    ];
+    let seeded = seed_new_builtin_prompt_templates(existing, "id");
+    let shortcuts: Vec<&str> = seeded.iter().map(|t| t.shortcut.as_str()).collect();
+    // User's own /audit is kept, never duplicated or overwritten.
+    assert_eq!(shortcuts.iter().filter(|s| **s == "audit").count(), 1);
+    assert!(seeded.iter().any(|t| t.title == "Audit versi saya"));
+    for sc in ["bug", "plan", "compare", "check"] {
+      assert!(shortcuts.contains(&sc), "missing /{sc}");
+    }
+    // Seeding again is a no-op (idempotent).
+    let again = seed_new_builtin_prompt_templates(seeded.clone(), "id");
+    assert_eq!(again.len(), seeded.len());
+    // Fresh defaults carry all nine shortcuts in both languages.
+    for lang in ["id", "en"] {
+      let defaults = default_prompt_templates_for(lang);
+      assert_eq!(defaults.len(), 9, "{lang} defaults");
+    }
+  }
 
   #[test]
   fn migrate_proxy_url_accepts_camel_snake_and_malformed_types() {

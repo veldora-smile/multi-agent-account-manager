@@ -215,12 +215,45 @@ fn muse_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
   h
 }
 
+/// Stack v0.5.58: classify an /api/auth/check response. NeedsAuth is
+/// reserved for proof the session is really dead — HTTP 401, or HTTP
+/// 200 with an explicit ok=false. Everything else (403 WAF/rate-limit,
+/// 429, 5xx gateway JSON, unparseable body) is a failed CHECK, not a
+/// logout: the old mapping folded all of those into NeedsAuth, one
+/// transient platform error stamped the account LoggedOut in the
+/// store, and the dashboard then showed "Session expired" forever
+/// because refresh never rechecked logged-out accounts. Pure so the
+/// harness can test the mapping.
+pub fn classify_auth_check_response(status: u16, body_text: &str) -> ProtocolOutcome<bool> {
+  if status == 401 {
+    return ProtocolOutcome::NeedsAuth("Muse login expired".to_string());
+  }
+  if status == 200 {
+    if let Ok(v) = serde_json::from_str::<Value>(body_text) {
+      match v.get("ok").and_then(|b| b.as_bool()) {
+        Some(true) => return ProtocolOutcome::Ok(true),
+        Some(false) => {
+          return ProtocolOutcome::NeedsAuth("Muse session is not signed in".to_string());
+        }
+        None => {}
+      }
+    }
+  }
+  ProtocolOutcome::FallbackWebView(format!(
+    "Muse auth check failed (HTTP {status}); session state kept"
+  ))
+}
+
 pub async fn auth_check(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> ProtocolOutcome<bool> {
+  // Stack v0.5.58: an empty cookie header (export Ok but empty) is
+  // transient, same as a failed export (A4) — never proof of logout.
   if cookie_header.trim().is_empty() {
-    return ProtocolOutcome::NeedsAuth("Missing Muse login cookies".to_string());
+    return ProtocolOutcome::FallbackWebView(
+      "Muse cookie header empty (transient); session state kept".to_string(),
+    );
   }
   let Ok(client) = build_protocol_http_client(proxy_url, 15) else {
     return ProtocolOutcome::FallbackWebView("Failed to initialize the Muse protocol client".to_string());
@@ -237,16 +270,7 @@ pub async fn auth_check(
   };
   let status = resp.status().as_u16();
   let body_text = resp.text().await.unwrap_or_default();
-  if status == 401 || status == 403 {
-    return ProtocolOutcome::NeedsAuth("Muse login expired".to_string());
-  }
-  if let Ok(v) = serde_json::from_str::<Value>(&body_text) {
-    if v.get("ok").and_then(|b| b.as_bool()) == Some(true) {
-      return ProtocolOutcome::Ok(true);
-    }
-    return ProtocolOutcome::NeedsAuth("Muse session is not signed in".to_string());
-  }
-  ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Muse 鉴权响应解析失败"))
+  classify_auth_check_response(status, &body_text)
 }
 
 fn format_muse_reset_epoch(raw_ts: f64) -> Option<String> {
@@ -10534,6 +10558,41 @@ pub async fn resolve_approval_and_resume(
 #[cfg(test)]
 mod tests {
   use super::*;
+
+  #[test]
+  fn muse_v0558_auth_check_classification() {
+    // Proof of a dead session -> NeedsAuth.
+    assert!(matches!(
+      classify_auth_check_response(401, ""),
+      ProtocolOutcome::NeedsAuth(_)
+    ));
+    assert!(matches!(
+      classify_auth_check_response(200, "{\"ok\":false}"),
+      ProtocolOutcome::NeedsAuth(_)
+    ));
+    assert!(matches!(
+      classify_auth_check_response(200, "{\"ok\":true}"),
+      ProtocolOutcome::Ok(true)
+    ));
+    // Failed checks keep the stored state — never NeedsAuth.
+    for (status, body) in [
+      (403, "{\"ok\":false}"),
+      (429, "{\"ok\":false,\"error\":\"rate limited\"}"),
+      (500, "{\"ok\":false}"),
+      (502, "{\"ok\":false,\"error\":\"bad gateway\"}"),
+      (200, "not json"),
+      (200, "{\"unexpected\":1}"),
+      (404, ""),
+    ] {
+      assert!(
+        matches!(
+          classify_auth_check_response(status, body),
+          ProtocolOutcome::FallbackWebView(_)
+        ),
+        "HTTP {status} must be a failed check, not a logout"
+      );
+    }
+  }
 
   #[test]
   fn pb_codec_roundtrip_and_noise_pattern_valid() {

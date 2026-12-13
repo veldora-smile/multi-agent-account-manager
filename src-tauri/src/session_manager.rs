@@ -11743,10 +11743,22 @@ impl SessionManager {
         .ok_or_else(|| crate::ui_strings::tr("未找到对应的 Cue 账号"))?;
       Self::resolve_account_effective_proxy(&locked.store, acc)?
     };
-    let cookie_header = self.read_cue_cookie_header_for_key(app, &key).await.unwrap_or_default();
-    if cookie_header.trim().is_empty()
-      || crate::protocol_cue::extract_cue_token(&cookie_header).is_none()
-    {
+    // Stack v0.5.58: a failed/empty cookie export is transient, not a
+    // logout (same rule as the lightweight refresh). Only a non-empty
+    // header that carries no Cue token proves the session is gone.
+    let cookie_header = match self.read_cue_cookie_header_for_key(app, &key).await {
+      Ok(h) if !h.trim().is_empty() => h,
+      other => {
+        crate::diag_log::diag_log(&format!(
+          "[auth-state] cue cookie read empty/failed (transient, state kept) account={}:{} err={}",
+          key.provider_id.as_str(),
+          key.uuid,
+          other.err().unwrap_or_else(|| "empty header".to_string())
+        ));
+        return Ok(self.get_snapshot().await);
+      }
+    };
+    if crate::protocol_cue::extract_cue_token(&cookie_header).is_none() {
       self.apply_logged_out_state(app, key, 0).await;
       return Ok(self.get_snapshot().await);
     }
@@ -13490,6 +13502,19 @@ impl SessionManager {
         return Ok(self.get_snapshot().await);
       }
     };
+    // Stack v0.5.58: an export that succeeds but returns NO cookies is
+    // the same transient as a failed export (A4 closed only the Err
+    // arm). An empty header made every status check answer NeedsAuth
+    // and stamped the account LoggedOut permanently. Keep state, log,
+    // retry next refresh.
+    if cookie_header.trim().is_empty() {
+      crate::diag_log::diag_log(&format!(
+        "[auth-state] cookie header empty (transient, state kept) account={}:{}",
+        key.provider_id.as_str(),
+        key.uuid
+      ));
+      return Ok(self.get_snapshot().await);
+    }
 
     if key.provider_id.is_hark() {
       match crate::protocol_hark::fetch_account_status(proxy_url.as_ref(), &cookie_header).await {
@@ -19140,11 +19165,19 @@ impl SessionManager {
       let _ = isolate_same_proxy;
       let (cue_uuids, lw_keys): (Vec<String>, Vec<AccountKey>) = {
         let locked = self.inner.lock().await;
+        // Stack v0.5.58: a MANUAL refresh (force — dashboard "Refresh
+        // all quotas", pull-to-refresh) also rechecks logged-out
+        // accounts, so a wrong "Session expired" stamp can heal
+        // without a manual re-login. Periodic silent sync still skips
+        // them to save requests.
         let cues = locked
           .store
           .accounts
           .iter()
-          .filter(|a| a.provider_id.is_cue() && a.auth_state == AuthState::Authenticated)
+          .filter(|a| {
+            a.provider_id.is_cue()
+              && (a.auth_state == AuthState::Authenticated || force)
+          })
           .map(|a| a.uuid.clone())
           .collect();
         let lws = locked
@@ -19156,7 +19189,7 @@ impl SessionManager {
             // Hark/Muse/Xiaodou/Dot account, not only lightweight ones —
             // the status fetch is a plain HTTP call and updates the live
             // quota bar on the Messages list.
-            a.auth_state == AuthState::Authenticated
+            (a.auth_state == AuthState::Authenticated || force)
               && (a.provider_id.is_hark()
                 || a.provider_id.is_muse()
                 || a.provider_id.is_xiaodou()
@@ -22886,6 +22919,16 @@ impl SessionManager {
     }
 
     if store_changed {
+      // Stack v0.5.58: every auth-state transition leaves a diag-log
+      // trace with the account key, so a wrong "Session expired" is
+      // provable from the exported log next time.
+      if target.auth_state != AuthState::LoggedOut {
+        crate::diag_log::diag_log(&format!(
+          "[auth-state] -> logged_out account={}:{}",
+          key.provider_id.as_str(),
+          key.uuid
+        ));
+      }
       target.auth_state = AuthState::LoggedOut;
       if revert_placeholder {
         target.alias = "Account pending login".to_string();
@@ -23083,6 +23126,11 @@ impl SessionManager {
     let mut alias_updated = None;
 
     if target.auth_state != AuthState::Authenticated {
+      crate::diag_log::diag_log(&format!(
+        "[auth-state] -> authenticated account={}:{}",
+        key.provider_id.as_str(),
+        key.uuid
+      ));
       target.auth_state = AuthState::Authenticated;
       became_authenticated = true;
       changed = true;

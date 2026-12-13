@@ -13170,9 +13170,12 @@ body.wx-col-resizing * {
 .chat-row-spotlight .wx-chat-row {
   height: 100%;
   margin: 0;
-  background: var(--list-bg, #ffffff);
+  /* Stack v0.5.58: the held row clone gets the same clear edge so it
+     reads as lifted above the blur, not blended into it. */
+  background: var(--bg-panel, #ffffff);
+  border: 1px solid var(--border-strong, #d6d6d2);
   border-radius: 14px;
-  box-shadow: 0 8px 32px rgba(15, 23, 42, 0.25);
+  box-shadow: 0 12px 40px rgba(15, 23, 42, 0.45);
 }
 .wx-archived-header {
   display: flex;
@@ -13536,9 +13539,13 @@ body.wx-col-resizing * {
   min-width: 200px;
   max-width: 260px;
   padding: 6px;
-  background: var(--list-bg, #ffffff);
+  /* Stack v0.5.58: raised panel surface + clear edge — the menu used
+     the list background and melted into the blurred backdrop in
+     dark mode (phone screenshot 2026-12-13). */
+  background: var(--bg-panel, #ffffff);
+  border: 1px solid var(--border-strong, #d6d6d2);
   border-radius: 14px;
-  box-shadow: 0 8px 32px rgba(15, 23, 42, 0.25);
+  box-shadow: 0 12px 40px rgba(15, 23, 42, 0.45);
 }
 .group-action-menu.animate-in,
 .chat-row-menu.animate-in {
@@ -13732,9 +13739,11 @@ body.wx-col-resizing * {
   min-width: 200px;
   max-width: 260px;
   padding: 6px;
-  background: var(--list-bg, #ffffff);
+  /* Stack v0.5.58: same raised surface + edge as the group/row menus. */
+  background: var(--bg-panel, #ffffff);
+  border: 1px solid var(--border-strong, #d6d6d2);
   border-radius: 14px;
-  box-shadow: 0 8px 32px rgba(15, 23, 42, 0.25);
+  box-shadow: 0 12px 40px rgba(15, 23, 42, 0.45);
 }
 .direct-action-menu.animate-in {
   animation: held-menu-in var(--motion-base) var(--ease-out);
