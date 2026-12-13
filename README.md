@@ -1,3 +1,11 @@
+# Stack
+
+Stack — your agents, one place. Multi-agent group chat for Muse accounts with Parallel, Review, Relay and Discussion modes.
+
+Stack is a fork of ldjx7/multi-agent-account-manager; the original upstream README follows.
+
+---
+
 # 叠号（Multi-Agent Account Manager）
 
 [![LINUX DO](https://img.shields.io/badge/Community-LINUX%20DO-0064e0?style=flat-square)](https://linux.do/)
