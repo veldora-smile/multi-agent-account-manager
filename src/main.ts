@@ -256,6 +256,9 @@ type ExtAgentFormState = {
   modelList?: string[] | null;
   modelListError?: string;
   modelSearchDraft?: string;
+  // Stack v0.5.64: the fetched list lives in a closed dropdown so a
+  // provider with dozens of models never stretches the form.
+  modelDropdownOpen?: boolean;
   notice?: string;
   savedId?: string | null;
   confirmDeleteId?: string | null;
@@ -8788,20 +8791,48 @@ function currentProvider(state: ManagerSnapshot): ProviderInfo {
 }
 
 function renderUpdateModal(): string {
-  // Stack v0.5.63: upstream update check removed. This is now a
-  // plain About/version page pointing at the Telegram channel,
-  // where new versions are announced.
+  // Stack v0.5.64: full About page — what Stack is, features, privacy
+  // (claims checked against the code: local store, Argon2id+AES-256-GCM
+  // sync envelope, proxy pool default off, no telemetry SDK), version,
+  // Telegram community/channel, original GitHub, VirusTotal. The
+  // VirusTotal button opens a search for this version's APK name: the
+  // exact file hash cannot be baked into the APK it hashes, so the
+  // release post carries the direct hash link.
+  const features = [
+    "Group modes: Parallel, Review, Relay and Discussion",
+    "API/CLI members with a model picker — or type any model manually",
+    "Media and file preview inside chats",
+    "Optional proxy pool, off by default and sticky per account",
+    "Encrypted sync between your devices",
+    "Auto-approve for routine agent approvals; dangerous actions stay blocked",
+    "English, Indonesian and Chinese interface",
+    "New versions are announced on the Telegram channel.",
+  ];
+  const privacy = [
+    "Accounts and groups are stored locally on this device. Messages go only to the AI services you connect.",
+    "Sync snapshots are encrypted with your passphrase (Argon2id + AES-256-GCM) before they leave the device.",
+    "The proxy pool is off by default and only routes accounts you bind to it.",
+    "Stack has no built-in telemetry or analytics.",
+  ];
+  const list = (items: string[]) =>
+    `<ul class="about-list">${items.map((i) => `<li>${tHtml(i)}</li>`).join("")}</ul>`;
   return `
     <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
-      <div class="modal-card">
+      <div class="modal-card about-modal-card">
         <div class="modal-title">${tHtml("About Stack")}</div>
         <div class="update-version-row">
-          <span class="update-version-pill">${tHtml("当前 v{0}", escapeHtml(__STACK_VERSION__))}</span>
+          <span class="update-version-pill">Stack · ${tHtml("当前 v{0}", escapeHtml(__STACK_VERSION__))}</span>
         </div>
-        <div class="modal-desc">${tHtml("New versions are announced on the Telegram channel.")}</div>
-        <div class="modal-footer">
+        <div class="modal-desc">${tHtml("Stack brings your AI accounts together in one place. Add web accounts or API/CLI members, then let them work side by side in group chats.")}</div>
+        <div class="about-section-title">${tHtml("Features")}</div>
+        ${list(features)}
+        <div class="about-section-title">${tHtml("Privacy")}</div>
+        ${list(privacy)}
+        <div class="modal-footer about-footer">
           <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
           <button id="update-community-btn" class="btn" type="button">${tHtml("Telegram community")}</button>
+          <button id="about-open-github-btn" class="btn" type="button">${tHtml("Original project on GitHub")}</button>
+          <button id="about-open-virustotal-btn" class="btn" type="button">${tHtml("VirusTotal scan")}</button>
           <button id="about-open-telegram-btn" class="btn primary" type="button">${tHtml("Open Telegram channel")}</button>
         </div>
       </div>
@@ -15303,15 +15334,19 @@ async function saveExtAgentForm(form: ExtAgentFormState): Promise<string | null>
   }
 }
 
-/** Stack v0.5.63: searchable model list under the Model field.
- * Tap a row to fill the field; failure shows an honest message and
- * manual typing keeps working. */
+/** Stack v0.5.64: fetched models live in a CLOSED dropdown under the
+ * Model field — tap the pill to open search + scrollable list, tap a
+ * model to fill the field and close. Manual typing always works;
+ * failure shows an honest message. */
 function renderModelPicker(form: ExtAgentFormState, saving: boolean): string {
   if (form.modelListError) {
     return `<div class="ext-model-error" role="alert">${escapeHtml(form.modelListError)}</div>`;
   }
   const list = form.modelList;
   if (!list) return "";
+  const open = Boolean(form.modelDropdownOpen);
+  const toggle = `<button id="ext-agent-model-dropdown-btn" class="ext-model-dropdown-btn" type="button" aria-expanded="${open ? "true" : "false"}" ${saving ? "disabled" : ""}><span>${escapeHtml(t("{0} models — tap one to use it", list.length))}</span><span class="ext-model-dropdown-chevron" aria-hidden="true">${open ? "▴" : "▾"}</span></button>`;
+  if (!open) return `<div class="ext-model-picker">${toggle}</div>`;
   const q = (form.modelSearchDraft ?? "").trim().toLowerCase();
   const shown = q ? list.filter((m) => m.toLowerCase().includes(q)) : list;
   const rows = shown
@@ -15321,10 +15356,11 @@ function renderModelPicker(form: ExtAgentFormState, saving: boolean): string {
         `<button class="ext-model-item ${m === form.modelDraft.trim() ? "selected" : ""}" data-pick-model="${escapeHtml(m)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(m)}</button>`
     )
     .join("");
-  return `<div class="ext-model-picker">
-    <input id="ext-agent-model-search" class="modal-input" type="search" placeholder="${escapeHtml(t("Search models…"))}" value="${escapeHtml(form.modelSearchDraft ?? "")}" autocomplete="off" spellcheck="false" />
-    <div class="modal-hint">${escapeHtml(t("{0} models — tap one to use it", list.length))}</div>
-    <div class="ext-model-list">${rows || `<div class="modal-hint">${escapeHtml(t("No models match your search"))}</div>`}</div>
+  return `<div class="ext-model-picker">${toggle}
+    <div class="ext-model-dropdown-panel">
+      <input id="ext-agent-model-search" class="modal-input" type="search" placeholder="${escapeHtml(t("Search models…"))}" value="${escapeHtml(form.modelSearchDraft ?? "")}" autocomplete="off" spellcheck="false" />
+      <div class="ext-model-list">${rows || `<div class="modal-hint">${escapeHtml(t("No models match your search"))}</div>`}</div>
+    </div>
   </div>`;
 }
 
@@ -17609,6 +17645,32 @@ function render(): void {
   } else if (activeQuotaHoverKey) {
     hideQuotaHoverPopover();
   }
+}
+
+/** Stack v0.5.64: tap-outside / Escape closes the model dropdown
+ * (attached once; bindEvents runs on every render). Android back is
+ * handled in handleAndroidBackPress before the modal branch. */
+let modelDropdownOutsideBound = false;
+function bindModelDropdownOutsideOnce(): void {
+  if (modelDropdownOutsideBound) return;
+  modelDropdownOutsideBound = true;
+  document.addEventListener("click", (ev) => {
+    const form = currentExtForm();
+    if (!form?.modelDropdownOpen) return;
+    const target = ev.target as HTMLElement | null;
+    if (target?.closest(".ext-model-picker")) return;
+    form.modelDropdownOpen = false;
+    render();
+  });
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Escape") return;
+    const form = currentExtForm();
+    if (!form?.modelDropdownOpen) return;
+    ev.preventDefault();
+    ev.stopPropagation();
+    form.modelDropdownOpen = false;
+    render();
+  }, true);
 }
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
@@ -23998,6 +24060,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#about-open-telegram-btn")?.addEventListener("click", async () => {
     await invoke("open_external_url", { url: TELEGRAM_COMMUNITY_URL }).catch(() => {});
   });
+  document.querySelector("#about-open-github-btn")?.addEventListener("click", async () => {
+    await invoke("open_external_url", { url: ORIGINAL_GITHUB_URL }).catch(() => {});
+  });
+  document.querySelector("#about-open-virustotal-btn")?.addEventListener("click", async () => {
+    await invoke("open_external_url", {
+      url: `https://www.virustotal.com/gui/search/stack-v${__STACK_VERSION__}.apk`,
+    }).catch(() => {});
+  });
 
   // Stack v0.5.13 (P0-2): in-app diagnostic log viewer (Me tab). The
   // lines come from the Rust ring buffer — the [muse-sidechat]
@@ -25666,6 +25736,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (!form || form.saving || form.modelListBusy) return;
     if (!form.baseUrlDraft.trim()) {
       form.modelList = null;
+      form.modelDropdownOpen = false;
       form.modelListError = t("Fill in the Base URL first, then fetch models.");
       render();
       return;
@@ -25682,8 +25753,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
       form.modelList = models;
       form.modelSearchDraft = "";
+      form.modelDropdownOpen = false;
     } catch (err) {
       form.modelList = null;
+      form.modelDropdownOpen = false;
       form.modelListError = String(err);
     } finally {
       form.modelListBusy = false;
@@ -25713,12 +25786,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         bindModelPickButtons();
       }
     });
+  document
+    .querySelector("#ext-agent-model-dropdown-btn")
+    ?.addEventListener("click", () => {
+      const form = currentExtForm();
+      if (!form || form.saving) return;
+      form.modelDropdownOpen = !form.modelDropdownOpen;
+      render();
+      if (form.modelDropdownOpen) {
+        document.querySelector<HTMLInputElement>("#ext-agent-model-search")?.focus();
+      }
+    });
+  bindModelDropdownOutsideOnce();
   const bindModelPickButtons = () => {
     document.querySelectorAll<HTMLElement>("[data-pick-model]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const form = currentExtForm();
         if (!form || form.saving) return;
         form.modelDraft = btn.dataset.pickModel ?? "";
+        form.modelDropdownOpen = false;
         if (form.fieldErrors) delete form.fieldErrors.model;
         render();
       });
@@ -26596,6 +26682,14 @@ function handleAndroidBackPress(): "handled" | "exit" {
   }
   if (directActionSheet) {
     dismissDirectActionSheetAnimated();
+    return "handled";
+  }
+  // Stack v0.5.64: back closes the open model dropdown first, the
+  // form underneath stays open.
+  const extFormForBack = currentExtForm();
+  if (extFormForBack?.modelDropdownOpen) {
+    extFormForBack.modelDropdownOpen = false;
+    render();
     return "handled";
   }
   if (modal.kind !== "none") {
