@@ -5341,6 +5341,12 @@ fn is_muse_token_error(reason: &str) -> bool {
     || reason.starts_with("Muse token server error")
     || reason.starts_with("Muse login expired")
     || reason.starts_with("Missing Muse login cookies")
+    // Stack v0.5.60: Indonesian display forms of the same errors.
+    || reason.starts_with("JSON token Muse tidak valid")
+    || reason.starts_with("Muse tidak punya auth_token gateway")
+    || reason.starts_with("Gagal ambil token Muse")
+    || reason.starts_with("Sesi login Muse kedaluwarsa")
+    || reason.starts_with("Request token Muse gagal")
 }
 
 /// Stack v0.5.26 (C1): how long one Review stage may run — the same
@@ -5430,7 +5436,12 @@ fn is_forward_send_stage_error(error: Option<&str>) -> bool {
     return false;
   }
   (lower.contains("noise")
-    && (lower.contains("failed") || lower.contains("502") || lower.contains("closed")))
+    && (lower.contains("failed")
+      || lower.contains("502")
+      || lower.contains("closed")
+      || lower.contains("gagal")
+      || lower.contains("tertutup")
+      || lower.contains("timeout")))
     || lower.contains("connection failed")
     || lower.contains("connection reset")
     || lower.contains("connection refused")
@@ -6269,7 +6280,9 @@ fn should_auto_sync_blocked(error: Option<&str>, is_muse: bool) -> bool {
   let Some(e) = error else {
     return false;
   };
-  e.starts_with("__STACK_ERR_MUSE_SIDECHAT_POLL__") || e.contains("selesai tanpa hasil")
+  e.starts_with("__STACK_ERR_MUSE_SIDECHAT_POLL__")
+    || e.contains("selesai tanpa hasil")
+    || e.contains("finished without a result")
 }
 
 /// Stack v0.5.20 (B0): approval monitor sweep interval, seconds.
@@ -10362,7 +10375,7 @@ impl SessionManager {
         resolved_id,
         None,
         identity.avatar,
-        Some(identity.quota_text.unwrap_or_else(|| "Protocol connected".to_string())),
+        Some(identity.quota_text.unwrap_or_else(|| crate::ui_strings::tr("Protocol connected"))),
         identity.quota_percent,
         identity.quota_detail,
       )
@@ -11774,7 +11787,7 @@ impl SessionManager {
             resolved_id,
             None,
             identity.avatar,
-            Some(identity.quota_text.unwrap_or_else(|| "Protocol connected".to_string())),
+            Some(identity.quota_text.unwrap_or_else(|| crate::ui_strings::tr("Protocol connected"))),
             identity.quota_percent,
             identity.quota_detail,
           )
@@ -18988,15 +19001,23 @@ impl SessionManager {
   /// Persist the active app language (synced from the frontend). Group-turn
   /// prompt templates follow this language (see `group_prompts`).
   pub async fn set_app_language(&self, language: &str) -> Result<(), String> {
+    // Stack v0.5.60: Chinese UI option removed — a stored/legacy zh
+    // value falls back to English instead of erroring.
     let normalized = match language {
-      "id" | "en" | "zh-CN" => language.to_string(),
-      _ => return Err("Unsupported app language".to_string()),
+      "id" => "id".to_string(),
+      "en" | "zh" | "zh-CN" | "zh-TW" | "zh-HK" => "en".to_string(),
+      _ => return Err(crate::ui_strings::tr("Unsupported app language")),
     };
     // Stack v0.5.8: keep the Rust-side UI strings in sync (notifications,
     // toasts, quota text) — the frontend also syncs on startup + on change.
     crate::ui_strings::set_lang(&normalized);
     let mut locked = self.inner.lock().await;
-    locked.store.settings.app_language = normalized;
+    locked.store.settings.app_language = normalized.clone();
+    // Stack v0.5.60 (tahap 2): untouched built-in prompt templates
+    // follow the new language; user-edited ones are left alone.
+    let templates = std::mem::take(&mut locked.store.prompt_templates);
+    locked.store.prompt_templates =
+      crate::storage::migrate_builtin_prompt_templates(templates, &normalized);
     let _ = save_store_atomic(&locked.store_path, &locked.store);
     Ok(())
   }
@@ -24547,7 +24568,7 @@ impl SessionManager {
             && msg.sender.as_ref().is_some_and(|s| removed_members.contains(s))
           {
             msg.status = GroupReplyStatus::Error;
-            msg.error = Some("anggota keluar dari grup".to_string());
+            msg.error = Some(crate::ui_strings::tr("anggota keluar dari grup"));
           }
         }
       }
@@ -24594,7 +24615,7 @@ impl SessionManager {
         .post_group_notice(
           app,
           &group_id,
-          "Leader keluar dari grup — ronde berikutnya tidak auto-plan sampai leader baru dipilih.",
+          &crate::ui_strings::tr("Leader keluar dari grup — ronde berikutnya tidak auto-plan sampai leader baru dipilih."),
         )
         .await;
     }
@@ -25674,18 +25695,19 @@ impl SessionManager {
       || clean_name == ".."
       || clean_name.contains('\0')
     {
-      return Err("Invalid file name".to_string());
+      return Err(crate::ui_strings::tr("Invalid file name"));
     }
     // Stack v0.5.12 (P0-3): split the size check so an empty file gets
     // a clear message instead of the generic range error (the frontend's
     // "empty file" branch is unreachable otherwise — this is the only
     // place the size-0 case can be reported).
     if size == 0 {
-      return Err("Cannot upload an empty file (0 bytes)".to_string());
+      return Err(crate::ui_strings::tr("Cannot upload an empty file (0 bytes)"));
     }
     if size > MAX_STAGED_FILE_BYTES {
-      return Err(format!(
-        "File size must be between 1 byte and 50 MB (got {size} bytes)"
+      return Err(crate::ui_strings::tr_fmt(
+        "File size must be between 1 byte and 50 MB (got {} bytes)",
+        &[&size.to_string()],
       ));
     }
     let mime = mime_type.trim();
@@ -25698,7 +25720,7 @@ impl SessionManager {
     Self::sweep_stale_staging(&base);
     let upload_id = Uuid::new_v4().hyphenated().to_string();
     let dir = base.join(&upload_id);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("Failed to create staging dir: {e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| crate::ui_strings::tr_fmt("Failed to create staging dir: {}", &[&e.to_string()]))?;
     let meta = StagedUploadMeta {
       name: clean_name,
       mime_type: mime,
@@ -25707,11 +25729,11 @@ impl SessionManager {
       next_seq: 0,
     };
     let meta_json =
-      serde_json::to_string(&meta).map_err(|e| format!("Failed to serialize upload meta: {e}"))?;
+      serde_json::to_string(&meta).map_err(|e| crate::ui_strings::tr_fmt("Failed to serialize upload meta: {}", &[&e.to_string()]))?;
     std::fs::write(dir.join("meta.json"), meta_json)
-      .map_err(|e| format!("Failed to write upload meta: {e}"))?;
+      .map_err(|e| crate::ui_strings::tr_fmt("Failed to write upload meta: {}", &[&e.to_string()]))?;
     std::fs::write(dir.join("data.bin"), &[] as &[u8])
-      .map_err(|e| format!("Failed to create staged file: {e}"))?;
+      .map_err(|e| crate::ui_strings::tr_fmt("Failed to create staged file: {}", &[&e.to_string()]))?;
     Ok(upload_id)
   }
 
@@ -25723,46 +25745,46 @@ impl SessionManager {
   ) -> Result<bool, String> {
     let base = self.staging_dir().await;
     let Some(dir) = Self::staging_upload_dir(&base, &upload_id) else {
-      return Err("Invalid upload id".to_string());
+      return Err(crate::ui_strings::tr("Invalid upload id"));
     };
     let meta_path = dir.join("meta.json");
     let meta_json =
-      std::fs::read_to_string(&meta_path).map_err(|_| "Upload not found".to_string())?;
+      std::fs::read_to_string(&meta_path).map_err(|_| crate::ui_strings::tr("Upload not found"))?;
     let mut meta: StagedUploadMeta =
-      serde_json::from_str(&meta_json).map_err(|_| "Upload meta is corrupt".to_string())?;
+      serde_json::from_str(&meta_json).map_err(|_| crate::ui_strings::tr("Upload meta is corrupt"))?;
     // Idempotent retry: a chunk already accepted (e.g. the frontend
     // retried after a lost response) succeeds without duplicating bytes.
     if seq < meta.next_seq {
       return Ok(true);
     }
     if seq > meta.next_seq {
-      return Err(format!(
-        "Chunk out of order: got seq {seq}, expected {}",
-        meta.next_seq
+      return Err(crate::ui_strings::tr_fmt(
+        "Chunk out of order: got seq {}, expected {}",
+        &[&seq.to_string(), &meta.next_seq.to_string()],
       ));
     }
     let bytes = base64::engine::general_purpose::STANDARD
       .decode(data_base64.trim())
-      .map_err(|e| format!("Invalid chunk base64: {e}"))?;
+      .map_err(|e| crate::ui_strings::tr_fmt("Invalid chunk base64: {}", &[&e.to_string()]))?;
     if meta.received + bytes.len() as u64 > meta.size {
-      return Err("Upload would exceed the declared file size".to_string());
+      return Err(crate::ui_strings::tr("Upload would exceed the declared file size"));
     }
     {
       use std::io::Write as _;
       let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(dir.join("data.bin"))
-        .map_err(|e| format!("Failed to open staged file: {e}"))?;
+        .map_err(|e| crate::ui_strings::tr_fmt("Failed to open staged file: {}", &[&e.to_string()]))?;
       file
         .write_all(&bytes)
-        .map_err(|e| format!("Failed to append chunk: {e}"))?;
+        .map_err(|e| crate::ui_strings::tr_fmt("Failed to append chunk: {}", &[&e.to_string()]))?;
     }
     meta.received += bytes.len() as u64;
     meta.next_seq += 1;
     let meta_json =
-      serde_json::to_string(&meta).map_err(|e| format!("Failed to serialize upload meta: {e}"))?;
+      serde_json::to_string(&meta).map_err(|e| crate::ui_strings::tr_fmt("Failed to serialize upload meta: {}", &[&e.to_string()]))?;
     std::fs::write(&meta_path, meta_json)
-      .map_err(|e| format!("Failed to update upload meta: {e}"))?;
+      .map_err(|e| crate::ui_strings::tr_fmt("Failed to update upload meta: {}", &[&e.to_string()]))?;
     Ok(true)
   }
 
@@ -25772,19 +25794,19 @@ impl SessionManager {
   ) -> Result<crate::storage::StagedAttachment, String> {
     let base = self.staging_dir().await;
     let Some(dir) = Self::staging_upload_dir(&base, &upload_id) else {
-      return Err("Invalid upload id".to_string());
+      return Err(crate::ui_strings::tr("Invalid upload id"));
     };
     let meta_json = std::fs::read_to_string(dir.join("meta.json"))
-      .map_err(|_| "Upload not found".to_string())?;
+      .map_err(|_| crate::ui_strings::tr("Upload not found"))?;
     let meta: StagedUploadMeta =
-      serde_json::from_str(&meta_json).map_err(|_| "Upload meta is corrupt".to_string())?;
+      serde_json::from_str(&meta_json).map_err(|_| crate::ui_strings::tr("Upload meta is corrupt"))?;
     let on_disk = std::fs::metadata(dir.join("data.bin"))
       .map(|m| m.len())
       .unwrap_or(0);
     if on_disk != meta.size || meta.received != meta.size {
-      return Err(format!(
+      return Err(crate::ui_strings::tr_fmt(
         "Upload '{}' is incomplete ({} of {} bytes)",
-        meta.name, on_disk, meta.size
+        &[&meta.name, &on_disk.to_string(), &meta.size.to_string()],
       ));
     }
     Ok(crate::storage::StagedAttachment {
@@ -25798,10 +25820,10 @@ impl SessionManager {
   pub async fn cancel_upload(&self, upload_id: String) -> Result<bool, String> {
     let base = self.staging_dir().await;
     let Some(dir) = Self::staging_upload_dir(&base, &upload_id) else {
-      return Err("Invalid upload id".to_string());
+      return Err(crate::ui_strings::tr("Invalid upload id"));
     };
     if dir.exists() {
-      std::fs::remove_dir_all(&dir).map_err(|e| format!("Failed to remove staged upload: {e}"))?;
+      std::fs::remove_dir_all(&dir).map_err(|e| crate::ui_strings::tr_fmt("Failed to remove staged upload: {}", &[&e.to_string()]))?;
       Ok(true)
     } else {
       Ok(false)
@@ -26590,8 +26612,7 @@ impl SessionManager {
             );
             // Stack v0.5.28 (B9): the cap stays, the silence goes.
             locked.notice = Some(
-              "Batas 3 ronde plan/30 menit tercapai — pesan ini dijawab biasa tanpa rencana baru."
-                .to_string(),
+              crate::ui_strings::tr("Batas 3 ronde plan/30 menit tercapai — pesan ini dijawab biasa tanpa rencana baru."),
             );
             plan_task_effective = false;
           } else {
@@ -26647,8 +26668,7 @@ impl SessionManager {
                   ));
                 }
                 locked.notice = Some(
-                  "Ronde sebelumnya masih jalan — pesanmu antre dan akan dikirim setelah ronde ini selesai."
-                    .to_string(),
+                  crate::ui_strings::tr("Ronde sebelumnya masih jalan — pesanmu antre dan akan dikirim setelah ronde ini selesai."),
                 );
                 let snap = Self::snapshot_from_locked(&locked);
                 return Ok(snap);
@@ -27296,7 +27316,7 @@ impl SessionManager {
                       &app_handle,
                       &gid,
                       &msg_id,
-                      "turn selesai tanpa hasil — coba Retry",
+                      &crate::ui_strings::tr("turn selesai tanpa hasil — coba Retry"),
                     )
                     .await;
                   // Stack v0.5.42 (8b): a failed initial turn whose
@@ -27596,13 +27616,14 @@ impl SessionManager {
       // snapshot emitted below.
       let mut plan_warnings: Vec<String> = Vec::new();
       for dropped in Self::plan_dropped_lines(&plan_source_text, &members) {
-        plan_warnings.push(format!("Baris rencana tidak di-dispatch ({dropped})."));
+        plan_warnings.push(crate::ui_strings::tr_fmt("Baris rencana tidak di-dispatch ({}).", &[&dropped]));
       }
       // Stack v0.5.37 (AR-5): draft lines dropped for assigning
       // outside the send's targets.
       for (alias, subtask) in &out_of_target {
-        plan_warnings.push(format!(
-          "Baris rencana tidak di-dispatch (@{alias}: {subtask} — di luar target pesan ini)."
+        plan_warnings.push(crate::ui_strings::tr_fmt(
+          "Baris rencana tidak di-dispatch (@{}: {} — di luar target pesan ini).",
+          &[alias, subtask],
         ));
       }
       // Stack v0.5.37 (AR-4): Leader / Final without real work —
@@ -27622,9 +27643,9 @@ impl SessionManager {
             .iter()
             .any(|(k, s)| k == &leader && !Self::is_summary_subtask(s));
           if !has_work {
-            plan_warnings.push(format!(
+            plan_warnings.push(crate::ui_strings::tr_fmt(
               "Leader ({}) tidak punya bagian kerja di plan ini — pertimbangkan memberi bagian.",
-              alias_of(&leader)
+              &[&alias_of(&leader)],
             ));
           }
         }
@@ -27634,9 +27655,9 @@ impl SessionManager {
               .iter()
               .any(|(k, s)| k == key && !Self::is_summary_subtask(s));
             if !has_work {
-              plan_warnings.push(format!(
+              plan_warnings.push(crate::ui_strings::tr_fmt(
                 "Final ({}) hanya menyintesis tanpa bagian kerja — pertimbangkan memberi bagian.",
-                alias_of(key)
+                &[&alias_of(key)],
               ));
             }
             break;
@@ -27652,8 +27673,9 @@ impl SessionManager {
             .collect::<Vec<_>>()
             .join(" ");
           if seen_texts.contains(&norm) {
-            plan_warnings.push(format!(
-              "Dua anggota mendapat subtask yang sama persis: \"{subtask}\" — keduanya tetap dikerjakan."
+            plan_warnings.push(crate::ui_strings::tr_fmt(
+              "Dua anggota mendapat subtask yang sama persis: \"{}\" — keduanya tetap dikerjakan.",
+              &[subtask],
             ));
             break;
           }
@@ -27676,8 +27698,7 @@ impl SessionManager {
           // tell the user the identical plan was skipped.
           eprintln!("[plan] skip duplicate plan for group {group_id} (same signature within 10 min)");
           locked.notice = Some(
-            "Rencana yang sama sudah dijalankan kurang dari 10 menit lalu — tidak diulang."
-              .to_string(),
+            crate::ui_strings::tr("Rencana yang sama sudah dijalankan kurang dari 10 menit lalu — tidak diulang."),
           );
           let snap = Self::snapshot_from_locked(&locked);
           drop(locked);
@@ -28054,7 +28075,7 @@ impl SessionManager {
               &app_handle,
               &gid,
               &msg_id,
-              "subtask selesai tanpa hasil — coba Retry",
+              &crate::ui_strings::tr("subtask selesai tanpa hasil — coba Retry"),
             )
             .await;
         }
@@ -28183,7 +28204,7 @@ impl SessionManager {
               &app_handle,
               &gid,
               &msg_id,
-              "subtask selesai tanpa hasil — coba Retry",
+              &crate::ui_strings::tr("subtask selesai tanpa hasil — coba Retry"),
             )
             .await;
         }
@@ -28202,7 +28223,7 @@ impl SessionManager {
           .post_group_notice(
             &app_handle,
             &gid,
-            "Ronde selesai tanpa rangkuman — tidak ada subtask rangkuman di plan.",
+            &crate::ui_strings::tr("Ronde selesai tanpa rangkuman — tidak ada subtask rangkuman di plan."),
           )
           .await;
       }
@@ -29102,8 +29123,9 @@ impl SessionManager {
               true,
             )
             .await;
-          return Err(format!(
-            "sesi Muse sudah tidak berlaku — login ulang akun, lalu Retry ({dead_reason})"
+          return Err(crate::ui_strings::tr_fmt(
+            "sesi Muse sudah tidak berlaku — login ulang akun, lalu Retry ({})",
+            &[&dead_reason],
           ));
         }
       }
@@ -29321,7 +29343,7 @@ impl SessionManager {
               &app_handle,
               &gid,
               &mid,
-              "Retry selesai tanpa hasil — pesan masih menunggu, coba Retry lagi",
+              &crate::ui_strings::tr("Retry selesai tanpa hasil — pesan masih menunggu, coba Retry lagi"),
             )
             .await;
         });
@@ -29370,7 +29392,7 @@ impl SessionManager {
               &app_handle,
               &gid,
               &mid,
-              "Retry selesai tanpa hasil — pesan masih menunggu, coba Retry lagi",
+              &crate::ui_strings::tr("Retry selesai tanpa hasil — pesan masih menunggu, coba Retry lagi"),
             )
             .await;
         });
@@ -29637,8 +29659,9 @@ impl SessionManager {
             // reply to sync; say so and point at Retry / re-login
             // instead of polling a dead session.
             if is_muse_token_error(err) {
-              return Err(format!(
-                "prompt tidak pernah sampai — pakai Retry / login ulang akun ({err})"
+              return Err(crate::ui_strings::tr_fmt(
+                "prompt tidak pernah sampai — pakai Retry / login ulang akun ({})",
+                &[err],
               ));
             }
           }
@@ -29741,7 +29764,7 @@ impl SessionManager {
         // the prompt never reached the side chat — say so and point at
         // Retry / re-login instead of handing back a bare reason.
         if is_muse_token_error(&e) {
-          format!("prompt tidak pernah sampai — pakai Retry / login ulang akun ({e})")
+          crate::ui_strings::tr_fmt("prompt tidak pernah sampai — pakai Retry / login ulang akun ({})", &[&e])
         } else {
           e
         }
@@ -29899,8 +29922,9 @@ impl SessionManager {
               return Err(err.to_string());
             }
             if is_muse_token_error(err) {
-              return Err(format!(
-                "prompt tidak pernah sampai — pakai Retry / login ulang akun ({err})"
+              return Err(crate::ui_strings::tr_fmt(
+                "prompt tidak pernah sampai — pakai Retry / login ulang akun ({})",
+                &[err],
               ));
             }
           }
@@ -32933,7 +32957,7 @@ impl SessionManager {
     let client = crate::platform::new_reqwest_client_builder()
       .timeout(std::time::Duration::from_secs(600))
       .build()
-      .map_err(|e| format!("gofile client: {e}"))?;
+      .map_err(|e| crate::ui_strings::tr_fmt("gofile client: {}", &[&e.to_string()]))?;
     let mut last_err = String::from("no attempt");
     for attempt in 0..3usize {
       let resp = client
@@ -32949,16 +32973,16 @@ impl SessionManager {
         Ok(r) => {
           let status = r.status();
           if status.as_u16() == 429 || status.is_server_error() {
-            last_err = format!("gofile HTTP {status}");
+            last_err = crate::ui_strings::tr_fmt("gofile HTTP {}", &[&status.to_string()]);
             crate::diag_log::diag_log(&format!(
               "[review-fallback] gofile attempt {attempt} HTTP {status} for {name} — backing off"
             ));
           } else if !status.is_success() {
-            return Err(format!("gofile HTTP {status} for {name}"));
+            return Err(crate::ui_strings::tr_fmt("gofile HTTP {} for {}", &[&status.to_string(), &name]));
           } else {
-            let text = r.text().await.map_err(|e| format!("gofile read: {e}"))?;
+            let text = r.text().await.map_err(|e| crate::ui_strings::tr_fmt("gofile read: {}", &[&e.to_string()]))?;
             let v: serde_json::Value =
-              serde_json::from_str(&text).map_err(|e| format!("gofile JSON: {e}"))?;
+              serde_json::from_str(&text).map_err(|e| crate::ui_strings::tr_fmt("gofile JSON: {}", &[&e.to_string()]))?;
             let ok = v.get("status").and_then(|s| s.as_str()) == Some("ok");
             let page = v
               .get("data")
@@ -32974,16 +32998,16 @@ impl SessionManager {
                   .map(|t| t.to_string());
                 return Ok((page, token));
               }
-              return Err(format!("gofile ok but no downloadPage for {name}"));
+              return Err(crate::ui_strings::tr_fmt("gofile ok but no downloadPage for {}", &[&name]));
             }
-            return Err(format!(
-              "gofile status {} for {name}",
-              v.get("status").and_then(|s| s.as_str()).unwrap_or("?")
+            return Err(crate::ui_strings::tr_fmt(
+              "gofile status {} for {}",
+              &[v.get("status").and_then(|s| s.as_str()).unwrap_or("?"), &name],
             ));
           }
         }
         Err(e) => {
-          last_err = format!("gofile transport: {e}");
+          last_err = crate::ui_strings::tr_fmt("gofile transport: {}", &[&e.to_string()]);
           crate::diag_log::diag_log(&format!(
             "[review-fallback] gofile attempt {attempt} transport error for {name}: {e} — backing off"
           ));
@@ -36173,8 +36197,9 @@ impl SessionManager {
             msg_id,
             GroupReplyStatus::Error,
             None,
-            Some(Some(format!(
-              "menunggu giliran {waiting_on} lebih dari 11 menit — turn sebelumnya tidak selesai, coba Retry"
+            Some(Some(crate::ui_strings::tr_fmt(
+              "menunggu giliran {} lebih dari 11 menit — turn sebelumnya tidak selesai, coba Retry",
+              &[&waiting_on],
             ))),
             true,
           )
@@ -36324,7 +36349,7 @@ impl SessionManager {
                 app,
                 group_id,
                 msg_id,
-                "turn WebView selesai tanpa hasil — coba Retry",
+                &crate::ui_strings::tr("turn WebView selesai tanpa hasil — coba Retry"),
               )
               .await;
           }
@@ -38326,7 +38351,7 @@ impl SessionManager {
             msg_id,
             GroupReplyStatus::Error,
             None,
-            Some(Some("balasan kosong — dianggap gagal".to_string())),
+            Some(Some(crate::ui_strings::tr("balasan kosong — dianggap gagal"))),
             true,
           )
           .await;
@@ -38366,7 +38391,7 @@ impl SessionManager {
               app,
               group_id,
               msg_id,
-              "tahap review selesai tanpa hasil — coba Retry",
+              &crate::ui_strings::tr("tahap review selesai tanpa hasil — coba Retry"),
             )
             .await;
           // Stack v0.5.42 (8b): a failed stage turn whose reply may
@@ -38406,7 +38431,7 @@ impl SessionManager {
             app,
             group_id,
             msg_id,
-            "tahap review selesai tanpa hasil — coba Retry",
+            &crate::ui_strings::tr("tahap review selesai tanpa hasil — coba Retry"),
           )
           .await;
         // Stack v0.5.42 (8b): same auto-sync trigger as the Ok arm
@@ -38543,7 +38568,7 @@ impl SessionManager {
             msg_id,
             GroupReplyStatus::Error,
             None,
-            Some(Some("balasan kosong — dianggap gagal".to_string())),
+            Some(Some(crate::ui_strings::tr("balasan kosong — dianggap gagal"))),
             true,
           )
           .await;
@@ -38583,7 +38608,7 @@ impl SessionManager {
             app,
             group_id,
             msg_id,
-            "subtask selesai tanpa hasil — coba Retry",
+            &crate::ui_strings::tr("subtask selesai tanpa hasil — coba Retry"),
           )
           .await;
         // Stack v0.5.42 (8b): same auto-sync trigger as the Ok arm.
@@ -38774,7 +38799,7 @@ impl SessionManager {
       if let Some(round_key) = b12_round_key {
         if locked.group_no_summary_noticed.insert(round_key) {
           b12_notice = Some(
-            "Tidak ada perangkum dikonfigurasi — jawaban tidak digabung.".to_string(),
+            crate::ui_strings::tr("Tidak ada perangkum dikonfigurasi — jawaban tidak digabung."),
           );
         }
       }
@@ -38813,8 +38838,7 @@ impl SessionManager {
         let round_key = round_user_msg_id.clone();
         let notice = if locked.group_no_summary_noticed.insert(round_key) {
           Some(
-            "Ronde berakhir tanpa rangkuman — tidak ada perangkum yang bisa menjawab saat ini."
-              .to_string(),
+            crate::ui_strings::tr("Ronde berakhir tanpa rangkuman — tidak ada perangkum yang bisa menjawab saat ini."),
           )
         } else {
           None
@@ -39576,8 +39600,7 @@ impl SessionManager {
         let snap = {
           let mut locked = self.inner.lock().await;
           locked.notice = Some(
-            "Ronde berakhir tanpa kesimpulan akhir — anggota final gagal dan tidak ada rangkuman."
-              .to_string(),
+            crate::ui_strings::tr("Ronde berakhir tanpa kesimpulan akhir — anggota final gagal dan tidak ada rangkuman."),
           );
           Self::snapshot_from_locked(&locked)
         };
@@ -39886,7 +39909,7 @@ impl SessionManager {
         .post_group_notice(
           app,
           group_id,
-          "Relay dihentikan: ada pesan baru dari pengguna — topik lama tidak dilanjutkan.",
+          &crate::ui_strings::tr("Relay dihentikan: ada pesan baru dari pengguna — topik lama tidak dilanjutkan."),
         )
         .await;
     }
@@ -40649,11 +40672,11 @@ impl SessionManager {
         .relay_unvisited_aliases_for_group(&group_id, &active_visited)
         .await;
       let mut text =
-        format!("Relay selesai ({reason_text}) — penutup tidak bisa dijalankan.");
+        crate::ui_strings::tr_fmt("Relay selesai ({}) — penutup tidak bisa dijalankan.", &[&reason_text]);
       if !unvisited.is_empty() {
-        text.push_str(&format!(
+        text.push_str(&crate::ui_strings::tr_fmt(
           " Belum sempat bicara: {}.",
-          unvisited.join(", ")
+          &[&unvisited.join(", ")],
         ));
       }
       self.post_group_notice(&app, &group_id, &text).await;
@@ -40687,7 +40710,7 @@ impl SessionManager {
         .post_group_notice(
           &app,
           &group_id,
-          "Mode grup berubah saat relay berjalan — ronde ini selesai dengan mode lama, ronde berikutnya pakai mode baru.",
+          &crate::ui_strings::tr("Mode grup berubah saat relay berjalan — ronde ini selesai dengan mode lama, ronde berikutnya pakai mode baru."),
         )
         .await;
     }
@@ -40931,7 +40954,7 @@ impl SessionManager {
             .post_group_notice(
               &app,
               &group_id,
-              "Pembuka relay gagal dan ronde cadangan tidak bisa dijalankan — tidak ada anggota yang bisa menjawab. Coba kirim ulang.",
+              &crate::ui_strings::tr("Pembuka relay gagal dan ronde cadangan tidak bisa dijalankan — tidak ada anggota yang bisa menjawab. Coba kirim ulang."),
             )
             .await;
         }
@@ -41022,7 +41045,7 @@ impl SessionManager {
               .post_group_notice(
                 &app,
                 &group_id,
-                "Relay berhenti: moderator gagal dan tidak ada anggota pengganti — penutup tidak bisa dijalankan.",
+                &crate::ui_strings::tr("Relay berhenti: moderator gagal dan tidak ada anggota pengganti — penutup tidak bisa dijalankan."),
               )
               .await;
           }
@@ -41148,13 +41171,14 @@ impl SessionManager {
           let unvisited = self
             .relay_unvisited_aliases_for_group(&group_id, &visited)
             .await;
-          let mut text = format!(
-            "Relay berhenti: {alias} gagal menjawab dan tidak ada penutup yang bisa dijalankan."
+          let mut text = crate::ui_strings::tr_fmt(
+            "Relay berhenti: {} gagal menjawab dan tidak ada penutup yang bisa dijalankan.",
+            &[&alias],
           );
           if !unvisited.is_empty() {
-            text.push_str(&format!(
+            text.push_str(&crate::ui_strings::tr_fmt(
               " Belum sempat bicara: {}.",
-              unvisited.join(", ")
+              &[&unvisited.join(", ")]
             ));
           }
           self.post_group_notice(&app, &group_id, &text).await;
@@ -41530,7 +41554,7 @@ impl SessionManager {
           .post_group_notice(
             &app,
             &group_id,
-            "Ronde Ngobrol berhenti — pesan pembukanya sudah tidak ada.",
+            &crate::ui_strings::tr("Ronde Ngobrol berhenti — pesan pembukanya sudah tidak ada."),
           )
           .await;
         break;
@@ -41632,7 +41656,7 @@ impl SessionManager {
               .post_group_notice(
                 &app,
                 &group_id,
-                "Anggota bertanya ke kamu — ronde Ngobrol berhenti di sini.",
+                &crate::ui_strings::tr("Anggota bertanya ke kamu — ronde Ngobrol berhenti di sini."),
               )
               .await;
             break;
@@ -41679,7 +41703,7 @@ impl SessionManager {
               &group_id,
               &next_key,
               &next_alias,
-              format!("Ngobrol {step}/{limit}"),
+              crate::ui_strings::tr_fmt("Ngobrol {}/{}", &[&step.to_string(), &limit.to_string()]),
             )
             .await
           else {
@@ -41694,7 +41718,7 @@ impl SessionManager {
               &app,
               &group_id,
               &current_msg_id,
-              "giliran Ngobrol selesai tanpa hasil — coba Retry",
+              &crate::ui_strings::tr("giliran Ngobrol selesai tanpa hasil — coba Retry"),
             )
             .await;
           scheduler.record_failure(&current_key);
@@ -41707,7 +41731,7 @@ impl SessionManager {
               .post_group_notice(
                 &app,
                 &group_id,
-                "Ronde Ngobrol ditutup — 3 giliran beruntun gagal (jaringan/akun).",
+                &crate::ui_strings::tr("Ronde Ngobrol ditutup — 3 giliran beruntun gagal (jaringan/akun)."),
               )
               .await;
             break;
@@ -41720,7 +41744,7 @@ impl SessionManager {
                 .post_group_notice(
                   &app,
                   &group_id,
-                  "Ronde Ngobrol berakhir tanpa balasan — semua giliran gagal.",
+                  &crate::ui_strings::tr("Ronde Ngobrol berakhir tanpa balasan — semua giliran gagal."),
                 )
                 .await;
             }
@@ -41748,7 +41772,7 @@ impl SessionManager {
               &group_id,
               &next_key,
               &next_alias,
-              format!("Ngobrol {step}/{limit}"),
+              crate::ui_strings::tr_fmt("Ngobrol {}/{}", &[&step.to_string(), &limit.to_string()]),
             )
             .await
           else {
@@ -41783,7 +41807,7 @@ impl SessionManager {
             &group_id,
             &closer,
             &closer_alias,
-            "Penutup Ngobrol".to_string(),
+            crate::ui_strings::tr("Penutup Ngobrol"),
           )
           .await
         {
@@ -41825,14 +41849,14 @@ impl SessionManager {
                 &app,
                 &group_id,
                 &close_msg_id,
-                "penutup Ngobrol selesai tanpa hasil — coba Retry",
+                &crate::ui_strings::tr("penutup Ngobrol selesai tanpa hasil — coba Retry"),
               )
               .await;
             self
               .post_group_notice(
                 &app,
                 &group_id,
-                "Ronde Ngobrol selesai, tapi balasan penutupnya gagal.",
+                &crate::ui_strings::tr("Ronde Ngobrol selesai, tapi balasan penutupnya gagal."),
               )
               .await;
           }

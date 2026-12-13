@@ -1,17 +1,16 @@
 import { english } from "./locales/en";
 import { indonesian } from "./locales/id";
 
-export type AppLanguage = "zh-CN" | "en" | "id";
+export type AppLanguage = "en" | "id";
 
 const LANGUAGE_STORAGE_KEY = "maam_language";
 const LANGUAGE_MIGRATION_KEY = "maam_language_migrated_v1";
 
-// Per-language translation maps. "zh-CN" intentionally has no map: the
-// Chinese source string itself is the translation.
+// Per-language translation maps. Stack v0.5.60: the Chinese UI option
+// was removed (the user cannot read it); only English/Indonesian remain.
 const translations: Readonly<
   Record<AppLanguage, Readonly<Record<string, string>>>
 > = {
-  "zh-CN": {},
   en: english,
   id: indonesian,
 };
@@ -29,16 +28,14 @@ function detectFreshLanguage(): AppLanguage {
 function loadLanguage(): AppLanguage {
   try {
     const saved = localStorage.getItem(LANGUAGE_STORAGE_KEY);
-    if (saved === "zh-CN" && !localStorage.getItem(LANGUAGE_MIGRATION_KEY)) {
-      // One-time migration: installs that saved zh-CN before the English
-      // default shipped get moved to English once. The in-app Language
-      // setting still works afterwards — switching back to Chinese is
-      // respected because this migration only runs when the flag is unset.
+    if (saved && saved.startsWith("zh")) {
+      // Stack v0.5.60: Chinese option removed — a stored zh value
+      // falls back to English (and is overwritten so it stays gone).
       localStorage.setItem(LANGUAGE_STORAGE_KEY, "en");
       localStorage.setItem(LANGUAGE_MIGRATION_KEY, "1");
       return "en";
     }
-    if (saved === "zh-CN" || saved === "en" || saved === "id") return saved;
+    if (saved === "en" || saved === "id") return saved;
   } catch {
   }
   return detectFreshLanguage();
@@ -81,9 +78,8 @@ function interpolate(message: string, values: MessageValue[]): string {
 function lookup(source: string): string {
   const map = translations[language];
   if (map && Object.hasOwn(map, source)) return map[source];
-  // Indonesian falls back to English for any key missing from id.ts;
-  // Chinese mode falls back to the Chinese source string itself.
-  if (language !== "zh-CN") {
+  // Indonesian falls back to English for any key missing from id.ts.
+  if (language !== "en") {
     const enMap: Readonly<Record<string, string>> = english;
     if (Object.hasOwn(enMap, source)) return enMap[source];
   }

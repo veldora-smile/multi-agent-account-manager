@@ -226,14 +226,14 @@ fn muse_headers(cookie_header: &str) -> reqwest::header::HeaderMap {
 /// harness can test the mapping.
 pub fn classify_auth_check_response(status: u16, body_text: &str) -> ProtocolOutcome<bool> {
   if status == 401 {
-    return ProtocolOutcome::NeedsAuth("Muse login expired".to_string());
+    return ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Muse login expired"));
   }
   if status == 200 {
     if let Ok(v) = serde_json::from_str::<Value>(body_text) {
       match v.get("ok").and_then(|b| b.as_bool()) {
         Some(true) => return ProtocolOutcome::Ok(true),
         Some(false) => {
-          return ProtocolOutcome::NeedsAuth("Muse session is not signed in".to_string());
+          return ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Muse session is not signed in"));
         }
         None => {}
       }
@@ -252,11 +252,11 @@ pub async fn auth_check(
   // transient, same as a failed export (A4) — never proof of logout.
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::FallbackWebView(
-      "Muse cookie header empty (transient); session state kept".to_string(),
+      crate::ui_strings::tr("Muse cookie header empty (transient); session state kept"),
     );
   }
   let Ok(client) = build_protocol_http_client(proxy_url, 15) else {
-    return ProtocolOutcome::FallbackWebView("Failed to initialize the Muse protocol client".to_string());
+    return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Failed to initialize the Muse protocol client"));
   };
   let resp = match client
     .post(format!("{MUSE_ORIGIN}/api/auth/check"))
@@ -266,7 +266,7 @@ pub async fn auth_check(
     .await
   {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse auth request failed: {e}")),
+    Err(e) => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Muse auth request failed: {}", &[&e.to_string()])),
   };
   let status = resp.status().as_u16();
   let body_text = resp.text().await.unwrap_or_default();
@@ -656,10 +656,10 @@ pub async fn fetch_gateway_creds(
       .await
     {
       Ok(r) => r,
-      Err(e) => return ProtocolOutcome::FallbackWebView(format!("Muse lease-vm failed: {e}")),
+      Err(e) => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Muse lease-vm failed: {}", &[&e.to_string()])),
     };
     if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
-      return ProtocolOutcome::NeedsAuth("Muse login expired".to_string());
+      return ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Muse login expired"));
     }
     if !resp.status().is_success() {
       continue;
@@ -685,7 +685,7 @@ pub async fn fetch_gateway_creds(
   }
 
   let Some((vm_id, vm_name, gateway_url)) = leased else {
-    return ProtocolOutcome::FallbackWebView("Muse VM not assigned yet. Falling back to WebView.".to_string());
+    return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Muse VM not assigned yet. Falling back to WebView."));
   };
 
   let mut tok_resp = match client
@@ -696,7 +696,7 @@ pub async fn fetch_gateway_creds(
     .await
   {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Failed to get the Muse token: {e}")),
+    Err(e) => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Failed to get the Muse token: {}", &[&e.to_string()])),
   };
   // Stack v0.5.26 (A4): check the HTTP status BEFORE parsing the body
   // as JSON — a 401/403 (dead session), a 5xx (HTML error page) and a
@@ -718,18 +718,19 @@ pub async fn fetch_gateway_creds(
   }
   let tok_status = tok_resp.status().as_u16();
   if tok_status == 401 || tok_status == 403 {
-    return ProtocolOutcome::NeedsAuth("Muse login expired".to_string());
+    return ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Muse login expired"));
   }
   if !tok_resp.status().is_success() {
-    return ProtocolOutcome::FallbackWebView(format!(
-      "Muse token request failed (HTTP {tok_status}), coba lagi nanti"
+    return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt(
+      "Muse token request failed (HTTP {}), try again later",
+      &[&tok_status.to_string()],
     ));
   }
   let Ok(tok_json) = tok_resp.json::<Value>().await else {
-    return ProtocolOutcome::FallbackWebView("Invalid Muse token JSON".to_string());
+    return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Invalid Muse token JSON"));
   };
   let Some(auth_token) = tok_json.get("token").and_then(|s| s.as_str()).filter(|s| !s.is_empty()) else {
-    return ProtocolOutcome::FallbackWebView("Muse is missing the gateway auth_token".to_string());
+    return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Muse is missing the gateway auth_token"));
   };
 
   let mut notary_token = tok_json
@@ -757,7 +758,7 @@ pub async fn fetch_gateway_creds(
     .as_deref()
     .is_some_and(|t| t.starts_with("delegation."))
   {
-    return ProtocolOutcome::FallbackWebView("Confidential VM (CVM) needs web proof. Falling back to WebView automatically.".to_string());
+    return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Confidential VM (CVM) needs web proof. Falling back to WebView automatically."));
   }
 
   ProtocolOutcome::Ok(MuseGatewayCreds {
@@ -820,7 +821,7 @@ pub fn pb_decode(buf: &[u8]) -> Result<Vec<PbField<'_>>, String> {
     let mut shift = 0u32;
     loop {
       if *p >= buf.len() {
-        return Err("pb: truncated varint".to_string());
+        return Err(crate::ui_strings::tr("pb: truncated varint"));
       }
       let b = buf[*p];
       *p += 1;
@@ -830,7 +831,7 @@ pub fn pb_decode(buf: &[u8]) -> Result<Vec<PbField<'_>>, String> {
       }
       shift += 7;
       if shift > 63 {
-        return Err("pb: varint overflow".to_string());
+        return Err(crate::ui_strings::tr("pb: varint overflow"));
       }
     }
   };
@@ -839,7 +840,7 @@ pub fn pb_decode(buf: &[u8]) -> Result<Vec<PbField<'_>>, String> {
     let field = key >> 3;
     let wire = key & 7;
     if field == 0 {
-      return Err("pb: field 0".to_string());
+      return Err(crate::ui_strings::tr("pb: field 0"));
     }
     match wire {
       0 => {
@@ -849,7 +850,7 @@ pub fn pb_decode(buf: &[u8]) -> Result<Vec<PbField<'_>>, String> {
       2 => {
         let len = read_varint(&mut pos)? as usize;
         if pos + len > buf.len() {
-          return Err("pb: truncated bytes".to_string());
+          return Err(crate::ui_strings::tr("pb: truncated bytes"));
         }
         out.push(PbField {
           field,
@@ -860,7 +861,7 @@ pub fn pb_decode(buf: &[u8]) -> Result<Vec<PbField<'_>>, String> {
       }
       1 => pos = (pos + 8).min(buf.len()),
       5 => pos = (pos + 4).min(buf.len()),
-      _ => return Err(format!("pb: unsupported wire {wire}")),
+      _ => return Err(crate::ui_strings::tr_fmt("pb: unsupported wire {}", &[&wire.to_string()])),
     }
   }
   Ok(out)
@@ -924,7 +925,7 @@ fn encrypt_noise_request(
     let mut out = vec![0u8; plain.len() + 16];
     let n = transport
       .write_message(*send_nonce, &plain, &mut out)
-      .map_err(|e| format!("Noise encryption frame failed: {e}"))?;
+      .map_err(|e| crate::ui_strings::tr_fmt("Noise encryption frame failed: {}", &[&e.to_string()]))?;
     *send_nonce += 1;
     out.truncate(n);
     frames.push(out);
@@ -1125,7 +1126,7 @@ impl MuseNoiseConn {
         }
         Err(_) => {
           let _ = self.ws.close(None).await;
-          return Err("Muse Noise send timed out (connection closed)".to_string());
+          return Err(crate::ui_strings::tr("Muse Noise send timed out (connection closed)"));
         }
       }
     }
@@ -1143,14 +1144,14 @@ impl MuseNoiseConn {
       let raw_ws = match next_msg {
         Ok(Some(Ok(Message::Binary(b)))) => b,
         Ok(Some(Ok(_))) => continue,
-        Ok(_) => return Err(MuseReadErr::Fatal("Muse Noise connection closed".to_string())),
+        Ok(_) => return Err(MuseReadErr::Fatal(crate::ui_strings::tr("Muse Noise connection closed"))),
         Err(_) => return Err(MuseReadErr::Timeout),
       };
       let mut plain = vec![0u8; raw_ws.len() + 32];
       let pn = self
         .transport
         .read_message(self.recv_nonce, &raw_ws, &mut plain)
-        .map_err(|e| MuseReadErr::Fatal(format!("Muse Noise decryption failed: {e}")))?;
+        .map_err(|e| MuseReadErr::Fatal(crate::ui_strings::tr_fmt("Muse Noise decryption failed: {}", &[&e.to_string()])))?;
       self.recv_nonce += 1;
       let Ok(nf) = pb_decode(&plain[..pn]) else {
         continue;
@@ -1309,10 +1310,10 @@ impl MuseNoiseConn {
     loop {
       let now = tokio::time::Instant::now();
       if now >= deadline {
-        return Err(format!("Muse Noise request {path} timed out"));
+        return Err(crate::ui_strings::tr_fmt("Muse Noise request {} timed out", &[path]));
       }
       let ev = self.read_next_event(deadline - now).await.map_err(|e| match e {
-        MuseReadErr::Timeout => format!("Muse Noise request {path} timed out"),
+        MuseReadErr::Timeout => crate::ui_strings::tr_fmt("Muse Noise request {} timed out", &[path]),
         MuseReadErr::Fatal(msg) => msg,
       })?;
       match ev {
@@ -1352,7 +1353,7 @@ impl MuseNoiseConn {
           reason,
         } => {
           if stream_id == target_sid {
-            return Err(format!("Muse Noise {path} reset ({code}): {reason}"));
+            return Err(crate::ui_strings::tr_fmt("Muse Noise {} reset ({}): {}", &[path, &code.to_string(), &reason]));
           }
         }
       }
@@ -1388,10 +1389,10 @@ impl MuseNoiseConn {
     loop {
       let now = tokio::time::Instant::now();
       if now >= deadline {
-        return Err(format!("Muse Noise request {path} timed out"));
+        return Err(crate::ui_strings::tr_fmt("Muse Noise request {} timed out", &[path]));
       }
       let ev = self.read_next_event(deadline - now).await.map_err(|e| match e {
-        MuseReadErr::Timeout => format!("Muse Noise request {path} timed out"),
+        MuseReadErr::Timeout => crate::ui_strings::tr_fmt("Muse Noise request {} timed out", &[path]),
         MuseReadErr::Fatal(msg) => msg,
       })?;
       match ev {
@@ -1400,10 +1401,10 @@ impl MuseNoiseConn {
             resp_status = status;
             written += body.len() as u64;
             if written > max_bytes {
-              return Err(format!("Muse Noise request {path} over long-retry cap"));
+              return Err(crate::ui_strings::tr_fmt("Muse Noise request {} over long-retry cap", &[path]));
             }
             dest.write_all(&body).map_err(|e| {
-              format!("Muse Noise request {path} file write failed: {e}")
+              crate::ui_strings::tr_fmt("Muse Noise request {} file write failed: {}", &[path, &e.to_string()])
             })?;
             if end_body {
               break;
@@ -1416,10 +1417,10 @@ impl MuseNoiseConn {
           if stream_id == target_sid {
             written += data.len() as u64;
             if written > max_bytes {
-              return Err(format!("Muse Noise request {path} over long-retry cap"));
+              return Err(crate::ui_strings::tr_fmt("Muse Noise request {} over long-retry cap", &[path]));
             }
             dest.write_all(&data).map_err(|e| {
-              format!("Muse Noise request {path} file write failed: {e}")
+              crate::ui_strings::tr_fmt("Muse Noise request {} file write failed: {}", &[path, &e.to_string()])
             })?;
             if end_body {
               break;
@@ -1430,7 +1431,7 @@ impl MuseNoiseConn {
         }
         MuseStreamEvent::Reset { stream_id, code, reason } => {
           if stream_id == target_sid {
-            return Err(format!("Muse Noise {path} reset ({code}): {reason}"));
+            return Err(crate::ui_strings::tr_fmt("Muse Noise {} reset ({}): {}", &[path, &code.to_string(), &reason]));
           }
         }
       }
@@ -1879,7 +1880,7 @@ impl MuseNoiseConn {
       Ok((status, val)) if (200..300).contains(&status) => Ok(val),
       Ok((status, val)) => {
         eprintln!("[muse-approval] GET /approvals HTTP {}: {}", status, val);
-        Err(format!("GET /approvals HTTP {status}"))
+        Err(crate::ui_strings::tr_fmt("GET /approvals HTTP {}", &[&status.to_string()]))
       }
       Err(err) => {
         eprintln!("[muse-approval] GET /approvals err: {}", err);
@@ -2125,7 +2126,7 @@ fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectAppro
     (Some(t), Some(d)) if t != d => format!("{t}：{d}"),
     (Some(t), _) => t.to_string(),
     (_, Some(d)) => d.to_string(),
-    _ => "Muse is requesting authorization".to_string(),
+    _ => crate::ui_strings::tr("Muse is requesting authorization"),
   };
 
   let mut options = Vec::new();
@@ -2278,7 +2279,7 @@ async fn upload_muse_attachments(
   for (idx, att) in attachments.iter().enumerate() {
     let raw_bytes = base64::engine::general_purpose::STANDARD
       .decode(att.data_base64.trim())
-      .map_err(|e| format!("Failed to decode attachment '{}': {e}", att.name))?;
+      .map_err(|e| crate::ui_strings::tr_fmt("Failed to decode attachment '{}': {}", &[&att.name, &e.to_string()]))?;
     let mime = if att.mime_type.trim().is_empty() {
       "application/octet-stream"
     } else {
@@ -2428,7 +2429,7 @@ async fn upload_muse_staged_attachments(
   let _permit = crate::protocol_client::STAGED_UPLOAD_SEM
     .acquire()
     .await
-    .map_err(|e| format!("staged upload semaphore closed: {e}"))?;
+    .map_err(|e| crate::ui_strings::tr_fmt("staged upload semaphore closed: {}", &[&e.to_string()]))?;
   let mut items = Vec::with_capacity(staged.len());
   for (idx, att) in staged.iter().enumerate() {
     let path = staging_dir.join(&att.upload_id).join("data.bin");
@@ -2436,9 +2437,9 @@ async fn upload_muse_staged_attachments(
       .map(|m| m.len())
       .unwrap_or(0);
     if on_disk != att.size {
-      return Err(format!(
+      return Err(crate::ui_strings::tr_fmt(
         "staged file '{}' is incomplete on disk ({} of {} bytes)",
-        att.name, on_disk, att.size
+        &[&att.name, &on_disk.to_string(), &att.size.to_string()],
       ));
     }
     let mime = if att.mime_type.trim().is_empty() {
@@ -2448,7 +2449,7 @@ async fn upload_muse_staged_attachments(
     };
     if mime.starts_with("image/") && att.size <= 4 * 1024 * 1024 {
       let bytes = std::fs::read(&path)
-        .map_err(|e| format!("Failed to read staged file '{}': {e}", att.name))?;
+        .map_err(|e| crate::ui_strings::tr_fmt("Failed to read staged file '{}': {}", &[&att.name, &e.to_string()]))?;
       let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
       items.push(serde_json::json!({
         "type": "image",
@@ -2516,13 +2517,13 @@ async fn upload_muse_staged_attachments(
     } else {
       use std::io::Read as _;
       let mut file = std::fs::File::open(&path)
-        .map_err(|e| format!("Failed to open staged file '{}': {e}", att.name))?;
+        .map_err(|e| crate::ui_strings::tr_fmt("Failed to open staged file '{}': {}", &[&att.name, &e.to_string()]))?;
       let mut buf = vec![0u8; MUSE_FS_CHUNK_BYTES];
       let mut c_idx = 0usize;
       loop {
         let n = file
           .read(&mut buf)
-          .map_err(|e| format!("Failed to read staged file '{}': {e}", att.name))?;
+          .map_err(|e| crate::ui_strings::tr_fmt("Failed to read staged file '{}': {}", &[&att.name, &e.to_string()]))?;
         if n == 0 {
           break;
         }
@@ -2670,7 +2671,7 @@ async fn connect_muse_noise(
       url::Url::parse(DEFAULT_MUSE_NOISE_WS).unwrap()
     };
     let Some(ws_host) = ws_url.host_str().map(ToString::to_string) else {
-      last_ws_err = Some("Muse gateway URL is missing a hostname".to_string());
+      last_ws_err = Some(crate::ui_strings::tr("Muse gateway URL is missing a hostname"));
       continue;
     };
     let ws_port = ws_url.port_or_known_default().unwrap_or(443);
@@ -2688,7 +2689,7 @@ async fn connect_muse_noise(
     let tcp_stream = match crate::proxy_bridge::connect_proxied_tcp(proxy_url, &ws_host, ws_port).await {
       Ok(s) => s,
       Err(e) => {
-        last_ws_err = Some(format!("Failed to establish the Muse Noise proxy tunnel: {e}"));
+        last_ws_err = Some(crate::ui_strings::tr_fmt("Failed to establish the Muse Noise proxy tunnel: {}", &[&e.to_string()]));
         continue;
       }
     };
@@ -2704,34 +2705,34 @@ async fn connect_muse_noise(
         break;
       }
       Ok(Err(e)) => {
-        last_ws_err = Some(format!("Muse Noise WS connection failed: {e}"));
+        last_ws_err = Some(crate::ui_strings::tr_fmt("Muse Noise WS connection failed: {}", &[&e.to_string()]));
       }
       Err(_) => {
-        last_ws_err = Some("Muse Noise WS connection timed out".to_string());
+        last_ws_err = Some(crate::ui_strings::tr("Muse Noise WS connection timed out"));
       }
     }
   }
 
   let Some(mut ws) = connected_ws else {
     return ProtocolOutcome::FallbackWebView(
-      last_ws_err.unwrap_or_else(|| "Muse Noise WS connection failed".to_string()),
+      last_ws_err.unwrap_or_else(|| crate::ui_strings::tr("Muse Noise WS connection failed")),
     );
   };
 
   let builder = snow::Builder::new(NOISE_PATTERN.parse().unwrap());
   let keypair = match builder.generate_keypair() {
     Ok(kp) => kp,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise key generation failed: {e}")),
+    Err(e) => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Noise key generation failed: {}", &[&e.to_string()])),
   };
   let mut hs = match builder.local_private_key(&keypair.private).build_initiator() {
     Ok(h) => h,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise initialization failed: {e}")),
+    Err(e) => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Noise initialization failed: {}", &[&e.to_string()])),
   };
 
   let mut buf = vec![0u8; 65535];
   let len1 = match hs.write_message(&[], &mut buf) {
     Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg1 failed: {e}")),
+    Err(e) => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Noise Msg1 failed: {}", &[&e.to_string()])),
   };
   // Stack v0.5.26 (A1): same send timeout as send_request_with_id —
   // the Msg1 send hung the same way on a half-open socket.
@@ -2743,32 +2744,32 @@ async fn connect_muse_noise(
   {
     Ok(Ok(())) => {}
     Ok(Err(_)) => {
-      return ProtocolOutcome::FallbackWebView("Failed to send Muse Noise Msg1".to_string());
+      return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Failed to send Muse Noise Msg1"));
     }
     Err(_) => {
       let _ = ws.close(None).await;
       return ProtocolOutcome::FallbackWebView(
-        "Muse Noise Msg1 send timed out (connection closed)".to_string(),
+        crate::ui_strings::tr("Muse Noise Msg1 send timed out (connection closed)"),
       );
     }
   }
 
   let msg2 = match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
     Ok(Some(Ok(Message::Binary(b)))) => b,
-    _ => return ProtocolOutcome::FallbackWebView("Failed to read Muse Noise Msg2".to_string()),
+    _ => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Failed to read Muse Noise Msg2")),
   };
   let len2 = match hs.read_message(&msg2, &mut buf) {
     Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg2 decryption failed: {e}")),
+    Err(e) => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Noise Msg2 decryption failed: {}", &[&e.to_string()])),
   };
   let payload2 = &buf[..len2];
   if payload2.windows(12).any(|w| w == b"confidential") {
-    return ProtocolOutcome::FallbackWebView("The Muse CVM confidential instance needs the web flow".to_string());
+    return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("The Muse CVM confidential instance needs the web flow"));
   }
 
   let len3 = match hs.write_message(&[], &mut buf) {
     Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Noise Msg3 failed: {e}")),
+    Err(e) => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Noise Msg3 failed: {}", &[&e.to_string()])),
   };
   // Stack v0.5.26 (A1): same send timeout as Msg1.
   match tokio::time::timeout(
@@ -2779,19 +2780,19 @@ async fn connect_muse_noise(
   {
     Ok(Ok(())) => {}
     Ok(Err(_)) => {
-      return ProtocolOutcome::FallbackWebView("Failed to send Muse Noise Msg3".to_string());
+      return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Failed to send Muse Noise Msg3"));
     }
     Err(_) => {
       let _ = ws.close(None).await;
       return ProtocolOutcome::FallbackWebView(
-        "Muse Noise Msg3 send timed out (connection closed)".to_string(),
+        crate::ui_strings::tr("Muse Noise Msg3 send timed out (connection closed)"),
       );
     }
   }
 
   let transport = match hs.into_stateless_transport_mode() {
     Ok(t) => t,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Failed to switch the Noise transport state: {e}")),
+    Err(e) => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Failed to switch the Noise transport state: {}", &[&e.to_string()])),
   };
 
   ProtocolOutcome::Ok(MuseNoiseConn {
@@ -3435,7 +3436,7 @@ async fn stream_muse_reply(
       extra_bubbles: Vec::new(),
     })
   } else {
-    ProtocolOutcome::FallbackWebView("Muse Noise hasn't received a complete reply yet. Falling back to WebView.".to_string())
+    ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Muse Noise hasn't received a complete reply yet. Falling back to WebView."))
   }
 }
 
@@ -6279,7 +6280,7 @@ async fn fetch_muse_chat_history(
   if !(200..300).contains(&status) {
     return Err(MuseHistoryFetchError {
       status: Some(status),
-      message: format!("chat.history returned HTTP {status}"),
+      message: crate::ui_strings::tr_fmt("chat.history returned HTTP {}", &[&status.to_string()]),
     });
   }
   let (msgs, array_path) = muse_parse_history(&val);
@@ -6330,7 +6331,7 @@ async fn fetch_muse_chat_history_after(
     if !(200..300).contains(&status) {
       return Err(MuseHistoryFetchError {
         status: Some(status),
-        message: format!("chat.history returned HTTP {status}"),
+        message: crate::ui_strings::tr_fmt("chat.history returned HTTP {}", &[&status.to_string()]),
       });
     }
     let (msgs, array_path) = muse_parse_history(&val);
@@ -6426,7 +6427,7 @@ pub async fn create_muse_side_chat(
     return Err("Missing Muse login cookies".to_string());
   }
   let client = build_protocol_http_client(proxy_url, 30)
-    .map_err(|e| format!("Failed to build Muse HTTP client: {e}"))?;
+    .map_err(|e| crate::ui_strings::tr_fmt("Failed to build Muse HTTP client: {}", &[&e.to_string()]))?;
   let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return Err(m),
@@ -6467,10 +6468,10 @@ pub async fn create_muse_side_chat(
           session_id = Some(id);
           break;
         }
-        last_err = format!("session.start returned HTTP {status} with no session id in the response");
+        last_err = crate::ui_strings::tr_fmt("session.start returned HTTP {} with no session id in the response", &[&status.to_string()]);
       }
       Ok((status, val)) => {
-        last_err = format!("session.start returned HTTP {status}: {val}");
+        last_err = crate::ui_strings::tr_fmt("session.start returned HTTP {}: {}", &[&status.to_string(), &val.to_string()]);
       }
       Err(e) => {
         last_err = e;
@@ -6478,7 +6479,7 @@ pub async fn create_muse_side_chat(
     }
   }
   let Some(session_id) = session_id else {
-    return Err(format!("Could not create a Muse side chat: {last_err}"));
+    return Err(crate::ui_strings::tr_fmt("Could not create a Muse side chat: {}", &[&last_err]));
   };
   let clean_title = title.trim();
   if !clean_title.is_empty() {
@@ -6754,7 +6755,7 @@ async fn poll_muse_side_chat_reply(
         other => {
           let m = match &other {
             ProtocolOutcome::FallbackWebView(m) => m.clone(),
-            _ => "Muse side chat needs approval".to_string(),
+            _ => crate::ui_strings::tr("Muse side chat needs approval"),
           };
           consecutive_transport_fail += 1;
           let backoff_secs = muse_transport_backoff_secs(consecutive_transport_fail);
@@ -7391,10 +7392,10 @@ async fn poll_muse_side_chat_reply(
     .unwrap_or_else(|| "-".to_string());
   let diag = if fetch_ok == 0 {
     let http = match last_http_status {
-      Some(429) => "HTTP 429 (rate limit)".to_string(),
-      Some(401) | Some(403) => format!("HTTP {} (sesi berakhir)", last_http_status.unwrap()),
+      Some(429) => crate::ui_strings::tr("HTTP 429 (rate limit)"),
+      Some(401) | Some(403) => crate::ui_strings::tr_fmt("HTTP {} (session ended)", &[&last_http_status.unwrap().to_string()]),
       Some(s) => format!("HTTP {s}"),
-      None => "koneksi gagal".to_string(),
+      None => crate::ui_strings::tr("connection failed"),
     };
     format!(
       "[fetch-gagal] {http} | fetch berhasil {fetch_ok}, gagal {fetch_fail} | prompt ditemukan: {} | stream lines: {stream_lines_seen}",
@@ -7575,16 +7576,16 @@ pub async fn fetch_muse_side_chat_reply_once(
   }
   let sid = session_id.trim();
   if sid.is_empty() {
-    return Err("Missing Muse side-chat session id".to_string());
+    return Err(crate::ui_strings::tr("Missing Muse side-chat session id"));
   }
   let client = build_protocol_http_client(proxy_url, 30)
-    .map_err(|e| format!("Failed to build Muse HTTP client: {e}"))?;
+    .map_err(|e| crate::ui_strings::tr_fmt("Failed to build Muse HTTP client: {}", &[&e.to_string()]))?;
   let mut conn = match connect_muse_noise(&client, proxy_url, cookie_header).await {
     ProtocolOutcome::Ok(c) => c,
     ProtocolOutcome::NeedsAuth(m) => return Err(m),
     ProtocolOutcome::FallbackWebView(m) => return Err(m),
     ProtocolOutcome::NeedsApproval { .. } => {
-      return Err("Muse side chat needs approval".to_string());
+      return Err(crate::ui_strings::tr("Muse side chat needs approval"));
     }
   };
   // Stack v0.5.26 (E5): one history fetch is too brittle for Sync — a
@@ -7621,9 +7622,9 @@ pub async fn fetch_muse_side_chat_reply_once(
       muse_user_snippets(&msgs),
     ));
     if msgs.is_empty() {
-      return Err("No messages found in the side chat history yet".to_string());
+      return Err(crate::ui_strings::tr("No messages found in the side chat history yet"));
     }
-    return Err("No reply to this message found in the side chat yet".to_string());
+    return Err(crate::ui_strings::tr("No reply to this message found in the side chat yet"));
   };
   let m = &msgs[idx];
   // Stack v0.5.37 (M63): Sync collects ONLY this reply. The H2
@@ -7734,7 +7735,7 @@ pub async fn repoll_muse_side_chat_reply(
   }
   let sid = session_id.trim();
   if sid.is_empty() {
-    return ProtocolOutcome::FallbackWebView("Missing Muse side-chat session id".to_string());
+    return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Missing Muse side-chat session id"));
   }
   let client = match build_protocol_http_client(proxy_url, 30) {
     Ok(c) => c,
@@ -7749,7 +7750,7 @@ pub async fn repoll_muse_side_chat_reply(
     ProtocolOutcome::NeedsAuth(m) => return ProtocolOutcome::NeedsAuth(m),
     ProtocolOutcome::FallbackWebView(m) => return ProtocolOutcome::FallbackWebView(m),
     ProtocolOutcome::NeedsApproval { .. } => {
-      return ProtocolOutcome::FallbackWebView("Muse side chat needs approval".to_string());
+      return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Muse side chat needs approval"));
     }
   };
   let started_at = tokio::time::Instant::now();
@@ -10000,7 +10001,7 @@ pub async fn send_and_stream_reply(
     .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
     .await
   {
-    return ProtocolOutcome::FallbackWebView(format!("Failed to send Muse chat.subscribe: {e}"));
+    return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Failed to send Muse chat.subscribe: {}", &[&e.to_string()]));
   }
 
   let mut items = if attachments.is_empty() {
@@ -10087,7 +10088,7 @@ pub async fn send_and_stream_reply(
     .send_request_with_id(stream_sid, SERVICE_DAEMON, "POST", "/chat/stream", chat_body.as_bytes())
     .await
   {
-    return ProtocolOutcome::FallbackWebView(format!("Failed to send Muse chat.stream: {e}"));
+    return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Failed to send Muse chat.stream: {}", &[&e.to_string()]));
   }
 
   // Stack v0.5.11 (item 1): side-chat replies never arrive as live
@@ -10192,7 +10193,7 @@ async fn submit_muse_approval_decision(
     )
     .await
     .map_err(|e| {
-      MuseApprovalDecideError::Failed(format!("Failed to submit the Muse approval: {e}"))
+      MuseApprovalDecideError::Failed(crate::ui_strings::tr_fmt("Failed to submit the Muse approval: {}", &[&e.to_string()]))
     })?;
   if status == 401 || status == 403 {
     return Err(MuseApprovalDecideError::AuthExpired);
@@ -10395,7 +10396,7 @@ pub async fn decide_muse_approval(
     || clean_aid.contains('\\')
     || clean_aid.contains("..")
   {
-    return Err("Invalid Muse approval ID format".to_string());
+    return Err(crate::ui_strings::tr("Invalid Muse approval ID format"));
   }
   if cookie_header.trim().is_empty() {
     return Err("Missing Muse login cookies".to_string());
@@ -10419,7 +10420,7 @@ pub async fn decide_muse_approval(
   )
   .await
   .map_err(|e| match e {
-    MuseApprovalDecideError::AuthExpired => "Muse login expired".to_string(),
+    MuseApprovalDecideError::AuthExpired => crate::ui_strings::tr("Muse login expired"),
     MuseApprovalDecideError::Failed(msg) => msg,
   })
 }
@@ -10442,7 +10443,7 @@ pub async fn resolve_approval_and_resume(
   }
   let clean_aid = approval_id.trim();
   if clean_aid.is_empty() {
-    return ProtocolOutcome::FallbackWebView("Muse approval is missing approval_id".to_string());
+    return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Muse approval is missing approval_id"));
   }
   if clean_aid.contains('/')
     || clean_aid.contains('?')
@@ -10450,7 +10451,7 @@ pub async fn resolve_approval_and_resume(
     || clean_aid.contains('\\')
     || clean_aid.contains("..")
   {
-    return ProtocolOutcome::FallbackWebView("Invalid Muse approval ID format".to_string());
+    return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Invalid Muse approval ID format"));
   }
   let client = match build_protocol_http_client(proxy_url, 25) {
     Ok(c) => c,
@@ -10469,7 +10470,7 @@ pub async fn resolve_approval_and_resume(
     .send_request_with_id(1, SERVICE_DAEMON, "POST", "/chat/subscribe", sub_body.as_bytes())
     .await
   {
-    return ProtocolOutcome::FallbackWebView(format!("Failed to send Muse chat.subscribe: {e}"));
+    return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Failed to send Muse chat.subscribe: {}", &[&e.to_string()]));
   }
   conn.await_subscribe_ack(Duration::from_secs(2)).await;
 
@@ -10484,7 +10485,7 @@ pub async fn resolve_approval_and_resume(
   {
     return match e {
       MuseApprovalDecideError::AuthExpired => {
-        ProtocolOutcome::NeedsAuth("Muse login expired".to_string())
+        ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Muse login expired"))
       }
       MuseApprovalDecideError::Failed(msg) => ProtocolOutcome::FallbackWebView(msg),
     };

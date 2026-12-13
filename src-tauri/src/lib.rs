@@ -128,7 +128,7 @@ async fn copy_account_cookie(
   uuid: String,
 ) -> Result<(), String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.copy_account_cookie(&app, &provider_id, &uuid).await
 }
@@ -143,7 +143,7 @@ async fn import_account_cookies(
   raw_cookies: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .import_account_cookies(&app, &provider_id, &uuid, &raw_cookies)
@@ -158,7 +158,7 @@ async fn start_cue_browser_login(
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.start_cue_browser_login(&app, &uuid).await
 }
@@ -172,7 +172,7 @@ async fn import_cue_token_or_cookies(
   raw_input: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.import_cue_token_or_cookies(&app, &uuid, &raw_input).await
 }
@@ -253,7 +253,7 @@ async fn start_xiaodou_qr_login(
   uuid: String,
 ) -> Result<session_manager::XiaodouQrStartResult, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.start_xiaodou_qr_login(&uuid).await
 }
@@ -267,7 +267,7 @@ async fn poll_xiaodou_qr_login(
   token: String,
 ) -> Result<session_manager::XiaodouQrPollResult, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.poll_xiaodou_qr_login(&app, &uuid, &token).await
 }
@@ -280,7 +280,7 @@ async fn logout_xiaodou_account(
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.logout_xiaodou_account(&app, &uuid).await
 }
@@ -293,7 +293,7 @@ async fn start_dot_browser_login(
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.start_dot_browser_login(&app, &uuid).await
 }
@@ -306,7 +306,7 @@ async fn cancel_dot_browser_login(
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.cancel_dot_browser_login(&app, &uuid).await
 }
@@ -320,7 +320,7 @@ async fn complete_dot_oauth_callback(
   input: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.complete_dot_oauth_callback(&app, &uuid, &input).await
 }
@@ -333,7 +333,7 @@ async fn logout_dot_account(
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.logout_dot_account(&app, &uuid).await
 }
@@ -346,7 +346,7 @@ async fn send_xiaodou_sms_code(
   mobile: String,
 ) -> Result<session_manager::XiaodouSmsSendResponse, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.send_xiaodou_sms_code(&uuid, &mobile).await
 }
@@ -361,7 +361,7 @@ async fn login_xiaodou_sms_code(
   code: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.login_xiaodou_sms_code(&app, &uuid, &mobile, &code).await
 }
@@ -374,7 +374,7 @@ async fn open_xiaodou_sso_login(
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.open_xiaodou_sso_login(&app, &uuid).await
 }
@@ -387,7 +387,7 @@ async fn check_xiaodou_login_status(
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.check_xiaodou_login_status(&app, &uuid).await
 }
@@ -400,7 +400,7 @@ async fn cancel_cue_browser_waiting(
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.cancel_cue_browser_waiting(&app, &uuid).await
 }
@@ -413,7 +413,7 @@ async fn reopen_hark_browser_login(
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.reopen_hark_browser_login(&app, &uuid).await
 }
@@ -426,7 +426,7 @@ async fn cancel_hark_browser_waiting(
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.cancel_hark_browser_waiting(&app, &uuid).await
 }
@@ -440,7 +440,7 @@ async fn send_cue_direct_message(
   content: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.send_cue_direct_message(&app, &uuid, &content).await
 }
@@ -453,7 +453,7 @@ async fn clear_cue_direct_chat(
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.clear_cue_direct_chat(&app, &uuid).await
 }
@@ -468,7 +468,7 @@ async fn set_account_lightweight_chat(
   enabled: bool,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .set_account_lightweight_chat(&app, &provider_id, &uuid, enabled)
@@ -493,7 +493,7 @@ async fn send_direct_message(
   reply_to_snippet: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .send_direct_message(&app, &provider_id, &uuid, &content, attachments, text_attachments, reply_to_msg_id, reply_to_snippet)
@@ -511,7 +511,7 @@ async fn resolve_direct_approval(
   decision: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .resolve_direct_approval(&app, &provider_id, &uuid, &msg_id, &decision)
@@ -529,7 +529,7 @@ async fn resolve_group_approval(
   decision: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .resolve_group_approval(&app, &group_id, &msg_id, &decision)
@@ -545,7 +545,7 @@ async fn clear_direct_chat(
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.clear_direct_chat(&app, &provider_id, &uuid).await
 }
@@ -560,7 +560,7 @@ async fn cancel_direct_message(
   msg_id: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .cancel_direct_message(&app, &provider_id, &uuid, &msg_id)
@@ -577,7 +577,7 @@ async fn retry_direct_message(
   msg_id: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .retry_direct_message(&app, &provider_id, &uuid, &msg_id)
@@ -593,7 +593,7 @@ async fn export_chat_markdown(
   content: String,
 ) -> Result<session_manager::ExportChatMarkdownResponse, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.export_chat_markdown(&app, &filename, &content).await
 }
@@ -606,7 +606,7 @@ async fn set_protocol_capture_enabled(
   enabled: bool,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.set_protocol_capture_enabled(&app, enabled).await
 }
@@ -618,7 +618,7 @@ async fn export_protocol_capture(
   webview: tauri::Webview,
 ) -> Result<session_manager::ExportProtocolCaptureResponse, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.export_protocol_capture(&app).await
 }
@@ -641,7 +641,7 @@ async fn reorder_accounts(
   ordered_uuids: Vec<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.reorder_accounts(&provider_id, ordered_uuids).await
 }
@@ -653,7 +653,7 @@ async fn reveal_downloaded_file(
   download_id: u64,
 ) -> Result<(), String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.reveal_downloaded_file(download_id).await
 }
@@ -686,7 +686,7 @@ async fn set_ui_zoom(
   persist: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .set_ui_zoom(&app, zoom_percent, persist.unwrap_or(true))
@@ -725,7 +725,7 @@ async fn set_app_theme(
   effective_dark: bool,
 ) -> Result<(), String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.set_app_theme(&app, &mode, effective_dark).await
 }
@@ -738,12 +738,12 @@ async fn set_app_language(
   language: String,
 ) -> Result<(), String> {
   if webview.label() != "manager" {
-    return Err("Only the account manager can change the app language".to_string());
+    return Err(crate::ui_strings::tr("Only the account manager can change the app language"));
   }
   let english = match language.as_str() {
     "en" | "id" => true,
     "zh-CN" => false,
-    _ => return Err("Unsupported app language".to_string()),
+    _ => return Err(crate::ui_strings::tr("Unsupported app language")),
   };
   // Persist so the Rust side (group-turn prompt templates) can follow the
   // active app language. The frontend also syncs this at startup.
@@ -1015,7 +1015,7 @@ async fn test_account_proxy(
   proxy_via_relay: Option<bool>,
 ) -> Result<ProxyTestResult, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .test_account_proxy(
@@ -1042,7 +1042,7 @@ async fn update_relay_proxy_settings(
   bypass_tun: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .update_relay_proxy_settings(
@@ -1063,7 +1063,7 @@ async fn fetch_subscription_nodes(
   source: String,
 ) -> Result<Vec<SubscriptionNode>, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.fetch_subscription_nodes(&source).await
 }
@@ -1085,7 +1085,7 @@ async fn save_proxy_pool(
   bypass_tun: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .save_proxy_pool(
@@ -1111,7 +1111,7 @@ async fn delete_proxy_pool(
   pool_id: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.delete_proxy_pool(&app, &pool_id).await
 }
@@ -1127,7 +1127,7 @@ async fn test_proxy_pool(
   bypass_tun: Option<bool>,
 ) -> Result<Vec<session_manager::ProxyPoolNodeTestResult>, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .test_proxy_pool(
@@ -1147,7 +1147,7 @@ async fn check_accounts_proxy_health(
   provider_id: String,
 ) -> Result<Vec<session_manager::AccountProxyHealthResult>, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.check_accounts_proxy_health(&provider_id).await
 }
@@ -1161,7 +1161,7 @@ async fn reload_account(
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.reload_account(&app, &provider_id, &uuid).await
 }
@@ -1175,7 +1175,7 @@ async fn clear_account_data(
   uuid: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.clear_account_data(&app, &provider_id, &uuid).await
 }
@@ -1202,7 +1202,7 @@ async fn update_app_settings(
   notify_only_when_background: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .update_app_settings(
@@ -1235,7 +1235,7 @@ async fn test_reply_notification(
   enable_sound: bool,
 ) -> Result<(), String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.test_reply_notification(&app, enable_popup, enable_sound).await
 }
@@ -1250,7 +1250,7 @@ async fn switch_direct_chat_topic(
   topic_id: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .switch_direct_chat_topic(&app, &provider_id, &uuid, &topic_id)
@@ -1267,7 +1267,7 @@ async fn delete_direct_chat_topic(
   topic_id: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .delete_direct_chat_topic(&app, &provider_id, &uuid, &topic_id)
@@ -1285,7 +1285,7 @@ async fn rename_direct_chat_topic(
   title: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .rename_direct_chat_topic(&app, &provider_id, &uuid, &topic_id, &title)
@@ -1303,7 +1303,7 @@ async fn save_prompt_template(
   content: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .save_prompt_template(&app, id.as_deref(), &shortcut, &title, &content)
@@ -1318,7 +1318,7 @@ async fn delete_prompt_template(
   id: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.delete_prompt_template(&app, &id).await
 }
@@ -1334,7 +1334,7 @@ async fn add_custom_provider(
   allowed_hosts: Option<Vec<String>>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .add_custom_provider(
@@ -1355,7 +1355,7 @@ async fn delete_custom_provider(
   provider_id: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.delete_custom_provider(&app, &provider_id).await
 }
@@ -1377,7 +1377,7 @@ async fn update_webdav_auto_sync(
   auto_include_proxy: bool,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .update_webdav_auto_sync(
@@ -1405,7 +1405,7 @@ async fn export_sync_bundle(
   account_keys: Option<Vec<String>>,
 ) -> Result<ExportSyncBundleResponse, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .export_sync_bundle(
@@ -1427,7 +1427,7 @@ async fn import_sync_bundle(
   include_proxy: Option<bool>,
 ) -> Result<ImportSyncBundleResponse, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .import_sync_bundle(&app, bundle_json, passphrase, include_proxy.unwrap_or(false))
@@ -1444,7 +1444,7 @@ async fn start_lan_sync_share(
   account_keys: Option<Vec<String>>,
 ) -> Result<LanSyncShareInfo, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .start_lan_sync_share(
@@ -1466,7 +1466,7 @@ async fn start_relay_sync_share(
   account_keys: Option<Vec<String>>,
 ) -> Result<LanSyncShareInfo, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .start_relay_sync_share(
@@ -1485,7 +1485,7 @@ async fn stop_lan_sync_share(
   webview: tauri::Webview,
 ) -> Result<(), String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.stop_lan_sync_share(&app).await
 }
@@ -1500,7 +1500,7 @@ async fn pull_lan_sync_share(
   include_proxy: Option<bool>,
 ) -> Result<ImportSyncBundleResponse, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .pull_lan_sync_share(&app, address, passphrase, include_proxy.unwrap_or(false))
@@ -1514,7 +1514,7 @@ async fn scan_sync_qr_code(
   webview: tauri::Webview,
 ) -> Result<ScanQrResult, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.scan_sync_qr_code(&app).await
 }
@@ -1530,7 +1530,7 @@ async fn test_webdav_sync(
   filename: Option<String>,
 ) -> Result<WebDavTestResult, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .test_webdav_sync(&app, url, username, password, filename)
@@ -1551,7 +1551,7 @@ async fn push_webdav_sync(
   account_keys: Option<Vec<String>>,
 ) -> Result<WebDavPushResult, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .push_webdav_sync(
@@ -1580,7 +1580,7 @@ async fn pull_webdav_sync(
   include_proxy: Option<bool>,
 ) -> Result<ImportSyncBundleResponse, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .pull_webdav_sync(
@@ -1603,7 +1603,7 @@ async fn select_group_chat(
   group_id: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.select_group_chat(&app, group_id).await
 }
@@ -1615,7 +1615,7 @@ async fn exit_group_chat(
   webview: tauri::Webview,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.exit_group_chat(&app).await
 }
@@ -1629,7 +1629,7 @@ async fn set_group_avatar(
   avatar: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.set_group_avatar(&app, group_id, avatar).await
 }
@@ -1642,7 +1642,7 @@ async fn set_external_agent_avatar(
   avatar: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.set_external_agent_avatar(id, avatar).await
 }
@@ -1654,7 +1654,7 @@ async fn reorder_group_chats(
   ordered_ids: Vec<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.reorder_group_chats(ordered_ids).await
 }
@@ -1666,7 +1666,7 @@ async fn reorder_providers(
   ordered_ids: Vec<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.reorder_providers(ordered_ids).await
 }
@@ -1683,7 +1683,7 @@ async fn create_group_chat(
   use_side_chat: Option<bool>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.create_group_chat(&app, name, members, use_side_chat).await
 }
@@ -1698,7 +1698,7 @@ async fn update_group_chat(
   members: Vec<AccountKey>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.update_group_chat(&app, group_id, name, members).await
 }
@@ -1711,7 +1711,7 @@ async fn delete_group_chat(
   group_id: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.delete_group_chat(&app, group_id).await
 }
@@ -1735,7 +1735,7 @@ async fn send_group_message(
   attachments: Option<Vec<crate::storage::StagedAttachment>>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .send_group_message(&app, group_id, content, target_members, auto_channels, plan_task.unwrap_or(false), reply_to_msg_id, reply_to_snippet, attachments.unwrap_or_default())
@@ -1754,7 +1754,7 @@ async fn begin_upload(
   size: u64,
 ) -> Result<String, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   // Stack v0.5.14 (upload): log staging failures to the diag ring
   // buffer — group uploads used to fail with no trace anywhere.
@@ -1779,7 +1779,7 @@ async fn append_upload_chunk(
   data_base64: String,
 ) -> Result<bool, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   match mgr.append_upload_chunk(upload_id, seq, data_base64).await {
     Ok(done) => Ok(done),
@@ -1800,7 +1800,7 @@ async fn finish_upload(
   upload_id: String,
 ) -> Result<crate::storage::StagedAttachment, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   match mgr.finish_upload(upload_id).await {
     Ok(att) => Ok(att),
@@ -1821,7 +1821,7 @@ async fn cancel_upload(
   upload_id: String,
 ) -> Result<bool, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.cancel_upload(upload_id).await
 }
@@ -1835,7 +1835,7 @@ async fn retry_group_message(
   msg_id: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.retry_group_message(&app, group_id, msg_id).await
 }
@@ -1849,7 +1849,7 @@ async fn sync_group_message_reply(
   msg_id: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.sync_group_message_reply(&app, group_id, msg_id).await
 }
@@ -1861,7 +1861,7 @@ async fn clear_group_messages(
   group_id: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.clear_group_messages(group_id).await
 }
@@ -1874,7 +1874,7 @@ async fn start_group_new_topic(
   keep_shared_context: bool,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.start_group_new_topic(group_id, keep_shared_context).await
 }
@@ -1893,7 +1893,7 @@ async fn update_group_knowledge(
   rules: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .update_group_knowledge(
@@ -1919,7 +1919,7 @@ async fn update_group_rules(
   rules: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.update_group_rules(group_id, rules).await
 }
@@ -1932,7 +1932,7 @@ async fn append_group_shared_context(
   snippet: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.append_group_shared_context(group_id, snippet).await
 }
@@ -1957,7 +1957,7 @@ async fn upsert_external_agent(
   context_budget_chars: Option<usize>,
 ) -> Result<UpsertExternalAgentResult, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .upsert_external_agent(
@@ -1994,7 +1994,7 @@ async fn test_external_agent(
   clear_api_key: bool,
 ) -> Result<group_transport::ExternalTestResult, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .test_external_agent(
@@ -2010,7 +2010,7 @@ async fn delete_external_agent(
   id: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.delete_external_agent(id).await
 }
@@ -2025,7 +2025,7 @@ async fn update_group_workflow(
   max_chat_replies: Option<u8>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr
     .update_group_workflow(group_id, workflow_mode, max_relay_hops, max_chat_replies)
@@ -2041,7 +2041,7 @@ async fn stop_ngobrol_round(
   group_id: String,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.stop_ngobrol_round(group_id).await
 }
@@ -2054,7 +2054,7 @@ async fn set_group_muted(
   muted: bool,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.set_group_muted(group_id, muted).await
 }
@@ -2068,7 +2068,7 @@ async fn set_group_leader(
   member: Option<AccountKey>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.set_group_leader(group_id, member).await
 }
@@ -2083,7 +2083,7 @@ async fn set_group_summarizers(
   members: Vec<AccountKey>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.set_group_summarizers(group_id, members).await
 }
@@ -2098,7 +2098,7 @@ async fn set_group_review_short_all(
   enabled: bool,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.set_group_review_short_all(group_id, enabled).await
 }
@@ -2112,7 +2112,7 @@ async fn set_group_side_chat(
   enabled: bool,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.set_group_side_chat(group_id, enabled).await
 }
@@ -2127,7 +2127,7 @@ async fn set_group_member_muted(
   muted: bool,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.set_group_member_muted(group_id, member, muted).await
 }
@@ -2140,7 +2140,7 @@ async fn reset_group_thread_binding(
   member: AccountKey,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.reset_group_thread_binding(group_id, member).await
 }
@@ -2151,7 +2151,7 @@ async fn get_site_adapters(
   webview: tauri::Webview,
 ) -> Result<SiteAdaptersSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   Ok(mgr.get_site_adapters().await)
 }
@@ -2163,7 +2163,7 @@ async fn save_site_adapter_overrides(
   raw_json: String,
 ) -> Result<SiteAdaptersSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.save_site_adapter_overrides(raw_json).await
 }
@@ -2174,7 +2174,7 @@ async fn reset_site_adapter_overrides(
   webview: tauri::Webview,
 ) -> Result<SiteAdaptersSnapshot, String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   mgr.reset_site_adapter_overrides().await
 }
@@ -2263,11 +2263,11 @@ fn resolve_media_cache_file(
     .unwrap_or("")
     .trim();
   if name.is_empty() || name == "." || name == ".." {
-    return Err("Invalid media file name".to_string());
+    return Err(crate::ui_strings::tr("Invalid media file name"));
   }
   let path = media_dir(app)?.join(name);
   if !path.is_file() {
-    return Err("Media file not found in cache".to_string());
+    return Err(crate::ui_strings::tr("Media file not found in cache"));
   }
   Ok(path)
 }
@@ -2318,7 +2318,7 @@ fn open_media_file_desktop(app: &AppHandle, file_name: &str) -> MediaActionResul
       },
       Err(e) => MediaActionResult {
         ok: false,
-        message: format!("Could not open the file: {e}"),
+        message: crate::ui_strings::tr_fmt("Could not open the file: {}", &[&e.to_string()]),
       },
     },
     Err(e) => MediaActionResult {
@@ -2693,7 +2693,7 @@ async fn window_control(
   action: String,
 ) -> Result<(), String> {
   if webview.label() != "manager" {
-    return Err("This action is only available from the account manager page".to_string());
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
   }
   #[cfg(desktop)]
   {

@@ -1053,12 +1053,11 @@ pub fn cache_media_bytes(media_dir: &Path, bytes: &[u8], name: &str) -> Option<S
       file.write_all(bytes).map_err(|e| e.to_string())?;
       file.sync_all().map_err(|e| e.to_string())?;
       drop(file);
-      let back = std::fs::read(&path).map_err(|e| format!("read-back failed: {e}"))?;
+      let back = std::fs::read(&path).map_err(|e| crate::ui_strings::tr_fmt("read-back failed: {}", &[&e.to_string()]))?;
       if back.len() != bytes.len() {
-        return Err(format!(
+        return Err(crate::ui_strings::tr_fmt(
           "read-back len {} != input len {}",
-          back.len(),
-          bytes.len()
+          &[&back.len().to_string(), &bytes.len().to_string()],
         ));
       }
       let mut input_hasher = Sha256::new();
@@ -1068,8 +1067,9 @@ pub fn cache_media_bytes(media_dir: &Path, bytes: &[u8], name: &str) -> Option<S
       back_hasher.update(&back);
       let back_sha = format!("{:x}", back_hasher.finalize());
       if back_sha != input_sha {
-        return Err(format!(
-          "read-back sha256 {back_sha} != input sha256 {input_sha}"
+        return Err(crate::ui_strings::tr_fmt(
+          "read-back sha256 {} != input sha256 {}",
+          &[&back_sha, &input_sha],
         ));
       }
       Ok(())
@@ -1498,49 +1498,55 @@ pub struct PromptTemplate {
   pub content: String,
 }
 
-/// Replace untouched built-in prompt templates that were saved in Chinese
-/// (pre-v0.5.1 defaults) or in the old English defaults with the versions in
-/// the active app language. User-edited templates are left alone.
-/// Stack v0.5.8: the "tr" template now targets the app language (Indonesian
-/// for "id") instead of Simplified Chinese.
-fn migrate_builtin_prompt_templates(
+/// Stack v0.5.60 (language audit tahap 2): re-translate untouched
+/// built-in prompt templates into the active app language. A template
+/// counts as untouched only when its id is `builtin-*` AND its
+/// title+content exactly match a known built-in version (current EN,
+/// current ID, the pre-v0.5.60 ID wording, or the old zh/EN defaults)
+/// for the same shortcut. Anything the user edited is left alone.
+/// Called on store load and on every language change.
+pub(crate) fn migrate_builtin_prompt_templates(
   templates: Vec<PromptTemplate>,
   lang: &str,
 ) -> Vec<PromptTemplate> {
   let defaults = default_prompt_templates_for(lang);
-  // (old Chinese title/content, old English title/content) per shortcut.
-  let old_pairs: &[(&str, (&str, &str), (&str, &str))] = &[
-    (
-      "sum",
-      ("总结核心要点", "请用条理清晰的分点方式总结以上内容的核心结论、关键数据与待办事项：\n"),
-      ("Summarize key points", "Summarize the content above in clear bullet points: key conclusions, key data, and action items:\n"),
-    ),
-    (
-      "tr",
-      ("中英专业翻译", "请将以下内容自然准确地翻译为简体中文（如原文已是中文则译为地道英文），保留专业术语：\n"),
-      ("Translate EN / ZH", "Translate the following into natural, accurate English (if the original is already English, translate it into idiomatic Chinese instead), keeping technical terms:\n"),
-    ),
-    (
-      "code",
-      ("代码审查与优化", "请审查以下代码或报错信息，指出潜在 bug、性能隐患并给出直接可运行的修改方案：\n"),
-      ("Review & optimize code", "Review the following code or error message, point out potential bugs and performance risks, and give a directly usable fix:\n"),
-    ),
-    (
-      "polish",
-      ("润色与精简表达", "请在不改变原意的前提下润色以下文案，使表达更简洁、专业且重点突出：\n"),
-      ("Polish & tighten wording", "Polish the following text without changing its meaning, making it more concise, professional, and focused:\n"),
-    ),
+  // Known built-in (shortcut, title, content) versions from older
+  // builds. Current EN/ID defaults are added from the tables below.
+  let old_versions: &[(&str, &str, &str)] = &[
+    ("sum", "总结核心要点", "请用条理清晰的分点方式总结以上内容的核心结论、关键数据与待办事项：\n"),
+    ("tr", "中英专业翻译", "请将以下内容自然准确地翻译为简体中文（如原文已是中文则译为地道英文），保留专业术语：\n"),
+    ("code", "代码审查与优化", "请审查以下代码或报错信息，指出潜在 bug、性能隐患并给出直接可运行的修改方案：\n"),
+    ("polish", "润色与精简表达", "请在不改变原意的前提下润色以下文案，使表达更简洁、专业且重点突出：\n"),
+    ("tr", "Translate EN / ZH", "Translate the following into natural, accurate English (if the original is already English, translate it into idiomatic Chinese instead), keeping technical terms:\n"),
+    // Pre-v0.5.60 Indonesian wording (before the casual-style pass).
+    ("sum", "Ringkas poin penting", "Ringkas konten di atas dalam poin-poin yang jelas: kesimpulan utama, data penting, dan hal yang perlu ditindaklanjuti:\n"),
+    ("tr", "Terjemahkan ke Indonesia", "Terjemahkan konten berikut ke bahasa Indonesia yang natural dan akurat (jika aslinya sudah bahasa Indonesia, terjemahkan ke bahasa Inggris yang idiomatis), pertahankan istilah teknis:\n"),
+    ("code", "Periksa & optimalkan kode", "Periksa kode atau pesan error berikut, tunjukkan potensi bug dan risiko performa, lalu berikan perbaikan yang langsung bisa dipakai:\n"),
+    ("polish", "Rapikan & padatkan teks", "Rapikan teks berikut tanpa mengubah maknanya, supaya lebih ringkas, profesional, dan fokus:\n"),
+    ("audit", "Audit menyeluruh", "Audit hal berikut secara menyeluruh: temukan masalahnya, buktikan dari sumbernya, urutkan dari yang paling berisiko, dan beri usulan perbaikan. Jangan menebak tanpa bukti:\n"),
+    ("bug", "Cari penyebab bug", "Cari penyebab bug berikut dari bukti yang ada (log, kode, atau gejala persisnya). Pisahkan yang terbukti dari yang belum terbukti, lalu beri perbaikan terkecil yang aman:\n"),
+    ("plan", "Buat rencana", "Buat rencana langkah demi langkah untuk hal berikut: urutan kerja, risiko tiap langkah, dan keputusan yang perlu diambil sebelum mulai:\n"),
+    ("compare", "Bandingkan opsi", "Bandingkan opsi-opsi berikut: kelebihan, kekurangan, risiko, dan rekomendasi akhir beserta alasannya:\n"),
+    ("check", "Cek ulang jawaban", "Cek ulang jawaban atau pekerjaan di atas: cari yang salah, yang belum terbukti, dan yang kelewat. Koreksi terang-terangan bila ada yang keliru:\n"),
   ];
+  let known_current: Vec<PromptTemplate> = default_prompt_templates_for("en")
+    .into_iter()
+    .chain(default_prompt_templates_for("id"))
+    .collect();
   templates
     .into_iter()
     .map(|t| {
-      if t.id.starts_with("builtin-") {
-        if let Some((_, zh, en)) = old_pairs.iter().find(|(s, _, _)| *s == t.shortcut) {
-          if (t.title == zh.0 && t.content == zh.1) || (t.title == en.0 && t.content == en.1) {
-            if let Some(fresh) = defaults.iter().find(|d| d.shortcut == t.shortcut) {
-              return fresh.clone();
-            }
-          }
+      if !t.id.starts_with("builtin-") {
+        return t;
+      }
+      let untouched = known_current.iter().any(|d| {
+        d.shortcut == t.shortcut && d.title == t.title && d.content == t.content
+      }) || old_versions.iter().any(|(shortcut, title, content)| {
+        *shortcut == t.shortcut && *title == t.title && *content == t.content
+      });
+      if untouched {
+        if let Some(fresh) = defaults.iter().find(|d| d.shortcut == t.shortcut) {
+          return fresh.clone();
         }
       }
       t
@@ -1562,43 +1568,43 @@ pub fn default_prompt_templates_for(lang: &str) -> Vec<PromptTemplate> {
         id: "builtin-sum".to_string(),
         shortcut: "sum".to_string(),
         title: "Ringkas poin penting".to_string(),
-        content: "Ringkas konten di atas dalam poin-poin yang jelas: kesimpulan utama, data penting, dan hal yang perlu ditindaklanjuti:\n".to_string(),
+        content: "Ringkas isi di atas pakai poin-poin yang jelas: kesimpulan utama, data penting, dan yang perlu ditindaklanjuti:\n".to_string(),
       },
       PromptTemplate {
         id: "builtin-tr".to_string(),
         shortcut: "tr".to_string(),
-        title: "Terjemahkan ke Indonesia".to_string(),
-        content: "Terjemahkan konten berikut ke bahasa Indonesia yang natural dan akurat (jika aslinya sudah bahasa Indonesia, terjemahkan ke bahasa Inggris yang idiomatis), pertahankan istilah teknis:\n".to_string(),
+        title: "Terjemahin ke Indonesia".to_string(),
+        content: "Terjemahin isi berikut ke bahasa Indonesia yang natural dan akurat (kalau aslinya sudah bahasa Indonesia, terjemahin ke bahasa Inggris yang idiomatis). Istilah teknisnya pertahankan ya:\n".to_string(),
       },
       PromptTemplate {
         id: "builtin-code".to_string(),
         shortcut: "code".to_string(),
-        title: "Periksa & optimalkan kode".to_string(),
-        content: "Periksa kode atau pesan error berikut, tunjukkan potensi bug dan risiko performa, lalu berikan perbaikan yang langsung bisa dipakai:\n".to_string(),
+        title: "Cek & optimalkan kode".to_string(),
+        content: "Cek kode atau pesan error berikut, tunjukin potensi bug dan risiko performanya, lalu kasih perbaikan yang langsung bisa dipakai:\n".to_string(),
       },
       PromptTemplate {
         id: "builtin-polish".to_string(),
         shortcut: "polish".to_string(),
         title: "Rapikan & padatkan teks".to_string(),
-        content: "Rapikan teks berikut tanpa mengubah maknanya, supaya lebih ringkas, profesional, dan fokus:\n".to_string(),
+        content: "Rapikan teks berikut tanpa mengubah maknanya, biar lebih ringkas, profesional, dan fokus:\n".to_string(),
       },
       PromptTemplate {
         id: "builtin-audit".to_string(),
         shortcut: "audit".to_string(),
         title: "Audit menyeluruh".to_string(),
-        content: "Audit hal berikut secara menyeluruh: temukan masalahnya, buktikan dari sumbernya, urutkan dari yang paling berisiko, dan beri usulan perbaikan. Jangan menebak tanpa bukti:\n".to_string(),
+        content: "Audit hal berikut secara menyeluruh: cari masalahnya, buktikan dari sumbernya, urutkan dari yang paling berisiko, dan kasih usulan perbaikan. Jangan nebak tanpa bukti:\n".to_string(),
       },
       PromptTemplate {
         id: "builtin-bug".to_string(),
         shortcut: "bug".to_string(),
         title: "Cari penyebab bug".to_string(),
-        content: "Cari penyebab bug berikut dari bukti yang ada (log, kode, atau gejala persisnya). Pisahkan yang terbukti dari yang belum terbukti, lalu beri perbaikan terkecil yang aman:\n".to_string(),
+        content: "Cari penyebab bug berikut dari bukti yang ada (log, kode, atau gejala persisnya). Pisahkan yang terbukti dari yang belum, lalu kasih perbaikan terkecil yang aman:\n".to_string(),
       },
       PromptTemplate {
         id: "builtin-plan".to_string(),
         shortcut: "plan".to_string(),
         title: "Buat rencana".to_string(),
-        content: "Buat rencana langkah demi langkah untuk hal berikut: urutan kerja, risiko tiap langkah, dan keputusan yang perlu diambil sebelum mulai:\n".to_string(),
+        content: "Buat rencana langkah demi langkah buat hal berikut: urutan kerja, risiko tiap langkah, dan keputusan yang perlu diambil sebelum mulai:\n".to_string(),
       },
       PromptTemplate {
         id: "builtin-compare".to_string(),
@@ -1610,7 +1616,7 @@ pub fn default_prompt_templates_for(lang: &str) -> Vec<PromptTemplate> {
         id: "builtin-check".to_string(),
         shortcut: "check".to_string(),
         title: "Cek ulang jawaban".to_string(),
-        content: "Cek ulang jawaban atau pekerjaan di atas: cari yang salah, yang belum terbukti, dan yang kelewat. Koreksi terang-terangan bila ada yang keliru:\n".to_string(),
+        content: "Cek ulang jawaban atau pekerjaan di atas: cari yang salah, yang belum terbukti, dan yang kelewat. Koreksi terang-terangan kalau ada yang keliru:\n".to_string(),
       },
     ];
   }
@@ -1624,8 +1630,8 @@ pub fn default_prompt_templates_for(lang: &str) -> Vec<PromptTemplate> {
     PromptTemplate {
       id: "builtin-tr".to_string(),
       shortcut: "tr".to_string(),
-      title: "Translate EN / ZH".to_string(),
-      content: "Translate the following into natural, accurate English (if the original is already English, translate it into idiomatic Chinese instead), keeping technical terms:\n".to_string(),
+      title: "Translate EN / ID".to_string(),
+      content: "Translate the following into natural, accurate English (if the original is already English, translate it into idiomatic Indonesian instead), keeping technical terms:\n".to_string(),
     },
     PromptTemplate {
       id: "builtin-code".to_string(),
@@ -1875,7 +1881,7 @@ fn migrate_group_rules(group_chats: &mut [GroupChatRecord]) -> bool {
 fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> {
   let obj = root
     .as_object()
-    .ok_or_else(|| "accounts.json root is not an object".to_string())?;
+    .ok_or_else(|| crate::ui_strings::tr("accounts.json root is not an object"))?;
 
   let file_version = obj
     .get("version")
@@ -2262,9 +2268,11 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       .get("appLanguage")
       .or_else(|| settings_obj.get("app_language"))
       .and_then(|v| v.as_str())
-      .filter(|s| matches!(*s, "id" | "en" | "zh-CN"))
+      .filter(|s| matches!(*s, "id" | "en" | "zh-CN" | "zh" | "zh-TW" | "zh-HK"))
     {
-      settings.app_language = lang.to_string();
+      // Stack v0.5.60: Chinese UI option removed — a stored zh value
+      // falls back to English.
+      settings.app_language = if lang == "id" { "id" } else { "en" }.to_string();
     }
     if let Some(seeded) = settings_obj
       .get("promptShortcutsV2Seeded")
@@ -2578,7 +2586,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
           (
             Some("failed".to_string()),
             now_ms(),
-            "invalid legacy configuration — check Configure".to_string(),
+            crate::ui_strings::tr("invalid legacy configuration — check Configure"),
           )
         } else {
           (health_status, health_checked_at_ms, health_detail)
@@ -2751,7 +2759,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
                 if raw_status == GroupReplyStatus::Queued {
                   error.get_or_insert_with(|| "__STACK_ERR_NOT_DISPATCHED__".to_string());
                 } else {
-                  error.get_or_insert_with(|| "The previous generation didn't finish before the app closed".to_string());
+                  error.get_or_insert_with(|| crate::ui_strings::tr("The previous generation didn't finish before the app closed"));
                 }
                 GroupReplyStatus::Error
               } else {
@@ -2813,7 +2821,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             .to_string();
           let status = if status == GroupReplyStatus::WaitingApproval && pending_approval.is_none() {
             dirty = true;
-            error.get_or_insert_with(|| "The previous auth request was incomplete".to_string());
+            error.get_or_insert_with(|| crate::ui_strings::tr("The previous auth request was incomplete"));
             GroupReplyStatus::Error
           } else {
             status
@@ -3273,7 +3281,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
           if msg.status == GroupReplyStatus::Queued {
             msg.error.get_or_insert_with(|| "__STACK_ERR_NOT_DISPATCHED__".to_string());
           } else {
-            msg.error.get_or_insert_with(|| "The previous generation didn't finish before the app closed".to_string());
+            msg.error.get_or_insert_with(|| crate::ui_strings::tr("The previous generation didn't finish before the app closed"));
           }
           msg.status = GroupReplyStatus::Error;
         } else {
@@ -3281,7 +3289,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         }
       } else if msg.status == GroupReplyStatus::WaitingApproval && msg.pending_approval.is_none() {
         dirty = true;
-        msg.error.get_or_insert_with(|| "The previous auth request was incomplete".to_string());
+        msg.error.get_or_insert_with(|| crate::ui_strings::tr("The previous auth request was incomplete"));
         msg.status = GroupReplyStatus::Error;
       }
     }
@@ -3304,7 +3312,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             if msg.status == GroupReplyStatus::Queued {
               msg.error.get_or_insert_with(|| "__STACK_ERR_NOT_DISPATCHED__".to_string());
             } else {
-              msg.error.get_or_insert_with(|| "The previous generation didn't finish before the app closed".to_string());
+              msg.error.get_or_insert_with(|| crate::ui_strings::tr("The previous generation didn't finish before the app closed"));
             }
             msg.status = GroupReplyStatus::Error;
           } else {
@@ -3467,11 +3475,11 @@ pub fn save_store_atomic(path: &Path, store: &AccountsStoreFile) -> Result<(), S
   if STORE_LOAD_FAILED.load(Ordering::SeqCst) {
     eprintln!("[store] REFUSED save: accounts.json failed to load; refusing to overwrite the original file");
     return Err(
-      "Store gagal dimuat, simpan ditahan supaya file asli tidak tertimpa. Pulihkan dari backup atau buang file yang rusak.".to_string(),
+      crate::ui_strings::tr("Store gagal dimuat, simpan ditahan supaya file asli tidak tertimpa. Pulihkan dari backup atau buang file yang rusak."),
     );
   }
   if let Some(parent) = path.parent() {
-    fs::create_dir_all(parent).map_err(|e| format!("Failed to create the config directory: {e}"))?;
+    fs::create_dir_all(parent).map_err(|e| crate::ui_strings::tr_fmt("Failed to create the config directory: {}", &[&e.to_string()]))?;
   }
   // Stack v0.5.26 (A3): one-generation backup — copy the current file
   // to accounts.json.bak once, before the first overwrite after a
@@ -3491,7 +3499,7 @@ pub fn save_store_atomic(path: &Path, store: &AccountsStoreFile) -> Result<(), S
   }
   // Stack v0.5.26 (E2): compact JSON instead of pretty — the store
   // shrinks ~10-20% (matters once media data URLs are in it).
-  let bytes = serde_json::to_vec(store).map_err(|e| format!("Failed to serialize the config: {e}"))?;
+  let bytes = serde_json::to_vec(store).map_err(|e| crate::ui_strings::tr_fmt("Failed to serialize the config: {}", &[&e.to_string()]))?;
   let tmp_name = format!(
     ".accounts.json.tmp.{}",
     Uuid::new_v4().simple()
@@ -3499,18 +3507,18 @@ pub fn save_store_atomic(path: &Path, store: &AccountsStoreFile) -> Result<(), S
   let tmp_path = path.with_file_name(tmp_name);
 
   {
-    let mut file = File::create(&tmp_path).map_err(|e| format!("Failed to create the temporary config file: {e}"))?;
+    let mut file = File::create(&tmp_path).map_err(|e| crate::ui_strings::tr_fmt("Failed to create the temporary config file: {}", &[&e.to_string()]))?;
     file
       .write_all(&bytes)
-      .map_err(|e| format!("Failed to write the temporary config file: {e}"))?;
+      .map_err(|e| crate::ui_strings::tr_fmt("Failed to write the temporary config file: {}", &[&e.to_string()]))?;
     file
       .sync_all()
-      .map_err(|e| format!("Failed to sync the temporary config file: {e}"))?;
+      .map_err(|e| crate::ui_strings::tr_fmt("Failed to sync the temporary config file: {}", &[&e.to_string()]))?;
   }
 
   fs::rename(&tmp_path, path).map_err(|e| {
     let _ = fs::remove_file(&tmp_path);
-    format!("Failed to atomically replace accounts.json: {e}")
+    crate::ui_strings::tr_fmt("Failed to atomically replace accounts.json: {}", &[&e.to_string()])
   })?;
   // Stack v0.5.26 (A3): fsync the parent directory after rename, so
   // the new directory entry is durable if the phone dies or loses
@@ -3533,7 +3541,7 @@ pub fn save_store_atomic(path: &Path, store: &AccountsStoreFile) -> Result<(), S
 /// `.bak` fallback so both go through exactly the same path.
 fn try_load_store_text(raw: &str) -> Result<(AccountsStoreFile, bool), String> {
   let parsed: Value =
-    serde_json::from_str(raw).map_err(|_| "accounts.json is damaged (invalid JSON)".to_string())?;
+    serde_json::from_str(raw).map_err(|_| crate::ui_strings::tr("accounts.json is damaged (invalid JSON)"))?;
   migrate_from_value(parsed)
 }
 
@@ -3581,14 +3589,14 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
             store,
             migrated,
             Some(
-              "accounts.json tidak bisa dibaca, dipulihkan dari backup (accounts.json.bak). Periksa akun & grup Anda."
-                .to_string(),
+              "accounts.json tidak bisa dibaca, dipulihkan dari backup (accounts.json.bak). Periksa akun & grup Anda.".to_string(),
             ),
           );
         }
       }
-      return failed(format!(
-        "Failed to read accounts.json. Returned to the manager page: {err}"
+      return failed(crate::ui_strings::tr_fmt(
+        "Failed to read accounts.json. Returned to the manager page: {}",
+        &[&err.to_string()],
       ));
     }
   };
@@ -3608,14 +3616,14 @@ pub fn load_or_migrate_store(path: &Path) -> LoadedAccountsStore {
             bak_store,
             bak_migrated,
             Some(
-              "accounts.json rusak, dipulihkan dari backup (accounts.json.bak). Periksa akun & grup Anda."
-                .to_string(),
+              "accounts.json rusak, dipulihkan dari backup (accounts.json.bak). Periksa akun & grup Anda.".to_string(),
             ),
           );
         }
         None => {
-          return failed(format!(
-            "Failed to parse accounts.json ({reason}). Returned to the manager page."
+          return failed(crate::ui_strings::tr_fmt(
+            "Failed to parse accounts.json ({}). Returned to the manager page.",
+            &[&reason],
           ));
         }
       }
@@ -3638,6 +3646,10 @@ fn finish_loaded_store_with_notice(
   migrated: bool,
   notice_override: Option<String>,
 ) -> LoadedAccountsStore {
+  // Stack v0.5.60: startup notices follow the stored app language even
+  // before the frontend syncs it via set_app_language.
+  crate::ui_strings::set_lang(&store.settings.app_language);
+  let notice_override = notice_override.map(|n| crate::ui_strings::tr(&n));
   let conflicts = detect_conflicts(&store.accounts);
   if !conflicts.is_empty() {
     store.last_committed = None;
@@ -3647,7 +3659,7 @@ fn finish_loaded_store_with_notice(
       conflicts,
       startup_notice: Some(
         notice_override.unwrap_or_else(|| {
-          "Account UUID ownership conflict detected. Stayed on the manager page for review.".to_string()
+          crate::ui_strings::tr("Account UUID ownership conflict detected. Stayed on the manager page for review.")
         }),
       ),
       load_failed: false,
@@ -3659,7 +3671,7 @@ fn finish_loaded_store_with_notice(
       return LoadedAccountsStore {
         store,
         conflicts: Vec::new(),
-        startup_notice: Some(format!("Failed to write the migrated legacy Muse config: {err}")),
+        startup_notice: Some(crate::ui_strings::tr_fmt("Failed to write the migrated legacy Muse config: {}", &[&err.to_string()])),
         load_failed: false,
       };
     }
@@ -3712,6 +3724,43 @@ mod tests {
       let defaults = default_prompt_templates_for(lang);
       assert_eq!(defaults.len(), 9, "{lang} defaults");
     }
+  }
+
+  #[test]
+  fn v0560_builtin_templates_follow_language_user_edits_untouched() {
+    use super::{default_prompt_templates_for, migrate_builtin_prompt_templates, PromptTemplate};
+    // Untouched ID defaults switch to EN and back.
+    let id_defaults = default_prompt_templates_for("id");
+    let en = migrate_builtin_prompt_templates(id_defaults.clone(), "en");
+    assert_eq!(en, default_prompt_templates_for("en"));
+    let back = migrate_builtin_prompt_templates(en, "id");
+    assert_eq!(back, id_defaults);
+    // Pre-v0.5.60 ID wording is recognised as untouched.
+    let old_id = vec![PromptTemplate {
+      id: "builtin-tr".to_string(),
+      shortcut: "tr".to_string(),
+      title: "Terjemahkan ke Indonesia".to_string(),
+      content: "Terjemahkan konten berikut ke bahasa Indonesia yang natural dan akurat (jika aslinya sudah bahasa Indonesia, terjemahkan ke bahasa Inggris yang idiomatis), pertahankan istilah teknis:\n".to_string(),
+    }];
+    let migrated = migrate_builtin_prompt_templates(old_id, "en");
+    assert_eq!(migrated[0].title, "Translate EN / ID");
+    // User-edited built-in and user templates are never touched.
+    let edited = vec![
+      PromptTemplate {
+        id: "builtin-sum".to_string(),
+        shortcut: "sum".to_string(),
+        title: "Ringkas versi saya".to_string(),
+        content: "isi saya".to_string(),
+      },
+      PromptTemplate {
+        id: "user-9".to_string(),
+        shortcut: "mine".to_string(),
+        title: "Summarize key points".to_string(),
+        content: "Summarize the content above in clear bullet points: key conclusions, key data, and action items:\n".to_string(),
+      },
+    ];
+    let kept = migrate_builtin_prompt_templates(edited.clone(), "en");
+    assert_eq!(kept, edited);
   }
 
   #[test]

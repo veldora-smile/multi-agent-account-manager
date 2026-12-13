@@ -38,12 +38,12 @@ pub fn normalize_external_agent_input(
   context_budget_chars: Option<usize>,
 ) -> Result<ExternalAgentRecord, String> {
   let clean_id = match id.map(str::trim).filter(|s| !s.is_empty()) {
-    Some(raw) => normalize_uuid(raw).ok_or_else(|| "Invalid external member ID format".to_string())?,
+    Some(raw) => normalize_uuid(raw).ok_or_else(|| crate::ui_strings::tr("Invalid external member ID format"))?,
     None => Uuid::new_v4().hyphenated().to_string(),
   };
   let clean_name: String = name.trim().chars().take(40).collect();
   if clean_name.is_empty() {
-    return Err("Member name cannot be empty".to_string());
+    return Err(crate::ui_strings::tr("Member name cannot be empty"));
   }
   // Stack v0.5.43 (B5): the name IS the @tag token in Relay — an @
   // or newline inside it breaks routing silently, so the backend
@@ -56,26 +56,26 @@ pub fn normalize_external_agent_input(
     ExternalAgentKind::OpenaiApi => {
       let raw_url = base_url.trim();
       if raw_url.is_empty() {
-        return Err("API base URL cannot be empty".to_string());
+        return Err(crate::ui_strings::tr("API base URL cannot be empty"));
       }
       let candidate = if raw_url.contains("://") {
         raw_url.to_string()
       } else {
         format!("https://{raw_url}")
       };
-      let parsed = Url::parse(&candidate).map_err(|_| "Invalid API base URL format".to_string())?;
+      let parsed = Url::parse(&candidate).map_err(|_| crate::ui_strings::tr("Invalid API base URL format"))?;
       let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
       let is_local_http = parsed.scheme() == "http"
         && matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]" | "::1");
       if parsed.scheme() != "https" && !is_local_http {
-        return Err("API base URL must use https:// or local http://localhost".to_string());
+        return Err(crate::ui_strings::tr("API base URL must use https:// or local http://localhost"));
       }
       if host.is_empty() {
-        return Err("API base URL is missing a valid hostname".to_string());
+        return Err(crate::ui_strings::tr("API base URL is missing a valid hostname"));
       }
       let clean_model: String = model.trim().chars().take(120).collect();
       if clean_model.is_empty() {
-        return Err("Please enter a model name".to_string());
+        return Err(crate::ui_strings::tr("Please enter a model name"));
       }
       Ok(ExternalAgentRecord {
         id: clean_id,
@@ -103,13 +103,13 @@ pub fn normalize_external_agent_input(
     ExternalAgentKind::LocalCli => {
       let clean_cmd = command.trim();
       if clean_cmd.is_empty() {
-        return Err("CLI command cannot be empty (e.g. claude or codex)".to_string());
+        return Err(crate::ui_strings::tr("CLI command cannot be empty (e.g. claude or codex)"));
       }
       if clean_cmd.contains('\n') || clean_cmd.contains('\r') || clean_cmd.contains('\0') {
-        return Err("CLI command contains invalid control characters".to_string());
+        return Err(crate::ui_strings::tr("CLI command contains invalid control characters"));
       }
       if clean_cmd.chars().count() > 260 {
-        return Err("CLI command cannot exceed 260 characters".to_string());
+        return Err(crate::ui_strings::tr("CLI command cannot exceed 260 characters"));
       }
       let clean_args: Vec<String> = args
         .into_iter()
@@ -1396,7 +1396,7 @@ where
 
   let mut child = cmd
     .spawn()
-    .map_err(|e| format!("Failed to start local CLI '{}': {e}", agent.command))?;
+    .map_err(|e| crate::ui_strings::tr_fmt("Failed to start local CLI '{}': {}", &[&agent.command, &e.to_string()]))?;
 
   if let (Some(mut stdin_handle), Some(input_text)) = (child.stdin.take(), stdin_payload) {
     std::thread::spawn(move || {
@@ -1456,7 +1456,7 @@ where
               let _ = child.kill();
               let _ = child.wait();
               let _ = tx_done.send(CliStreamEvent::Finished(Err(
-                "Local CLI timed out (120 seconds)".to_string(),
+                crate::ui_strings::tr("Local CLI timed out (120 seconds)"),
               )));
               return;
             }
@@ -1465,8 +1465,9 @@ where
           std::thread::sleep(Duration::from_millis(80));
         }
         Err(err) => {
-          let _ = tx_done.send(CliStreamEvent::Finished(Err(format!(
-            "Failed waiting for the CLI process to exit: {err}"
+          let _ = tx_done.send(CliStreamEvent::Finished(Err(crate::ui_strings::tr_fmt(
+            "Failed waiting for the CLI process to exit: {}",
+            &[&err.to_string()],
           ))));
           return;
         }
@@ -1484,7 +1485,7 @@ where
     let remain = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remain.is_zero() {
       let _ = kill_tx.send(());
-      return Err("Local CLI timed out (120 seconds)".to_string());
+      return Err(crate::ui_strings::tr("Local CLI timed out (120 seconds)"));
     }
     match tokio::time::timeout(remain, rx.recv()).await {
       Ok(Some(CliStreamEvent::Stdout(chunk))) => {
@@ -1505,7 +1506,7 @@ where
       Ok(None) => break,
       Err(_) => {
         let _ = kill_tx.send(());
-        return Err("Local CLI timed out (120 seconds)".to_string());
+        return Err(crate::ui_strings::tr("Local CLI timed out (120 seconds)"));
       }
     }
   }
@@ -1516,16 +1517,16 @@ where
     Some(Ok(Some(code))) if code != 0 && final_out.is_empty() => {
       let err_detail: String = stderr_acc.trim().chars().take(240).collect();
       if err_detail.is_empty() {
-        Err(format!("Local CLI exited with code {code} and returned no content"))
+        Err(crate::ui_strings::tr_fmt("Local CLI exited with code {} and returned no content", &[&code.to_string()]))
       } else {
-        Err(format!("CLI error ({code}): {err_detail}"))
+        Err(crate::ui_strings::tr_fmt("CLI error ({}): {}", &[&code.to_string(), &err_detail]))
       }
     }
     _ => {
       if final_out.is_empty() {
         let err_detail: String = stderr_acc.trim().chars().take(240).collect();
         if err_detail.is_empty() {
-          Err("The local CLI produced no valid output".to_string())
+          Err(crate::ui_strings::tr("The local CLI produced no valid output"))
         } else {
           Err(err_detail)
         }

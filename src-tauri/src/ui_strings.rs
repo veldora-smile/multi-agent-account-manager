@@ -9,12 +9,14 @@ use std::sync::RwLock;
 
 static LANG: RwLock<&'static str> = RwLock::new("en");
 
-/// Set the active UI language ("id" | "en" | "zh-CN"). Called from
+/// Set the active UI language ("id" | "en"). Called from
 /// `set_app_language` whenever the frontend syncs the language.
+/// Stack v0.5.60: the Chinese UI option was removed (the user cannot
+/// read it); a stored "zh*" value falls back to English, never to
+/// Chinese display text.
 pub fn set_lang(lang: &str) {
     let normalized = match lang {
         "id" | "id-ID" | "in" => "id",
-        "zh" | "zh-CN" | "zh-TW" | "zh-HK" => "zh",
         _ => "en",
     };
     if let Ok(mut l) = LANG.write() {
@@ -44,8 +46,7 @@ pub fn tr_static<'a>(zh: &'a str) -> &'a str {
                 id
             }
         }
-        ("en", Some((_, en, _))) => en,
-        (_, Some((z, _, _))) => z,
+        (_, Some((_, en, _))) => en,
     }
 }
 
@@ -77,8 +78,8 @@ pub fn tr_fmt(zh: &str, args: &[&str]) -> String {
 /// (zh, en, id).
 static TABLE: &[(&str, &str, &str)] = &[
     ("5小时", "5h", "5 jam"),
-    ("A2A 接力 #{next_hop}", "A2A relay #{next_hop}", "Estafet A2A #{next_hop}"),
-    ("A2A 接力第 {hop_depth} 跳", "A2A relay hop {hop_depth}", "Estafet A2A lompatan ke-{hop_depth}"),
+    ("A2A 接力 #{next_hop}", "A2A relay #{next_hop}", "Relay A2A #{next_hop}"),
+    ("A2A 接力第 {hop_depth} 跳", "A2A relay hop {hop_depth}", "Relay A2A lompatan ke-{hop_depth}"),
     ("AI 回复通知已启用", "AI reply notifications enabled", "Notifikasi balasan AI diaktifkan"),
     ("API/CLI 成员不存在或已被移除", "API/CLI member does not exist or was removed", "Anggota API/CLI tidak ada atau sudah dihapus"),
     ("API/CLI 成员不支持从页面同步，请使用重试", "API/CLI members cannot sync from the page, please use retry", "Anggota API/CLI tidak bisa disinkron dari halaman, pakai coba lagi"),
@@ -594,4 +595,250 @@ static TABLE: &[(&str, &str, &str)] = &[
     ("模型已更换 — 请重新检查该成员的图片开关与上下文预算", "Model changed — re-check this member's image toggle and context budget", "Model diganti — cek ulang toggle gambar dan anggaran konteks anggota ini"),
     ("媒体文件不存在或已被清除", "Media file not found or already cleared", "File media tidak ditemukan atau sudah dihapus"),
     ("媒体文件名无效", "Invalid media file name", "Nama file media tidak valid"),
+    // Stack v0.5.60: language-audit sweep (missing keys, store notices,
+    // Ngobrol/Relay/Review notices). Keys are the source text.
+    ("未找到对应的账号", "Account not found", "Akun tidak ditemukan"),
+    ("请先完成该账号的登录授权", "Please finish signing in to this account first", "Selesaikan login akun ini dulu ya"),
+    ("移动端仅支持同步 Muse 侧边对话的回复", "On mobile, only Muse side chat replies can be synced", "Di HP, cuma balasan side chat Muse yang bisa disinkronkan"),
+    ("该成员还没有侧边对话，请先重试消息", "This member has no side chat yet — retry the message first", "Anggota ini belum punya side chat — coba Retry pesannya dulu"),
+    ("暂未从该侧边对话读取到有效回复，请前往 Muse 确认后再同步", "No valid reply could be read from that side chat yet — check it in Muse, then sync again", "Belum ada balasan valid yang kebaca dari side chat itu — cek dulu di Muse, lalu sinkronkan lagi"),
+    ("koneksi putus, mencoba lagi…", "connection lost, retrying…", "koneksi putus, mencoba lagi…"),
+    ("menunggu login browser lebih dari 10 menit — coba lagi", "waiting for the browser login for over 10 minutes — try again", "menunggu login browser lebih dari 10 menit — coba lagi"),
+    ("我", "Me", "Saya"),
+    ("Store gagal dimuat, simpan ditahan supaya file asli tidak tertimpa. Pulihkan dari backup atau buang file yang rusak.", "The store failed to load; saving is paused so the original file is not overwritten. Restore from a backup or discard the damaged file.", "Store gagal dimuat, simpan ditahan supaya file asli tidak tertimpa. Pulihkan dari backup atau buang file yang rusak."),
+    ("accounts.json tidak bisa dibaca, dipulihkan dari backup (accounts.json.bak). Periksa akun & grup Anda.", "accounts.json could not be read and was restored from the backup (accounts.json.bak). Please check your accounts and groups.", "accounts.json tidak bisa dibaca, dipulihkan dari backup (accounts.json.bak). Periksa akun & grup kamu."),
+    ("accounts.json rusak, dipulihkan dari backup (accounts.json.bak). Periksa akun & grup Anda.", "accounts.json was damaged and was restored from the backup (accounts.json.bak). Please check your accounts and groups.", "accounts.json rusak, dipulihkan dari backup (accounts.json.bak). Periksa akun & grup kamu."),
+    ("Ngobrol {}/{}", "Discussion {}/{}", "Ngobrol {}/{}"),
+    ("anggota keluar dari grup", "the member left the group", "anggota keluar dari grup"),
+    ("Leader keluar dari grup — ronde berikutnya tidak auto-plan sampai leader baru dipilih.", "The leader left the group — the next round will not auto-plan until a new leader is chosen.", "Leader keluar dari grup — ronde berikutnya tidak auto-plan sampai leader baru dipilih."),
+    ("Batas 3 ronde plan/30 menit tercapai — pesan ini dijawab biasa tanpa rencana baru.", "Limit of 3 plan rounds per 30 minutes reached — this message is answered normally without a new plan.", "Batas 3 ronde plan/30 menit tercapai — pesan ini dijawab biasa tanpa rencana baru."),
+    ("Ronde sebelumnya masih jalan — pesanmu antre dan akan dikirim setelah ronde ini selesai.", "The previous round is still running — your message is queued and will be sent after this round finishes.", "Ronde sebelumnya masih jalan — pesanmu antre dan akan dikirim setelah ronde ini selesai."),
+    ("Anggota bertanya ke kamu — ronde Ngobrol berhenti di sini.", "A member asked you a question — the discussion round stops here.", "Anggota bertanya ke kamu — ronde Ngobrol berhenti di sini."),
+    ("Ronde Ngobrol ditutup — 3 giliran beruntun gagal (jaringan/akun).", "Discussion round closed — 3 turns in a row failed (network/account).", "Ronde Ngobrol ditutup — 3 giliran beruntun gagal (jaringan/akun)."),
+    ("Ronde Ngobrol berakhir tanpa balasan — semua giliran gagal.", "Discussion round ended without replies — every turn failed.", "Ronde Ngobrol berakhir tanpa balasan — semua giliran gagal."),
+    ("Ronde Ngobrol berhenti — pesan pembukanya sudah tidak ada.", "Discussion round stopped — its opening message no longer exists.", "Ronde Ngobrol berhenti — pesan pembukanya sudah tidak ada."),
+    ("Ronde Ngobrol selesai, tapi balasan penutupnya gagal.", "Discussion round finished, but the closing reply failed.", "Ronde Ngobrol selesai, tapi balasan penutupnya gagal."),
+    ("giliran Ngobrol selesai tanpa hasil — coba Retry", "discussion turn finished without a result — try Retry", "giliran Ngobrol selesai tanpa hasil — coba Retry"),
+    ("penutup Ngobrol selesai tanpa hasil — coba Retry", "discussion closer finished without a result — try Retry", "penutup Ngobrol selesai tanpa hasil — coba Retry"),
+    ("turn selesai tanpa hasil — coba Retry", "turn finished without a result — try Retry", "turn selesai tanpa hasil — coba Retry"),
+    ("subtask selesai tanpa hasil — coba Retry", "subtask finished without a result — try Retry", "subtask selesai tanpa hasil — coba Retry"),
+    ("tahap review selesai tanpa hasil — coba Retry", "review stage finished without a result — try Retry", "tahap review selesai tanpa hasil — coba Retry"),
+    ("turn WebView selesai tanpa hasil — coba Retry", "WebView turn finished without a result — try Retry", "turn WebView selesai tanpa hasil — coba Retry"),
+    ("Retry selesai tanpa hasil — pesan masih menunggu, coba Retry lagi", "Retry finished without a result — the message is still waiting, try Retry again", "Retry selesai tanpa hasil — pesan masih menunggu, coba Retry lagi"),
+    ("balasan kosong — dianggap gagal", "empty reply — treated as failed", "balasan kosong — dianggap gagal"),
+    ("prompt tidak pernah sampai — pakai Retry / login ulang akun ({})", "the prompt never arrived — use Retry / sign in to the account again ({})", "prompt tidak pernah sampai — pakai Retry / login ulang akun ({})"),
+    ("sesi Muse sudah tidak berlaku — login ulang akun, lalu Retry ({})", "the Muse session is no longer valid — sign in to the account again, then Retry ({})", "sesi Muse sudah tidak berlaku — login ulang akun, lalu Retry ({})"),
+    ("menunggu giliran {} lebih dari 11 menit — turn sebelumnya tidak selesai, coba Retry", "waiting for {}'s turn for over 11 minutes — the previous turn never finished, try Retry", "menunggu giliran {} lebih dari 11 menit — turn sebelumnya tidak selesai, coba Retry"),
+    ("Baris rencana tidak di-dispatch ({}).", "Plan line was not dispatched ({}).", "Baris rencana tidak di-dispatch ({})."),
+    ("Baris rencana tidak di-dispatch (@{}: {} — di luar target pesan ini).", "Plan line was not dispatched (@{}: {} — outside this message's targets).", "Baris rencana tidak di-dispatch (@{}: {} — di luar target pesan ini)."),
+    ("Leader ({}) tidak punya bagian kerja di plan ini — pertimbangkan memberi bagian.", "Leader ({}) has no work part in this plan — consider giving them one.", "Leader ({}) tidak punya bagian kerja di plan ini — pertimbangkan memberi bagian."),
+    ("Final ({}) hanya menyintesis tanpa bagian kerja — pertimbangkan memberi bagian.", "Final ({}) only synthesizes without a work part — consider giving them one.", "Final ({}) hanya menyintesis tanpa bagian kerja — pertimbangkan memberi bagian."),
+    ("Dua anggota mendapat subtask yang sama persis: \"{}\" — keduanya tetap dikerjakan.", "Two members got the exact same subtask: \"{}\" — both will still be done.", "Dua anggota mendapat subtask yang sama persis: \"{}\" — keduanya tetap dikerjakan."),
+    ("Rencana yang sama sudah dijalankan kurang dari 10 menit lalu — tidak diulang.", "The same plan already ran less than 10 minutes ago — not repeated.", "Rencana yang sama sudah dijalankan kurang dari 10 menit lalu — tidak diulang."),
+    ("Ronde selesai tanpa rangkuman — tidak ada subtask rangkuman di plan.", "Round finished without a summary — there is no summary subtask in the plan.", "Ronde selesai tanpa rangkuman — tidak ada subtask rangkuman di plan."),
+    ("Tidak ada perangkum dikonfigurasi — jawaban tidak digabung.", "No summarizer is configured — the answers were not combined.", "Tidak ada perangkum dikonfigurasi — jawaban tidak digabung."),
+    ("Ronde berakhir tanpa rangkuman — tidak ada perangkum yang bisa menjawab saat ini.", "Round ended without a summary — no summarizer can answer right now.", "Ronde berakhir tanpa rangkuman — tidak ada perangkum yang bisa menjawab saat ini."),
+    ("Ronde berakhir tanpa kesimpulan akhir — anggota final gagal dan tidak ada rangkuman.", "Round ended without a final conclusion — the final member failed and there is no summary.", "Ronde berakhir tanpa kesimpulan akhir — anggota final gagal dan tidak ada rangkuman."),
+    ("Relay dihentikan: ada pesan baru dari pengguna — topik lama tidak dilanjutkan.", "Relay stopped: a new message came from you — the old topic is not continued.", "Relay dihentikan: ada pesan baru dari pengguna — topik lama tidak dilanjutkan."),
+    ("Relay selesai ({}) — penutup tidak bisa dijalankan.", "Relay finished ({}) — the closer could not run.", "Relay selesai ({}) — penutup tidak bisa dijalankan."),
+    (" Belum sempat bicara: {}.", " Did not get to speak: {}.", " Belum sempat bicara: {}."),
+    ("Mode grup berubah saat relay berjalan — ronde ini selesai dengan mode lama, ronde berikutnya pakai mode baru.", "The group mode changed while the relay was running — this round finishes in the old mode, the next round uses the new mode.", "Mode grup berubah saat relay berjalan — ronde ini selesai dengan mode lama, ronde berikutnya pakai mode baru."),
+    ("Pembuka relay gagal dan ronde cadangan tidak bisa dijalankan — tidak ada anggota yang bisa menjawab. Coba kirim ulang.", "The relay opener failed and the backup round could not run — no member can answer. Try sending again.", "Pembuka relay gagal dan ronde cadangan tidak bisa dijalankan — tidak ada anggota yang bisa menjawab. Coba kirim ulang."),
+    ("Relay berhenti: moderator gagal dan tidak ada anggota pengganti — penutup tidak bisa dijalankan.", "Relay stopped: the moderator failed and there is no replacement member — the closer could not run.", "Relay berhenti: moderator gagal dan tidak ada anggota pengganti — penutup tidak bisa dijalankan."),
+    ("Relay berhenti: {} gagal menjawab dan tidak ada penutup yang bisa dijalankan.", "Relay stopped: {} failed to answer and no closer could run.", "Relay berhenti: {} gagal menjawab dan tidak ada penutup yang bisa dijalankan."),
+    // Stack v0.5.60 (tahap 3): backend errors that reach the phone,
+    // swept into the table. Key = English source text.
+    ("Unsupported app language", "Unsupported app language", "Bahasa aplikasi tidak didukung"),
+    ("Invalid file name", "Invalid file name", "Nama file tidak valid"),
+    ("Cannot upload an empty file (0 bytes)", "Cannot upload an empty file (0 bytes)", "File kosong (0 byte) tidak bisa diupload"),
+    ("Invalid upload id", "Invalid upload id", "ID upload tidak valid"),
+    ("Upload not found", "Upload not found", "Upload tidak ditemukan"),
+    ("Upload would exceed the declared file size", "Upload would exceed the declared file size", "Upload bakal melebihi ukuran file yang dideklarasikan"),
+    ("Upload meta is corrupt", "Upload meta is corrupt", "Meta upload rusak"),
+    ("File size must be between 1 byte and 50 MB (got {} bytes)", "File size must be between 1 byte and 50 MB (got {} bytes)", "Ukuran file harus antara 1 byte dan 50 MB (dapat {} byte)"),
+    ("Chunk out of order: got seq {}, expected {}", "Chunk out of order: got seq {}, expected {}", "Chunk tidak urut: dapat seq {}, harusnya {}"),
+    ("Upload '{}' is incomplete ({} of {} bytes)", "Upload '{}' is incomplete ({} of {} bytes)", "Upload '{}' belum lengkap ({} dari {} byte)"),
+    ("Failed to create staging dir: {}", "Failed to create staging dir: {}", "Gagal bikin folder staging: {}"),
+    ("Failed to serialize upload meta: {}", "Failed to serialize upload meta: {}", "Gagal serialize meta upload: {}"),
+    ("Failed to write upload meta: {}", "Failed to write upload meta: {}", "Gagal nulis meta upload: {}"),
+    ("Failed to create staged file: {}", "Failed to create staged file: {}", "Gagal bikin file staging: {}"),
+    ("Invalid chunk base64: {}", "Invalid chunk base64: {}", "Base64 chunk tidak valid: {}"),
+    ("Failed to open staged file: {}", "Failed to open staged file: {}", "Gagal buka file staging: {}"),
+    ("Failed to append chunk: {}", "Failed to append chunk: {}", "Gagal nambah chunk: {}"),
+    ("Failed to update upload meta: {}", "Failed to update upload meta: {}", "Gagal update meta upload: {}"),
+    ("Failed to remove staged upload: {}", "Failed to remove staged upload: {}", "Gagal hapus upload staging: {}"),
+    ("gofile client: {}", "gofile client: {}", "client gofile: {}"),
+    ("gofile read: {}", "gofile read: {}", "baca gofile: {}"),
+    ("gofile JSON: {}", "gofile JSON: {}", "JSON gofile: {}"),
+    ("gofile HTTP {} for {}", "gofile HTTP {} for {}", "gofile HTTP {} buat {}"),
+    ("gofile ok but no downloadPage for {}", "gofile ok but no downloadPage for {}", "gofile ok tapi tidak ada downloadPage buat {}"),
+    ("gofile status {} for {}", "gofile status {} for {}", "status gofile {} buat {}"),
+    ("This action is only available from the account manager page", "This action is only available from the account manager page", "Aksi ini cuma bisa dari halaman account manager"),
+    ("Only the account manager can change the app language", "Only the account manager can change the app language", "Cuma account manager yang bisa ganti bahasa aplikasi"),
+    ("Invalid media file name", "Invalid media file name", "Nama file media tidak valid"),
+    ("Media file not found in cache", "Media file not found in cache", "File media tidak ditemukan di cache"),
+    ("pb: truncated varint", "pb: truncated varint", "pb: varint terpotong"),
+    ("pb: varint overflow", "pb: varint overflow", "pb: varint overflow"),
+    ("pb: field 0", "pb: field 0", "pb: field 0"),
+    ("pb: truncated bytes", "pb: truncated bytes", "pb: byte terpotong"),
+    ("pb: unsupported wire {}", "pb: unsupported wire {}", "pb: wire {} tidak didukung"),
+    ("Noise encryption frame failed: {}", "Noise encryption frame failed: {}", "Frame enkripsi Noise gagal: {}"),
+    ("Muse Noise decryption failed: {}", "Muse Noise decryption failed: {}", "Dekripsi Noise Muse gagal: {}"),
+    ("Muse Noise send timed out (connection closed)", "Muse Noise send timed out (connection closed)", "Kirim Noise Muse timeout (koneksi tertutup)"),
+    ("Muse Noise request {} timed out", "Muse Noise request {} timed out", "Request Noise Muse {} timeout"),
+    ("Muse Noise {} reset ({}): {}", "Muse Noise {} reset ({}): {}", "Noise Muse {} reset ({}): {}"),
+    ("Muse Noise request {} over long-retry cap", "Muse Noise request {} over long-retry cap", "Request Noise Muse {} lewat batas retry panjang"),
+    ("GET /approvals HTTP {}", "GET /approvals HTTP {}", "GET /approvals HTTP {}"),
+    ("Failed to decode attachment '{}': {}", "Failed to decode attachment '{}': {}", "Gagal decode lampiran '{}': {}"),
+    ("staged upload semaphore closed: {}", "staged upload semaphore closed: {}", "semaphore upload staging tertutup: {}"),
+    ("Failed to read staged file '{}': {}", "Failed to read staged file '{}': {}", "Gagal baca file staging '{}': {}"),
+    ("Failed to open staged file '{}': {}", "Failed to open staged file '{}': {}", "Gagal buka file staging '{}': {}"),
+    ("staged file '{}' is incomplete on disk ({} of {} bytes)", "staged file '{}' is incomplete on disk ({} of {} bytes)", "file staging '{}' belum lengkap di disk ({} dari {} byte)"),
+    ("Failed to build Muse HTTP client: {}", "Failed to build Muse HTTP client: {}", "Gagal bikin client HTTP Muse: {}"),
+    ("Could not create a Muse side chat: {}", "Could not create a Muse side chat: {}", "Tidak bisa bikin side chat Muse: {}"),
+    ("Missing Muse side-chat session id", "Missing Muse side-chat session id", "ID sesi side chat Muse tidak ada"),
+    ("Muse side chat needs approval", "Muse side chat needs approval", "Side chat Muse butuh approval"),
+    ("No messages found in the side chat history yet", "No messages found in the side chat history yet", "Belum ada pesan di riwayat side chat"),
+    ("No reply to this message found in the side chat yet", "No reply to this message found in the side chat yet", "Belum ada balasan buat pesan ini di side chat"),
+    ("Invalid Muse approval ID format", "Invalid Muse approval ID format", "Format ID approval Muse tidak valid"),
+    ("chat.history returned HTTP {}", "chat.history returned HTTP {}", "chat.history balas HTTP {}"),
+    ("Invalid external member ID format", "Invalid external member ID format", "Format ID anggota eksternal tidak valid"),
+    ("Member name cannot be empty", "Member name cannot be empty", "Nama anggota tidak boleh kosong"),
+    ("API base URL cannot be empty", "API base URL cannot be empty", "Base URL API tidak boleh kosong"),
+    ("Invalid API base URL format", "Invalid API base URL format", "Format base URL API tidak valid"),
+    ("API base URL must use https:// or local http://localhost", "API base URL must use https:// or local http://localhost", "Base URL API harus pakai https:// atau http://localhost lokal"),
+    ("API base URL is missing a valid hostname", "API base URL is missing a valid hostname", "Base URL API tidak punya hostname yang valid"),
+    ("Please enter a model name", "Please enter a model name", "Isi nama model dulu ya"),
+    ("CLI command cannot be empty (e.g. claude or codex)", "CLI command cannot be empty (e.g. claude or codex)", "Perintah CLI tidak boleh kosong (mis. claude atau codex)"),
+    ("CLI command contains invalid control characters", "CLI command contains invalid control characters", "Perintah CLI mengandung karakter kontrol yang tidak valid"),
+    ("CLI command cannot exceed 260 characters", "CLI command cannot exceed 260 characters", "Perintah CLI tidak boleh lebih dari 260 karakter"),
+    ("Failed to start local CLI '{}': {}", "Failed to start local CLI '{}': {}", "Gagal jalanin CLI lokal '{}': {}"),
+    ("Local CLI timed out (120 seconds)", "Local CLI timed out (120 seconds)", "CLI lokal timeout (120 detik)"),
+    ("Local CLI exited with code {} and returned no content", "Local CLI exited with code {} and returned no content", "CLI lokal keluar dengan kode {} dan tidak mengembalikan isi"),
+    ("CLI error ({}): {}", "CLI error ({}): {}", "Error CLI ({}): {}"),
+    ("The local CLI produced no valid output", "The local CLI produced no valid output", "CLI lokal tidak menghasilkan output yang valid"),
+    ("Failed waiting for the CLI process to exit: {}", "Failed waiting for the CLI process to exit: {}", "Gagal nunggu proses CLI selesai: {}"),
+    ("accounts.json root is not an object", "accounts.json root is not an object", "root accounts.json bukan object"),
+    ("accounts.json is damaged (invalid JSON)", "accounts.json is damaged (invalid JSON)", "accounts.json rusak (JSON tidak valid)"),
+    ("read-back failed: {}", "read-back failed: {}", "baca ulang gagal: {}"),
+    ("read-back len {} != input len {}", "read-back len {} != input len {}", "panjang baca ulang {} != panjang input {}"),
+    ("read-back sha256 {} != input sha256 {}", "read-back sha256 {} != input sha256 {}", "sha256 baca ulang {} != sha256 input {}"),
+    ("Failed to create the config directory: {}", "Failed to create the config directory: {}", "Gagal bikin folder config: {}"),
+    ("Failed to serialize the config: {}", "Failed to serialize the config: {}", "Gagal serialize config: {}"),
+    ("Failed to create the temporary config file: {}", "Failed to create the temporary config file: {}", "Gagal bikin file config sementara: {}"),
+    ("Failed to write the temporary config file: {}", "Failed to write the temporary config file: {}", "Gagal nulis file config sementara: {}"),
+    ("Failed to sync the temporary config file: {}", "Failed to sync the temporary config file: {}", "Gagal sync file config sementara: {}"),
+    ("Failed to write the migrated legacy Muse config: {}", "Failed to write the migrated legacy Muse config: {}", "Gagal nulis config Muse lama hasil migrasi: {}"),
+    ("Penutup Ngobrol", "Discussion closer", "Penutup Ngobrol"),
+    ("Account UUID ownership conflict detected. Stayed on the manager page for review.", "Account UUID ownership conflict detected. Stayed on the manager page for review.", "Konflik kepemilikan UUID akun terdeteksi. Tetap di halaman manager buat ditinjau."),
+    ("Failed to read accounts.json. Returned to the manager page: {}", "Failed to read accounts.json. Returned to the manager page: {}", "Gagal baca accounts.json. Balik ke halaman manager: {}"),
+    ("Failed to parse accounts.json ({}). Returned to the manager page.", "Failed to parse accounts.json ({}). Returned to the manager page.", "Gagal parse accounts.json ({}). Balik ke halaman manager."),
+    // Stack v0.5.60 (tahap 3 lanjutan): Muse/Hark/storage HP paths.
+    ("Protocol connected", "Protocol connected", "Protokol terhubung"),
+    ("gofile HTTP {}", "gofile HTTP {}", "gofile HTTP {}"),
+    ("gofile transport: {}", "gofile transport: {}", "transport gofile: {}"),
+    ("The previous generation didn't finish before the app closed", "The previous generation didn't finish before the app closed", "Generasi sebelumnya belum selesai sebelum app ditutup"),
+    ("The previous auth request was incomplete", "The previous auth request was incomplete", "Permintaan auth sebelumnya belum lengkap"),
+    ("invalid legacy configuration — check Configure", "invalid legacy configuration — check Configure", "konfigurasi lama tidak valid — cek Configure"),
+    ("Failed to atomically replace accounts.json: {}", "Failed to atomically replace accounts.json: {}", "Gagal mengganti accounts.json secara atomik: {}"),
+    ("Could not open the file: {}", "Could not open the file: {}", "File tidak bisa dibuka: {}"),
+    ("Muse login expired", "Muse login expired", "Sesi login Muse kedaluwarsa"),
+    ("Muse session is not signed in", "Muse session is not signed in", "Sesi Muse belum login"),
+    ("Muse cookie header empty (transient); session state kept", "Muse cookie header empty (transient); session state kept", "Header cookie Muse kosong (sementara); status sesi dipertahankan"),
+    ("Failed to initialize the Muse protocol client", "Failed to initialize the Muse protocol client", "Gagal menyiapkan client protokol Muse"),
+    ("Muse auth request failed: {}", "Muse auth request failed: {}", "Request auth Muse gagal: {}"),
+    ("Muse lease-vm failed: {}", "Muse lease-vm failed: {}", "Lease VM Muse gagal: {}"),
+    ("Muse VM not assigned yet. Falling back to WebView.", "Muse VM not assigned yet. Falling back to WebView.", "VM Muse belum dialokasikan. Balik ke WebView."),
+    ("Failed to get the Muse token: {}", "Failed to get the Muse token: {}", "Gagal ambil token Muse: {}"),
+    ("Invalid Muse token JSON", "Invalid Muse token JSON", "JSON token Muse tidak valid"),
+    ("Muse is missing the gateway auth_token", "Muse is missing the gateway auth_token", "Muse tidak punya auth_token gateway"),
+    ("Confidential VM (CVM) needs web proof. Falling back to WebView automatically.", "Confidential VM (CVM) needs web proof. Falling back to WebView automatically.", "VM rahasia (CVM) butuh bukti web. Otomatis balik ke WebView."),
+    ("Muse Noise connection closed", "Muse Noise connection closed", "Koneksi Noise Muse tertutup"),
+    ("Muse is requesting authorization", "Muse is requesting authorization", "Muse lagi minta otorisasi"),
+    ("Muse gateway URL is missing a hostname", "Muse gateway URL is missing a hostname", "URL gateway Muse tidak punya hostname"),
+    ("Failed to establish the Muse Noise proxy tunnel: {}", "Failed to establish the Muse Noise proxy tunnel: {}", "Gagal bikin tunnel proxy Noise Muse: {}"),
+    ("Muse Noise WS connection failed: {}", "Muse Noise WS connection failed: {}", "Koneksi WS Noise Muse gagal: {}"),
+    ("Muse Noise WS connection timed out", "Muse Noise WS connection timed out", "Koneksi WS Noise Muse timeout"),
+    ("Muse Noise WS connection failed", "Muse Noise WS connection failed", "Koneksi WS Noise Muse gagal"),
+    ("Noise key generation failed: {}", "Noise key generation failed: {}", "Bikin kunci Noise gagal: {}"),
+    ("Noise initialization failed: {}", "Noise initialization failed: {}", "Inisialisasi Noise gagal: {}"),
+    ("Noise Msg1 failed: {}", "Noise Msg1 failed: {}", "Msg1 Noise gagal: {}"),
+    ("Failed to send Muse Noise Msg1", "Failed to send Muse Noise Msg1", "Gagal kirim Msg1 Noise Muse"),
+    ("Muse Noise Msg1 send timed out (connection closed)", "Muse Noise Msg1 send timed out (connection closed)", "Kirim Msg1 Noise Muse timeout (koneksi tertutup)"),
+    ("Failed to read Muse Noise Msg2", "Failed to read Muse Noise Msg2", "Gagal baca Msg2 Noise Muse"),
+    ("Noise Msg2 decryption failed: {}", "Noise Msg2 decryption failed: {}", "Dekripsi Msg2 Noise gagal: {}"),
+    ("The Muse CVM confidential instance needs the web flow", "The Muse CVM confidential instance needs the web flow", "Instance rahasia CVM Muse butuh alur web"),
+    ("Noise Msg3 failed: {}", "Noise Msg3 failed: {}", "Msg3 Noise gagal: {}"),
+    ("Failed to send Muse Noise Msg3", "Failed to send Muse Noise Msg3", "Gagal kirim Msg3 Noise Muse"),
+    ("Muse Noise Msg3 send timed out (connection closed)", "Muse Noise Msg3 send timed out (connection closed)", "Kirim Msg3 Noise Muse timeout (koneksi tertutup)"),
+    ("Failed to switch the Noise transport state: {}", "Failed to switch the Noise transport state: {}", "Gagal ganti status transport Noise: {}"),
+    ("Muse Noise hasn't received a complete reply yet. Falling back to WebView.", "Muse Noise hasn't received a complete reply yet. Falling back to WebView.", "Noise Muse belum menerima balasan lengkap. Balik ke WebView."),
+    ("session.start returned HTTP {} with no session id in the response", "session.start returned HTTP {} with no session id in the response", "session.start balas HTTP {} tanpa ID sesi di responsnya"),
+    ("session.start returned HTTP {}: {}", "session.start returned HTTP {}: {}", "session.start balas HTTP {}: {}"),
+    ("HTTP 429 (rate limit)", "HTTP 429 (rate limit)", "HTTP 429 (kena rate limit)"),
+    ("Muse Noise request {} file write failed: {}", "Muse Noise request {} file write failed: {}", "Request Noise Muse {} gagal nulis file: {}"),
+    ("Failed to send Muse chat.subscribe: {}", "Failed to send Muse chat.subscribe: {}", "Gagal kirim chat.subscribe Muse: {}"),
+    ("Failed to send Muse chat.stream: {}", "Failed to send Muse chat.stream: {}", "Gagal kirim chat.stream Muse: {}"),
+    ("Failed to submit the Muse approval: {}", "Failed to submit the Muse approval: {}", "Gagal kirim approval Muse: {}"),
+    ("Muse approval is missing approval_id", "Muse approval is missing approval_id", "Approval Muse tidak punya approval_id"),
+    ("Hark login expired", "Hark login expired", "Sesi login Hark kedaluwarsa"),
+    ("Invalid Hark session", "Invalid Hark session", "Sesi Hark tidak valid"),
+    ("Missing Hark login cookies", "Missing Hark login cookies", "Cookie login Hark tidak ada"),
+    ("Failed to initialize the protocol client", "Failed to initialize the protocol client", "Gagal menyiapkan client protokol"),
+    ("Hark is not signed in", "Hark is not signed in", "Hark belum login"),
+    ("Hark session check request failed: {}", "Hark session check request failed: {}", "Request cek sesi Hark gagal: {}"),
+    ("Failed to read the Hark session response", "Failed to read the Hark session response", "Gagal baca respons sesi Hark"),
+    ("Failed to request the Hark session: {}", "Failed to request the Hark session: {}", "Gagal minta sesi Hark: {}"),
+
+    ("Failed to request the Hark upload signature: {}", "Failed to request the Hark upload signature: {}", "Gagal minta signature upload Hark: {}"),
+    ("Failed to submit the Hark approval: {}", "Failed to submit the Hark approval: {}", "Gagal kirim approval Hark: {}"),
+
+    ("Muse token request failed (HTTP {}), try again later", "Muse token request failed (HTTP {}), try again later", "Request token Muse gagal (HTTP {}), coba lagi nanti"),
+    ("HTTP {} (session ended)", "HTTP {} (session ended)", "HTTP {} (sesi berakhir)"),
+    ("connection failed", "connection failed", "koneksi gagal"),
+
 ];
+
+#[cfg(test)]
+mod tests {
+  use super::{set_lang, tr, TABLE};
+
+  fn has_cjk(s: &str) -> bool {
+    s.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c))
+  }
+
+  /// Stack v0.5.60 language guard: no Chinese may ever reach the UI
+  /// through the EN/ID columns, placeholders must line up across
+  /// columns, and keys must stay unique (first match wins in tr()).
+  #[test]
+  fn table_has_no_chinese_display_text_and_placeholders_match() {
+    let mut seen = std::collections::HashSet::new();
+    for (key, en, id) in TABLE {
+      assert!(!has_cjk(en), "EN column contains Chinese: {key} -> {en}");
+      assert!(!has_cjk(id), "ID column contains Chinese: {key} -> {id}");
+      assert!(!en.is_empty() && !id.is_empty(), "empty column for {key}");
+      assert_eq!(
+        key.matches('{').count(),
+        en.matches('{').count(),
+        "EN placeholder count differs for {key}"
+      );
+      assert_eq!(
+        key.matches('{').count(),
+        id.matches('{').count(),
+        "ID placeholder count differs for {key}"
+      );
+      assert!(seen.insert(*key), "duplicate table key: {key}");
+    }
+  }
+
+  #[test]
+  fn zh_language_falls_back_to_english_never_chinese() {
+    set_lang("zh-CN");
+    assert_eq!(tr("未找到对应的账号"), "Account not found");
+    set_lang("id");
+    assert_eq!(tr("未找到对应的账号"), "Akun tidak ditemukan");
+    assert_eq!(tr("我"), "Saya");
+    set_lang("en");
+    assert_eq!(tr("我"), "Me");
+  }
+}

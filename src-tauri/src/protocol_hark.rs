@@ -57,10 +57,10 @@ pub async fn check_session(
   cookie_header: &str,
 ) -> ProtocolOutcome<bool> {
   if cookie_header.trim().is_empty() {
-    return ProtocolOutcome::NeedsAuth("Missing Hark login cookies".to_string());
+    return ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Missing Hark login cookies"));
   }
   let Ok(client) = build_protocol_http_client(proxy_url, 15) else {
-    return ProtocolOutcome::FallbackWebView("Failed to initialize the protocol client".to_string());
+    return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Failed to initialize the protocol client"));
   };
   let resp = match client
     .get(format!("{HARK_API_BASE}/auth/get-session"))
@@ -69,24 +69,24 @@ pub async fn check_session(
     .await
   {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Hark session check request failed: {e}")),
+    Err(e) => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Hark session check request failed: {}", &[&e.to_string()])),
   };
   if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
-    return ProtocolOutcome::NeedsAuth("Hark login expired".to_string());
+    return ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Hark login expired"));
   }
   let Ok(text) = resp.text().await else {
-    return ProtocolOutcome::FallbackWebView("Failed to read the Hark session response".to_string());
+    return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Failed to read the Hark session response"));
   };
   let trimmed = text.trim();
   if trimmed == "null" || trimmed.is_empty() {
-    return ProtocolOutcome::NeedsAuth("Hark is not signed in".to_string());
+    return ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Hark is not signed in"));
   }
   if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
     if v.get("user").is_some() || v.get("session").is_some() {
       return ProtocolOutcome::Ok(true);
     }
   }
-  ProtocolOutcome::NeedsAuth("Invalid Hark session".to_string())
+  ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Invalid Hark session"))
 }
 
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -333,10 +333,10 @@ pub async fn fetch_account_status(
   cookie_header: &str,
 ) -> ProtocolOutcome<HarkAccountStatus> {
   if cookie_header.trim().is_empty() {
-    return ProtocolOutcome::NeedsAuth("Missing Hark login cookies".to_string());
+    return ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Missing Hark login cookies"));
   }
   let Ok(client) = build_protocol_http_client(proxy_url, 15) else {
-    return ProtocolOutcome::FallbackWebView("Failed to initialize the protocol client".to_string());
+    return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Failed to initialize the protocol client"));
   };
   let sess_resp = match client
     .get(format!("{HARK_API_BASE}/auth/get-session"))
@@ -345,21 +345,21 @@ pub async fn fetch_account_status(
     .await
   {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Failed to request the Hark session: {e}")),
+    Err(e) => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Failed to request the Hark session: {}", &[&e.to_string()])),
   };
   if sess_resp.status().as_u16() == 401 || sess_resp.status().as_u16() == 403 {
-    return ProtocolOutcome::NeedsAuth("Hark login expired".to_string());
+    return ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Hark login expired"));
   }
   let sess_text = sess_resp.text().await.unwrap_or_default();
   let trimmed = sess_text.trim();
   if trimmed == "null" || trimmed.is_empty() {
-    return ProtocolOutcome::NeedsAuth("Hark is not signed in".to_string());
+    return ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Hark is not signed in"));
   }
   let Ok(sess_val) = serde_json::from_str::<Value>(trimmed) else {
-    return ProtocolOutcome::NeedsAuth("Invalid Hark session".to_string());
+    return ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Invalid Hark session"));
   };
   if sess_val.get("user").is_none() && sess_val.get("session").is_none() {
-    return ProtocolOutcome::NeedsAuth("Invalid Hark session".to_string());
+    return ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Invalid Hark session"));
   }
   let mut email = sess_val
     .get("user")
@@ -384,7 +384,7 @@ pub async fn fetch_account_status(
   {
     let code = bill_resp.status().as_u16();
     if code == 401 || code == 403 {
-      return ProtocolOutcome::NeedsAuth("Hark login expired".to_string());
+      return ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Hark login expired"));
     }
     if bill_resp.status().is_success() {
       if let Ok(bill_val) = bill_resp.json::<Value>().await {
@@ -928,7 +928,7 @@ async fn fetch_main_hark_conversation(
     Err(e) => return ProtocolOutcome::FallbackWebView(format!("Failed to get the Hark main session: {e}")),
   };
   if main_resp.status().as_u16() == 401 || main_resp.status().as_u16() == 403 {
-    return ProtocolOutcome::NeedsAuth("Hark login expired".to_string());
+    return ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Hark login expired"));
   }
   if !main_resp.status().is_success() {
     return ProtocolOutcome::FallbackWebView(format!(
@@ -978,7 +978,7 @@ async fn upload_hark_attachments(
       }))
       .send()
       .await
-      .map_err(|e| format!("Failed to request the Hark upload signature: {e}"))?;
+      .map_err(|e| crate::ui_strings::tr_fmt("Failed to request the Hark upload signature: {}", &[&e.to_string()]))?;
     let p_status = presign_resp.status().as_u16();
     if p_status == 401 || p_status == 403 {
       return Err("NEEDS_AUTH:Hark login expired".to_string());
@@ -1098,7 +1098,7 @@ async fn upload_hark_staged_attachments(
       }))
       .send()
       .await
-      .map_err(|e| format!("Failed to request the Hark upload signature: {e}"))?;
+      .map_err(|e| crate::ui_strings::tr_fmt("Failed to request the Hark upload signature: {}", &[&e.to_string()]))?;
     let p_status = presign_resp.status().as_u16();
     if p_status == 401 || p_status == 403 {
       return Err("NEEDS_AUTH:Hark login expired".to_string());
@@ -1354,7 +1354,7 @@ pub async fn send_and_poll_reply(
   staging_dir: &std::path::Path,
 ) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
-    return ProtocolOutcome::NeedsAuth("Missing Hark login cookies".to_string());
+    return ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Missing Hark login cookies"));
   }
   let client = match build_protocol_http_client(proxy_url, 60) {
     Ok(c) => c,
@@ -1484,7 +1484,7 @@ pub async fn send_and_poll_reply(
     };
     let status = send_resp.status().as_u16();
     if status == 401 || status == 403 {
-      return ProtocolOutcome::NeedsAuth("Hark login expired".to_string());
+      return ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Hark login expired"));
     }
     if send_resp.status().is_success() {
       send_ok = true;
@@ -1535,7 +1535,7 @@ pub async fn resolve_approval_and_resume(
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
-    return ProtocolOutcome::NeedsAuth("Missing Hark login cookies".to_string());
+    return ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Missing Hark login cookies"));
   }
   let cid = conversation_id.trim();
   if cid.is_empty() {
@@ -1672,11 +1672,11 @@ pub async fn resolve_approval_and_resume(
     .await
   {
     Ok(r) => r,
-    Err(e) => return ProtocolOutcome::FallbackWebView(format!("Failed to submit the Hark approval: {e}")),
+    Err(e) => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Failed to submit the Hark approval: {}", &[&e.to_string()])),
   };
   let status = resp.status().as_u16();
   if status == 401 || status == 403 {
-    return ProtocolOutcome::NeedsAuth("Hark login expired".to_string());
+    return ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Hark login expired"));
   }
   if !resp.status().is_success() {
     let snip: String = resp.text().await.unwrap_or_default().chars().take(160).collect();

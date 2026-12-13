@@ -10834,7 +10834,6 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <label class="setting-row" for="modal-language-select">
             <span class="setting-label">${tHtml("界面语言")}</span>
             <select id="modal-language-select" class="modal-input setting-select">
-              <option value="zh-CN" lang="zh-CN" ${getLanguage() === "zh-CN" ? "selected" : ""}>简体中文</option>
               <option value="en" lang="en" ${getLanguage() === "en" ? "selected" : ""}>English</option>
               <option value="id" lang="id" ${getLanguage() === "id" ? "selected" : ""}>Bahasa Indonesia</option>
             </select>
@@ -11398,7 +11397,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       `;
     } else if (kModal.tab === "skills") {
       const presetsHtml = GROUP_SKILL_PRESETS.map((p, idx) => {
-        const added = kModal.skillsDraft.some((s) => s.name === p.name);
+        const added = kModal.skillsDraft.some((s) => s.name === p.name || s.name === t(p.name));
         return `<button class="skill-preset-chip" data-add-skill-preset="${idx}" type="button" title="${escapeHtml(t(p.description))}" ${saving || added ? "disabled" : ""}>${added ? "✓" : "+"} ${escapeHtml(t(p.name))}</button>`;
       }).join("");
 
@@ -16203,6 +16202,8 @@ function localizeGroupError(err: string): string {
     lower.includes("muse token") ||
     lower.includes("auth_token") ||
     lower.includes("missing muse login") ||
+    lower.includes("token muse") ||
+    lower.includes("sesi login muse kedaluwarsa") ||
     lower.includes("needsauth") ||
     lower.includes("needs_auth") ||
     lower.includes("登录已失效") ||
@@ -16308,6 +16309,8 @@ function isTokenLikeGroupError(err: string): boolean {
     lower.includes("muse token") ||
     lower.includes("auth_token") ||
     lower.includes("missing muse login") ||
+    lower.includes("token muse") ||
+    lower.includes("sesi login muse kedaluwarsa") ||
     lower.includes("needsauth") ||
     lower.includes("needs_auth") ||
     lower.includes("登录已失效") ||
@@ -16619,6 +16622,21 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   const REVIEW_STAGE_LABELS = ["交叉评审", "Review silang", "Cross-review"];
   const FINAL_STAGE_LABELS = ["综合定稿", "Draf final", "Final draft"];
   const SUMMARY_STAGE_LABELS = ["总结", "Ringkasan", "Summary"];
+  // Stack v0.5.60: stage labels are stored in the language active when
+  // the round ran; translate at display time only (internal matching
+  // above keeps using the stored value).
+  const localizeStageLabel = (label: string): string => {
+    const m = label.match(/^(?:Ngobrol|Discussion) (\d+)\/(\d+)$/);
+    if (m) return t("Discussion {0}/{1}", m[1], m[2]);
+    const known: Record<string, string> = {
+      "方案初稿": "Draft",
+      "交叉评审": "Cross-review",
+      "综合定稿": "Final draft",
+      "总结": "Summary",
+      "Penutup Ngobrol": "Discussion closer",
+    };
+    return t(known[label] ?? label);
+  };
   const msgsHtml =
     activeGroup.messages.length === 0
       ? isMobilePlatform(state.platform)
@@ -16741,7 +16759,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                   <button class="group-stage-collapsed-row" data-expand-review-msg="${escapeHtml(msg.id)}" type="button">
                     ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind, meta?.ext?.avatar)}
                     <span class="group-msg-name">${escapeHtml(senderDisplayName)}</span>
-                    <span class="group-stage-pill">${escapeHtml(msg.stageLabel ?? "")}</span>
+                    <span class="group-stage-pill">${escapeHtml(localizeStageLabel(msg.stageLabel ?? ""))}</span>
                     <span class="group-stage-collapsed-preview">${escapeHtml(msg.content.trim().slice(0, 60))}</span>
                     <span class="group-stage-collapsed-hint">${tHtml("点击展开")}</span>
                   </button>
@@ -16773,7 +16791,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                           ? `<span class="group-status-pill err">${tHtml("发送受阻")}</span>`
                           : "";
             const stagePill = msg.stageLabel
-              ? `<span class="group-stage-pill">${escapeHtml(msg.stageLabel)}</span>`
+              ? `<span class="group-stage-pill">${escapeHtml(localizeStageLabel(msg.stageLabel))}</span>`
               : "";
 
             // Stack v0.5.36 (R17): video grouping (c) — the source video
@@ -21750,10 +21768,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector<HTMLSelectElement>("#modal-language-select")?.addEventListener("change", (event) => {
     const value = (event.currentTarget as HTMLSelectElement).value;
-    if (value !== "zh-CN" && value !== "en" && value !== "id") return;
+    if (value !== "en" && value !== "id") return;
     setLanguage(value);
-    void syncNativeLanguage();
     rerenderPreservingScroll();
+    // Stack v0.5.60: after the backend re-translates untouched built-in
+    // templates, pull a fresh snapshot so they show in the new language
+    // without an app restart.
+    void syncNativeLanguage().then(async () => {
+      try {
+        snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+      } catch {
+        // keep the current snapshot — language already applied locally
+      }
+      rerenderPreservingScroll();
+      document.querySelector<HTMLSelectElement>("#modal-language-select")?.focus({ preventScroll: true });
+    });
     document.querySelector<HTMLSelectElement>("#modal-language-select")?.focus({ preventScroll: true });
   });
 
@@ -25238,7 +25267,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const idx = Number(btn.dataset.addSkillPreset ?? "-1");
       const preset = GROUP_SKILL_PRESETS[idx];
       if (!preset) return;
-      if (modal.skillsDraft.some((s) => s.name === preset.name)) return;
+      if (modal.skillsDraft.some((s) => s.name === preset.name || s.name === t(preset.name))) return;
       if (modal.skillsDraft.length >= 30) {
         modal.error = t("单个群聊最多支持 30 个共享技能");
         render();
@@ -25246,9 +25275,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       modal.skillsDraft.push({
         id: `skill_${Date.now()}_${idx}`,
-        name: preset.name,
-        description: preset.description,
-        content: preset.content,
+        name: t(preset.name),
+        description: t(preset.description),
+        content: t(preset.content),
         enabled: true,
       });
       modal.error = undefined;
