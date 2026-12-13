@@ -15613,3 +15613,51 @@ button.direct-msg-quote {
   width: 20px;
   height: 20px;
 }
+
+/* ===== Stack v0.5.69: API/CLI shell colors truly match chat bg =====
+   Root cause v0.5.68: .mobile-shell .inline-modal.direct-fullscreen-
+   overlay .cue-direct-modal (stage-bg navy) and :root[data-theme=dark]
+   .ghost-icon-btn (#1c2436) out-specified the pill rules, so the API
+   shell stayed navy and the back button stayed navy. Scoped to the
+   direct fullscreen overlay only; group/Muse direct untouched.
+   Like the group chat: the chosen chat background fills the whole
+   API shell including behind the pills; pills keep the group pill
+   color. */
+.wx-mobile .inline-modal.direct-fullscreen-overlay,
+.wx-mobile .inline-modal.direct-fullscreen-overlay .cue-direct-modal {
+  background: var(--chat-bg-layer, var(--wx-mob-bg));
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+}
+.wx-mobile .inline-modal.direct-fullscreen-overlay .cue-direct-modal .mobile-chat-back-btn,
+.wx-mobile .inline-modal.direct-fullscreen-overlay .cue-direct-modal .wx-mob-hdr-ops .wx-hdr-btn {
+  width: 40px;
+  height: 40px;
+  flex: 0 0 40px;
+  border: none;
+  border-radius: 50%;
+  padding: 0;
+  background: var(--wx-mob-accent-soft);
+  color: var(--wx-mob-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: none;
+  font-size: 20px;
+}
+
+/* Stack v0.5.69: About Stack full screen — fills the phone screen,
+   content scrolls, footer buttons stay pinned at the bottom. */
+.wx-mobile .about-modal-card {
+  width: 100%; max-width: none; height: 100dvh; max-height: none;
+  border-radius: 0; display: flex; flex-direction: column;
+  padding: calc(max(env(safe-area-inset-top, 0px), 32px) + 10px) 18px calc(env(safe-area-inset-bottom, 0px) + 14px);
+  overflow: hidden;
+}
+.wx-mobile .about-scroll {
+  flex: 1; min-height: 0; overflow-y: auto;
+  overscroll-behavior: contain; display: flex; flex-direction: column; gap: 10px;
+}
+.wx-mobile .about-footer { flex-shrink: 0; padding-top: 12px; }
+.wx-mobile .inline-modal:has(> .about-modal-card) { inset: 0; padding: 0; overflow: hidden; }

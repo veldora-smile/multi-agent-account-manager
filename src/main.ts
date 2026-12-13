@@ -9100,6 +9100,7 @@ function renderUpdateModal(): string {
   return `
     <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
       <div class="modal-card about-modal-card">
+        <div class="about-scroll">
         <div class="modal-title">${tHtml("About Stack")}</div>
         <div class="update-version-row">
           <span class="update-version-pill">Stack · ${tHtml("当前 v{0}", escapeHtml(__STACK_VERSION__))}</span>
@@ -9109,6 +9110,7 @@ function renderUpdateModal(): string {
         ${list(features)}
         <div class="about-section-title">${tHtml("Privacy")}</div>
         ${list(privacy)}
+        </div>
         <div class="modal-footer about-footer">
           <button id="modal-cancel-btn" class="btn" type="button">${tHtml("关闭")}</button>
           <button id="update-community-btn" class="btn" type="button">${tHtml("Telegram community")}</button>

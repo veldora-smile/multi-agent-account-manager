@@ -1,6 +1,6 @@
 [package]
 name = "multi-agent-account-manager"
-version = "0.5.68"
+version = "0.5.69"
 edition = "2021"
 rust-version = "1.85"
 
