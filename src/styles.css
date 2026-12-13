@@ -14918,3 +14918,314 @@ button.direct-msg-quote {
 .ngobrol-stop-btn:active {
   transform: scale(0.97);
 }
+
+/* ===== Stack v0.5.59: Telegram-style floating pill UI =====
+   Header / composer / bottom nav become floating pills (sage kept).
+   Animation rule (user 2026-12-13): transform/opacity ONLY, gated
+   animate-in classes, never screen-transition animations (removed in
+   0.5.48 after double-exposure glitches), never re-render the list. */
+@keyframes maam-pill-rise {
+  from { opacity: 0; transform: translateY(10px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes maam-check-pop {
+  0% { transform: scale(0.6); }
+  60% { transform: scale(1.15); }
+  100% { transform: scale(1); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .wx-mobile .wx-select-bar.animate-in,
+  .wx-mobile .wx-select-check.on,
+  .wx-mobile .wx-archived-header .wx-archived-chev {
+    animation: none;
+    transition: none;
+  }
+}
+
+/* ---- Messages / Contacts / Me header: floating pill ---- */
+.wx-mobile .wx-mob-header {
+  height: auto;
+  min-height: 58px;
+  margin: 10px 14px 6px;
+  padding: 8px 10px 8px 20px;
+  border-radius: 999px;
+  background: var(--wx-mob-surface);
+  box-shadow: var(--wx-mob-shadow-lg);
+}
+.wx-mobile .wx-mob-header .mobile-plus-btn {
+  transition: transform var(--motion-fast) var(--ease-out), background var(--motion-fast) var(--ease-out);
+}
+.wx-mobile .wx-mob-header .mobile-plus-btn:active {
+  transform: scale(0.92);
+}
+
+/* ---- Bottom nav: floating pill, active tab filled ---- */
+.wx-mobile .mobile-bottom-nav {
+  margin: 6px 14px calc(env(safe-area-inset-bottom, 0px) + 10px);
+  padding: 6px;
+  border-radius: 999px;
+  background: var(--wx-mob-surface);
+  box-shadow: var(--wx-mob-shadow-lg);
+}
+.wx-mobile .mobile-nav-item {
+  border-radius: 999px;
+  padding: 6px 0 5px;
+  transition: background var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out);
+}
+.wx-mobile .mobile-nav-item.active {
+  background: var(--wx-mob-accent-soft);
+}
+.wx-mobile .mobile-nav-item .mobile-nav-icon {
+  width: auto;
+  height: 26px;
+  background: transparent;
+}
+.wx-mobile .mobile-nav-item.active .mobile-nav-icon {
+  background: transparent;
+}
+
+/* ---- Chat header (group + direct): floating pill ---- */
+.wx-mobile .wx-mob-chat-header,
+.wx-mobile .wx-mob-group-header {
+  margin: 10px 12px 4px;
+  padding: 8px 10px;
+  border-radius: 999px;
+  background: var(--wx-mob-surface);
+  box-shadow: var(--wx-mob-shadow-lg);
+}
+.wx-mobile .wx-mob-group-header {
+  position: relative;
+}
+.wx-mobile .mobile-chat-back-btn,
+.wx-mobile .wx-mob-group-right .wx-hdr-btn,
+.wx-mobile .wx-mob-hdr-ops .wx-hdr-btn {
+  width: 40px;
+  height: 40px;
+  border-radius: 50%;
+  background: var(--wx-mob-accent-soft);
+  color: var(--wx-mob-accent);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: transform var(--motion-fast) var(--ease-out);
+}
+.wx-mobile .mobile-chat-back-btn:active,
+.wx-mobile .wx-mob-group-right .wx-hdr-btn:active {
+  transform: scale(0.92);
+}
+/* dropdown menu drops below the pill, not clipped by its radius */
+.wx-mobile .wx-mob-header-menu {
+  top: calc(100% + 10px);
+  right: 4px;
+  border-radius: 20px;
+}
+
+/* ---- Composer: floating pill row ---- */
+.wx-mobile .group-composer {
+  background: transparent;
+  padding: 6px 12px calc(env(safe-area-inset-bottom, 0px) + 10px);
+}
+.wx-mobile .group-input-row {
+  align-items: flex-end;
+  gap: 8px;
+  padding: 6px;
+  border-radius: 999px;
+  background: var(--wx-mob-surface);
+  box-shadow: var(--wx-mob-shadow-lg);
+}
+.wx-mobile .group-chat-input {
+  background: transparent;
+  box-shadow: none;
+  padding: 10px 8px;
+}
+.wx-mobile .group-chat-input:focus {
+  box-shadow: none;
+}
+.wx-mobile .group-input-row .direct-attach-btn {
+  width: 42px;
+  height: 42px;
+  background: var(--wx-mob-accent-soft);
+  color: var(--wx-mob-accent);
+  box-shadow: none;
+  transition: transform var(--motion-fast) var(--ease-out);
+}
+.wx-mobile .group-input-row .direct-attach-btn:active {
+  transform: scale(0.92);
+}
+.wx-mobile .group-send-btn {
+  width: 46px;
+  height: 46px;
+  min-width: 46px;
+  padding: 0;
+  border-radius: 50%;
+  transition: transform var(--motion-fast) var(--ease-out);
+}
+.wx-mobile .group-send-btn:active {
+  transform: scale(0.92);
+}
+
+/* ---- Discussion progress: pill ---- */
+.wx-mobile .ngobrol-progress-bar {
+  margin: 6px 12px 2px;
+  padding: 8px 8px 8px 16px;
+  border: none;
+  border-radius: 999px;
+  background: var(--wx-mob-surface);
+  box-shadow: var(--wx-mob-shadow);
+  color: var(--wx-mob-accent);
+}
+.wx-mobile .ngobrol-stop-btn {
+  border: none;
+  padding: 7px 16px;
+  background: var(--wx-mob-accent-soft);
+  color: var(--wx-mob-accent);
+}
+
+/* ---- Archived entry: clear folder row ---- */
+.wx-archived-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: calc(100% - 28px);
+  margin: 2px 14px 10px;
+  padding: 13px 16px;
+  border: none;
+  border-radius: 22px;
+  background: var(--wx-mob-surface, var(--bg-panel));
+  box-shadow: var(--wx-mob-shadow, none);
+  color: var(--wx-mob-text, var(--text-main));
+  font-size: 15px;
+  font-weight: 700;
+  cursor: pointer;
+  text-align: left;
+  transition: transform var(--motion-fast) var(--ease-out);
+}
+.wx-archived-header:active {
+  transform: scale(0.99);
+}
+.wx-archived-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--wx-mob-accent-soft, var(--primary-soft));
+  color: var(--wx-mob-accent, var(--primary));
+  flex-shrink: 0;
+}
+.wx-archived-icon svg {
+  width: 17px;
+  height: 17px;
+}
+.wx-archived-label {
+  flex: 1;
+}
+.wx-archived-count {
+  min-width: 24px;
+  height: 24px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: var(--wx-mob-accent-soft, var(--primary-soft));
+  color: var(--wx-mob-accent, var(--primary));
+  font-size: 12.5px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+.wx-archived-chev {
+  font-size: 20px;
+  line-height: 1;
+  color: var(--wx-mob-muted, var(--text-muted));
+  transition: transform var(--motion-base) var(--ease-out);
+}
+.wx-archived-header.is-open .wx-archived-chev {
+  transform: rotate(90deg);
+}
+
+/* ---- Multi-select ---- */
+.wx-select-bar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin: 4px 14px 8px;
+  padding: 8px 10px;
+  border-radius: 999px;
+  background: var(--wx-mob-surface, var(--bg-panel));
+  box-shadow: var(--wx-mob-shadow-lg, 0 10px 30px rgba(0, 0, 0, 0.18));
+  overflow-x: auto;
+  scrollbar-width: none;
+  flex-shrink: 0;
+}
+.wx-select-bar::-webkit-scrollbar {
+  display: none;
+}
+.wx-select-bar.animate-in {
+  animation: maam-pill-rise var(--motion-base) var(--ease-out);
+}
+.wx-select-count {
+  font-size: 13.5px;
+  font-weight: 800;
+  color: var(--wx-mob-accent, var(--primary));
+  white-space: nowrap;
+  padding: 0 4px;
+}
+.wx-select-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  border-radius: 999px;
+  padding: 8px 12px;
+  background: var(--wx-mob-accent-soft, var(--primary-soft));
+  color: var(--wx-mob-accent, var(--primary));
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: transform var(--motion-fast) var(--ease-out), opacity var(--motion-fast) var(--ease-out);
+}
+.wx-select-action:active {
+  transform: scale(0.94);
+}
+.wx-select-action:disabled {
+  opacity: 0.4;
+}
+.wx-select-action.danger {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+.wx-select-action.cancel {
+  background: transparent;
+  color: var(--wx-mob-sub, var(--text-sub));
+}
+.wx-select-check {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 2px solid var(--wx-mob-muted, var(--border-strong));
+  color: #ffffff;
+  font-size: 15px;
+  font-weight: 800;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background var(--motion-fast) var(--ease-out), border-color var(--motion-fast) var(--ease-out);
+}
+.wx-select-check.on {
+  background: var(--wx-mob-accent, var(--primary));
+  border-color: var(--wx-mob-accent, var(--primary));
+  animation: maam-check-pop var(--motion-base) var(--ease-spring);
+}
+.wx-chat-row.is-selecting {
+  transition: background var(--motion-fast) var(--ease-out);
+}
+.wx-mobile .wx-mob-chat-row.is-selected {
+  background: var(--wx-mob-accent-soft);
+  box-shadow: 0 0 0 1.5px var(--wx-mob-accent);
+}
+.wx-chat-row.is-selected {
+  background: var(--primary-soft);
+}

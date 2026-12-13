@@ -1512,4 +1512,6 @@ export const english = {
   "适合：自由聊天互相回应，直到达成一致": "Best for free discussion where members respond to each other until they agree.",
   "{0} 个账号需要验证，点击查看": "{0} accounts need verification — tap to view",
   "{0} 个账号会话已过期，点击查看": "{0} accounts have an expired session — tap to view",
+  "选择": "Select",
+  "删除所选 {0} 个对话？群聊将被删除，账号对话只删除本地记录，账号本身不会被删除。": "Delete {0} selected chats? Group chats will be deleted; account chats only lose their local history, the accounts stay.",
 } as const;

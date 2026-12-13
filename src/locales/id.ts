@@ -1512,4 +1512,6 @@ export const indonesian: Readonly<Record<string, string>> = {
   "适合：自由聊天互相回应，直到达成一致": "Enak dipakai pas ngobrol bebas saling menanggapi sampai sepakat.",
   "{0} 个账号需要验证，点击查看": "{0} akun perlu verifikasi — tap untuk lihat",
   "{0} 个账号会话已过期，点击查看": "{0} akun sesinya kedaluwarsa — tap untuk lihat",
+  "选择": "Pilih",
+  "删除所选 {0} 个对话？群聊将被删除，账号对话只删除本地记录，账号本身不会被删除。": "Hapus {0} chat terpilih? Grup akan dihapus; chat akun hanya hilang riwayat lokalnya, akunnya tetap.",
 };

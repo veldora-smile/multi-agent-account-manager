@@ -2575,6 +2575,10 @@ const MUTED_CHAT_IDS_KEY = "maam.mutedChatIds";
 const archivedChatIds = new Set<string>(loadStringSetStorage(ARCHIVED_CHAT_IDS_KEY));
 const mutedChatIds = new Set<string>(loadStringSetStorage(MUTED_CHAT_IDS_KEY));
 let showArchivedChats = false;
+// Stack v0.5.59: multi-select on the chat list (hold row -> Select).
+let chatSelectMode = false;
+const selectedChatIds = new Set<string>();
+let chatSelectAnimateIn = false;
 type ChatRowMenuState = {
   id: string;
   title: string;
@@ -3968,12 +3972,136 @@ function toggleArchivedChat(id: string): void {
   if (archivedChatIds.has(id)) archivedChatIds.delete(id);
   else archivedChatIds.add(id);
   saveStringSetStorage(ARCHIVED_CHAT_IDS_KEY, archivedChatIds);
+  if (archivedChatIds.size === 0) showArchivedChats = false;
 }
 
 function toggleMutedChat(id: string): void {
   if (mutedChatIds.has(id)) mutedChatIds.delete(id);
   else mutedChatIds.add(id);
   saveStringSetStorage(MUTED_CHAT_IDS_KEY, mutedChatIds);
+}
+
+/** Stack v0.5.59: archived entry row — icon + label + count + chevron,
+ * so it reads as a tappable folder, not stray text. Tap opens the
+ * archived-only list; tap again (chevron flips) goes back. */
+function renderArchivedHeader(count: number): string {
+  if (count === 0) return "";
+  return `<button class="wx-archived-header${showArchivedChats ? " is-open" : ""}" data-toggle-archived-chats="1" type="button" aria-expanded="${showArchivedChats}"><span class="wx-archived-icon" aria-hidden="true">${ICON_ARCHIVE}</span><span class="wx-archived-label">${tHtml("已归档")}</span><span class="wx-archived-count">${count}</span><span class="wx-archived-chev" aria-hidden="true">›</span></button>`;
+}
+
+function chatSelectRowClass(id: string): string {
+  if (!chatSelectMode) return "";
+  return selectedChatIds.has(id) ? " is-selecting is-selected" : " is-selecting";
+}
+
+function chatSelectCheckHtml(id: string): string {
+  if (!chatSelectMode) return "";
+  const on = selectedChatIds.has(id);
+  return `<span class="wx-select-check${on ? " on" : ""}" aria-hidden="true">${on ? "✓" : ""}</span>`;
+}
+
+function exitChatSelectMode(): void {
+  chatSelectMode = false;
+  selectedChatIds.clear();
+}
+
+/** Stack v0.5.59: multi-select action bar. Pure render from module
+ * state; actions run through runChatSelectAction. */
+function renderChatSelectBar(): string {
+  if (!chatSelectMode) return "";
+  const n = selectedChatIds.size;
+  const dis = n === 0 ? " disabled" : "";
+  const btn = (action: string, icon: string, label: string, danger = false) =>
+    `<button class="wx-select-action${danger ? " danger" : ""}" data-chat-select-action="${action}" type="button"${dis}><span aria-hidden="true">${icon}</span><span>${escapeHtml(label)}</span></button>`;
+  return `<div class="wx-select-bar${chatSelectAnimateIn ? " animate-in" : ""}" role="toolbar" aria-label="${tHtml("选择")}">
+    <span class="wx-select-count">${escapeHtml(t("已选 {0} 项", n))}</span>
+    ${btn("pin", ICON_PIN, t("置顶会话"))}
+    ${btn("mute", ICON_MUTE, t("静音"))}
+    ${btn("read", ICON_READ, t("标为已读"))}
+    ${btn("archive", ICON_ARCHIVE, showArchivedChats ? t("取消归档") : t("归档"))}
+    ${btn("delete", ICON_TRASH, t("删除"), true)}
+    <button class="wx-select-action cancel" data-chat-select-action="cancel" type="button"><span>${tHtml("取消")}</span></button>
+  </div>`;
+}
+
+async function runChatSelectAction(action: string): Promise<void> {
+  const ids = [...selectedChatIds];
+  if (action === "cancel" || ids.length === 0) {
+    exitChatSelectMode();
+    rerenderPreservingScroll();
+    return;
+  }
+  if (action === "pin") {
+    const allPinned = ids.every((id) => desktopPinnedIds.has(id));
+    for (const id of ids) {
+      if (allPinned) desktopPinnedIds.delete(id);
+      else desktopPinnedIds.add(id);
+    }
+    saveStringSetStorage(DESKTOP_PINNED_IDS_KEY, desktopPinnedIds);
+    exitChatSelectMode();
+    rerenderPreservingScroll();
+  } else if (action === "mute") {
+    const allMuted = ids.every((id) => chatRowIsMuted(id));
+    for (const id of ids) {
+      if (id.startsWith("group:")) {
+        await callCommand("set_group_muted", { groupId: id.slice(6), muted: !allMuted });
+      } else if (allMuted) {
+        mutedChatIds.delete(id);
+      } else {
+        mutedChatIds.add(id);
+      }
+    }
+    saveStringSetStorage(MUTED_CHAT_IDS_KEY, mutedChatIds);
+    exitChatSelectMode();
+    rerenderPreservingScroll();
+  } else if (action === "read") {
+    for (const id of ids) clearUnreadForTarget(chatRowUnreadKey(id));
+    exitChatSelectMode();
+    rerenderPreservingScroll();
+  } else if (action === "archive") {
+    const allArchived = ids.every((id) => archivedChatIds.has(id));
+    for (const id of ids) {
+      if (allArchived) archivedChatIds.delete(id);
+      else archivedChatIds.add(id);
+    }
+    saveStringSetStorage(ARCHIVED_CHAT_IDS_KEY, archivedChatIds);
+    if (archivedChatIds.size === 0) showArchivedChats = false;
+    exitChatSelectMode();
+    rerenderPreservingScroll();
+  } else if (action === "delete") {
+    if (!window.confirm(t("删除所选 {0} 个对话？群聊将被删除，账号对话只删除本地记录，账号本身不会被删除。", ids.length))) {
+      return;
+    }
+    for (const id of ids) {
+      clearUnreadForTarget(chatRowUnreadKey(id));
+      desktopPinnedIds.delete(id);
+      archivedChatIds.delete(id);
+      mutedChatIds.delete(id);
+      if (id.startsWith("group:")) {
+        await callCommand("delete_group_chat", { groupId: id.slice(6) });
+      } else {
+        let pid = "";
+        let uuid = "";
+        if (id.startsWith("acc:")) {
+          const rest = id.slice(4);
+          const sep = rest.indexOf(":");
+          pid = rest.slice(0, sep);
+          uuid = rest.slice(sep + 1);
+        } else if (id.startsWith("ext:")) {
+          uuid = id.slice(4);
+          const ext = (snapshot?.externalAgents ?? []).find((e) => e.id === uuid);
+          pid = ext?.kind === "openai_api" ? "api" : "cli";
+        }
+        if (pid && uuid) await callCommand("clear_direct_chat", { providerId: pid, uuid });
+      }
+    }
+    saveStringSetStorage(DESKTOP_PINNED_IDS_KEY, desktopPinnedIds);
+    saveStringSetStorage(ARCHIVED_CHAT_IDS_KEY, archivedChatIds);
+    saveStringSetStorage(MUTED_CHAT_IDS_KEY, mutedChatIds);
+    if (archivedChatIds.size === 0) showArchivedChats = false;
+    exitChatSelectMode();
+    rerenderPreservingScroll();
+  }
 }
 
 function renderChatRowMenu(): string {
@@ -3985,7 +4113,7 @@ function renderChatRowMenu(): string {
   const unread = getUnreadCount(chatRowUnreadKey(menu.id));
   const placement = computeChatRowMenuPlacement(
     menu.rect,
-    { width: 240, height: 340 },
+    { width: 240, height: 388 },
     { width: window.innerWidth, height: window.innerHeight }
   );
   const item = (action: string, icon: string, label: string, danger = false) => `
@@ -4010,6 +4138,7 @@ function renderChatRowMenu(): string {
       ${item("mute", ICON_MUTE, muted ? t("取消静音") : t("静音"))}
       ${item("read", ICON_READ, unread > 0 ? t("标为已读") : t("标为未读"))}
       ${item("archive", ICON_ARCHIVE, archived ? t("取消归档") : t("归档"))}
+      ${item("select", ICON_CHECK_ALL, t("选择"))}
       ${item("delete", ICON_TRASH, menu.id.startsWith("group:") ? t("删除群聊") : t("删除对话"), true)}
       <button class="group-action-sheet-btn cancel" id="chat-row-menu-cancel-btn" type="button">${tHtml("取消")}</button>
     </div>`;
@@ -4040,6 +4169,12 @@ async function runChatRowAction(action: string): Promise<void> {
     rerenderPreservingScroll();
   } else if (action === "archive") {
     toggleArchivedChat(id);
+    rerenderPreservingScroll();
+  } else if (action === "select") {
+    chatSelectMode = true;
+    selectedChatIds.clear();
+    selectedChatIds.add(id);
+    chatSelectAnimateIn = true;
     rerenderPreservingScroll();
   } else if (action === "delete") {
     if (id.startsWith("group:")) {
@@ -4101,7 +4236,7 @@ function bindChatRowMenuOnce(): void {
     rerenderPreservingScroll();
   };
   document.addEventListener("pointerdown", (e) => {
-    if (chatRowMenu) return;
+    if (chatRowMenu || chatSelectMode) return;
     const target = e.target as HTMLElement;
     if (target.closest("button")) return;
     const row = target.closest<HTMLElement>(".wx-chat-row[data-chat-row-id]");
@@ -4119,7 +4254,7 @@ function bindChatRowMenuOnce(): void {
   document.addEventListener("contextmenu", (e) => {
     const target = e.target as HTMLElement;
     const row = target.closest<HTMLElement>(".wx-chat-row[data-chat-row-id]");
-    if (!row || target.closest("button")) return;
+    if (!row || target.closest("button") || chatSelectMode) return;
     e.preventDefault();
     cancel();
     openForRow(row);
@@ -4128,6 +4263,25 @@ function bindChatRowMenuOnce(): void {
     "click",
     (e) => {
       const target = e.target as HTMLElement;
+      const selectBtn = target.closest<HTMLElement>("[data-chat-select-action]");
+      if (selectBtn?.dataset.chatSelectAction) {
+        e.preventDefault();
+        e.stopPropagation();
+        void runChatSelectAction(selectBtn.dataset.chatSelectAction);
+        return;
+      }
+      if (chatSelectMode) {
+        const selRow = target.closest<HTMLElement>(".wx-chat-row[data-chat-row-id]");
+        if (selRow?.dataset.chatRowId) {
+          e.preventDefault();
+          e.stopPropagation();
+          const rid = selRow.dataset.chatRowId;
+          if (selectedChatIds.has(rid)) selectedChatIds.delete(rid);
+          else selectedChatIds.add(rid);
+          rerenderPreservingScroll();
+          return;
+        }
+      }
       const actionBtn = target.closest<HTMLElement>("[data-chat-row-action]");
       if (actionBtn?.dataset.chatRowAction) {
         e.preventDefault();
@@ -4836,7 +4990,8 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       orderRank: 0,
       timeMs: lastTs,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-chat-row-id="${escapeHtml(id)}" data-select-group-id="${escapeHtml(g.id)}">
+        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}${chatSelectRowClass(id)}" data-chat-row-id="${escapeHtml(id)}" data-select-group-id="${escapeHtml(g.id)}">
+          ${chatSelectCheckHtml(id)}
           <div class="wx-chat-avatar wx-group-avatar-wrap">
             ${renderGroupAvatarGrid(state, g)}
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : needsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}">!</span>` : ""}
@@ -4909,7 +5064,8 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       orderRank: 1,
       timeMs,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-chat-row-id="${escapeHtml(id)}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
+        <div class="wx-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${pinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}${chatSelectRowClass(id)}" data-chat-row-id="${escapeHtml(id)}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
+          ${chatSelectCheckHtml(id)}
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${(() => {
               const av = resolveAccountAvatarUrl(acc);
@@ -4970,7 +5126,8 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       orderRank: 2,
       timeMs,
       html: `
-        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}" data-chat-row-id="${escapeHtml(id)}" data-desktop-ext-id="${escapeHtml(ext.id)}">
+        <div class="wx-chat-row ${active ? "active" : ""} ${pinned ? "pinned" : ""}${chatSelectRowClass(id)}" data-chat-row-id="${escapeHtml(id)}" data-desktop-ext-id="${escapeHtml(ext.id)}">
+          ${chatSelectCheckHtml(id)}
           <div class="wx-chat-avatar wx-ext-avatar">
             ${ext.avatar ? `<img src="${escapeHtml(ext.avatar)}" alt="" class="wx-avatar-img" draggable="false" />` : `<span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>`}
             ${active ? `<span class="wx-online-pip"></span>` : ""}
@@ -4999,13 +5156,12 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     return 0;
   });
   const archivedCount = entries.filter((e) => archivedChatIds.has(e.id)).length;
+  // Stack v0.5.59: archived view shows ONLY archived chats (was: all
+  // entries mixed), so unarchiving from there is unambiguous.
   const visibleEntries = showArchivedChats
-    ? entries
+    ? entries.filter((e) => archivedChatIds.has(e.id))
     : entries.filter((e) => !archivedChatIds.has(e.id));
-  const archivedHeaderHtml =
-    archivedCount > 0
-      ? `<button class="wx-archived-header" data-toggle-archived-chats="1" type="button"><span>${tHtml("已归档")}</span><span class="wx-archived-count">${archivedCount}</span></button>`
-      : "";
+  const archivedHeaderHtml = renderArchivedHeader(archivedCount);
 
   const searchHits = q
     ? searchAllMessages(state, query).filter((h) => matchesChatFilterForHit(h, effectiveFilter))
@@ -5061,7 +5217,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     `;
   }
 
-  return `<div class="wx-chat-list">${archivedHeaderHtml}${visibleEntries.map((e) => e.html).join("")}${hitsHtml}</div>`;
+  return `<div class="wx-chat-list">${renderChatSelectBar()}${archivedHeaderHtml}${visibleEntries.map((e) => e.html).join("")}${hitsHtml}</div>`;
 }
 
 function renderDesktopContactsTab(
@@ -12636,7 +12792,8 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       sortMs: lastMsg?.createdAtMs ?? g.createdAtMs,
       rank: lastMsg ? 0 : 1,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${groupPinned ? "pinned" : ""}" data-chat-row-id="${escapeHtml(groupPinId)}" data-select-group-id="${escapeHtml(g.id)}">
+        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${groupPinned ? "pinned" : ""}${chatSelectRowClass(groupPinId)}" data-chat-row-id="${escapeHtml(groupPinId)}" data-select-group-id="${escapeHtml(g.id)}">
+          ${chatSelectCheckHtml(groupPinId)}
           <div class="wx-chat-avatar wx-group-avatar-wrap">
             ${renderGroupAvatarGrid(state, g)}
             ${unread > 0 ? renderUnreadBadgeHtml(unread) : hasNeedsAuth ? `<span class="wx-presence-dot offline" title="${tHtml("部分成员需重新认证")}">!</span>` : ""}
@@ -12715,7 +12872,8 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       sortMs: lastMsg?.createdAtMs ?? acc.createdAtMs,
       rank: lastMsg ? 0 : 2,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${accPinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}" data-chat-row-id="${escapeHtml(accPinId)}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
+        <div class="wx-chat-row wx-mob-chat-row ${active ? "active" : ""} ${switching ? "switching" : ""} ${accPinned ? "pinned" : ""} ${presence.state === "limited" ? "is-limited" : ""}${chatSelectRowClass(accPinId)}" data-chat-row-id="${escapeHtml(accPinId)}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}">
+          ${chatSelectCheckHtml(accPinId)}
           <div class="wx-chat-avatar ${isAlertSub ? "warn" : ""}">
             ${(() => {
               const av = resolveAccountAvatarUrl(acc);
@@ -12773,7 +12931,8 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       sortMs: lastMsg?.createdAtMs ?? ext.createdAtMs,
       rank: lastMsg ? 0 : 3,
       html: `
-        <div class="wx-chat-row wx-mob-chat-row ${extPinned ? "pinned" : ""}" data-chat-row-id="${escapeHtml(extPinId)}" data-mobile-ext-chat-id="${escapeHtml(ext.id)}">
+        <div class="wx-chat-row wx-mob-chat-row ${extPinned ? "pinned" : ""}${chatSelectRowClass(extPinId)}" data-chat-row-id="${escapeHtml(extPinId)}" data-mobile-ext-chat-id="${escapeHtml(ext.id)}">
+          ${chatSelectCheckHtml(extPinId)}
           <div class="wx-chat-avatar wx-ext-avatar">
             ${ext.avatar ? `<img src="${escapeHtml(ext.avatar)}" alt="" class="wx-avatar-img" draggable="false" />` : `<span>${escapeHtml(Array.from(ext.name.trim())[0] || "A")}</span>`}
           </div>
@@ -12801,13 +12960,12 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     return 0;
   });
   const archivedCount = entries.filter((e) => archivedChatIds.has(e.id)).length;
+  // Stack v0.5.59: archived view shows ONLY archived chats (was: all
+  // entries mixed), so unarchiving from there is unambiguous.
   const visibleEntries = showArchivedChats
-    ? entries
+    ? entries.filter((e) => archivedChatIds.has(e.id))
     : entries.filter((e) => !archivedChatIds.has(e.id));
-  const archivedHeaderHtml =
-    archivedCount > 0
-      ? `<button class="wx-archived-header" data-toggle-archived-chats="1" type="button"><span>${tHtml("已归档")}</span><span class="wx-archived-count">${archivedCount}</span></button>`
-      : "";
+  const archivedHeaderHtml = renderArchivedHeader(archivedCount);
 
   const mobSearchHits = q
     ? searchAllMessages(state, mobileMessagesQuery).filter((h) =>
@@ -12894,6 +13052,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     </div>
     ${conflictsHtml}
     ${verifyBannerHtml}
+    ${renderChatSelectBar()}
     <div class="ptr-indicator ${ptrRefreshing ? "refreshing" : ""}">
       ${ptrRefreshing
         ? `<span class="ptr-spinner"></span><span>${tHtml("正在同步额度…")}</span>`
@@ -17588,6 +17747,7 @@ function render(): void {
   heldMenuAnimateIn = false;
   directMenuAnimateIn = false;
   chatRowMenuAnimateIn = false;
+  chatSelectAnimateIn = false;
   // Stack v0.5.46 (motion): entrance flags consumed by this render.
   surfaceAnimateInKeys.clear();
   if (
