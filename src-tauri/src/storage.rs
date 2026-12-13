@@ -225,6 +225,15 @@ pub struct AppSettings {
   /// store once. After that, deleting one keeps it deleted.
   #[serde(default)]
   pub prompt_shortcuts_v2_seeded: bool,
+  /// Stack v0.5.61: global proxy-pool switch (kill switch). Default
+  /// OFF: accounts bound to a pool connect directly until the user
+  /// turns this on. Turning it off sends every pool account direct
+  /// on its next connection.
+  #[serde(default)]
+  pub proxy_pool_enabled: bool,
+  /// Stack v0.5.61: the one-time proxy risk warning was acknowledged.
+  #[serde(default)]
+  pub proxy_pool_risk_ack: bool,
 }
 
 impl Default for AppSettings {
@@ -250,7 +259,19 @@ impl Default for AppSettings {
       gofile_guest_token: None,
       provider_order: Vec::new(),
       prompt_shortcuts_v2_seeded: false,
+      proxy_pool_enabled: false,
+      proxy_pool_risk_ack: false,
     }
+  }
+}
+
+impl AppSettings {
+  /// Stack v0.5.61: may this account route through its proxy pool?
+  /// Only when bound to a pool AND the global switch is on. Unbound
+  /// accounts are unaffected either way; bound accounts with the
+  /// switch off connect directly (kill switch / default off).
+  pub fn pool_route_allowed(&self, account_has_pool: bool) -> bool {
+    !account_has_pool || self.proxy_pool_enabled
   }
 }
 
@@ -2280,6 +2301,20 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
       .and_then(|v| v.as_bool())
     {
       settings.prompt_shortcuts_v2_seeded = seeded;
+    }
+    if let Some(enabled) = settings_obj
+      .get("proxyPoolEnabled")
+      .or_else(|| settings_obj.get("proxy_pool_enabled"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.proxy_pool_enabled = enabled;
+    }
+    if let Some(ack) = settings_obj
+      .get("proxyPoolRiskAck")
+      .or_else(|| settings_obj.get("proxy_pool_risk_ack"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.proxy_pool_risk_ack = ack;
     }
     if let Some(notif) = settings_obj
       .get("replyNotificationEnabled")

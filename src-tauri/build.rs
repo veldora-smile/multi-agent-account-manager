@@ -10,6 +10,7 @@ const APP_COMMANDS: &[&str] = &[
   "save_proxy_pool",
   "delete_proxy_pool",
   "test_proxy_pool",
+  "set_proxy_pool_enabled",
   "copy_account_cookie",
   "import_account_cookies",
   "start_cue_browser_login",

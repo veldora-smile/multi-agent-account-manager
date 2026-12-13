@@ -7224,6 +7224,16 @@ impl SessionManager {
     store: &AccountsStoreFile,
     account: &AccountRecord,
   ) -> Result<Option<Url>, String> {
+    // Stack v0.5.61: global proxy-pool switch, default OFF. A bound
+    // account connects directly until the user enables pools; the
+    // kill switch (turning it off) sends every pool account direct
+    // on its next connection. Accounts without a pool are untouched.
+    if !store
+      .settings
+      .pool_route_allowed(account.proxy_pool_id.is_some())
+    {
+      return Ok(None);
+    }
     if let Some(pool_id) = account.proxy_pool_id.as_deref() {
       if let Some((_, candidates, active_idx, pinned)) = Self::resolve_account_pool_route_candidates(
         store,
@@ -8591,7 +8601,7 @@ impl SessionManager {
           .unwrap_or_default();
         result.exit_ip = Some(ip.clone());
         result.exit_location = loc;
-        result.message = format!("{route_tag} · {} · 出口 {ip}{loc_part}", result.message);
+        result.message = crate::ui_strings::tr_fmt("{route_tag} · {message} · exit {ip}{loc}", &[&(route_tag).to_string(), &(result.message).to_string(), &(ip).to_string(), &(loc_part).to_string()]);
       } else {
         result.message = format!("{route_tag} · {}", result.message);
       }
@@ -8635,7 +8645,7 @@ impl SessionManager {
         .unwrap_or_default();
       result.exit_ip = Some(ip.clone());
       result.exit_location = loc;
-      result.message = format!("{} · 出口 {ip}{loc_part}", result.message);
+      result.message = crate::ui_strings::tr_fmt("{message} · exit {ip}{loc}", &[&(result.message).to_string(), &(ip).to_string(), &(loc_part).to_string()]);
     }
     Ok(result)
   }
@@ -9021,6 +9031,50 @@ impl SessionManager {
     Ok(snap)
   }
 
+  /// Stack v0.5.61: global proxy-pool switch (kill switch) + one-time
+  /// risk acknowledgement. Enabling requires the risk warning to have
+  /// been acknowledged (stored, or passed with this call). Disabling
+  /// sends every pool-bound account direct on its next connection;
+  /// bindings and pools themselves are kept.
+  pub async fn set_proxy_pool_enabled(
+    &self,
+    app: &AppHandle,
+    enabled: bool,
+    risk_ack: Option<bool>,
+  ) -> Result<ManagerSnapshot, String> {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let ack = locked.store.settings.proxy_pool_risk_ack || risk_ack == Some(true);
+      if enabled && !ack {
+        return Err(crate::ui_strings::tr(
+          "Please read and acknowledge the proxy risk warning first",
+        ));
+      }
+      let prev_enabled = locked.store.settings.proxy_pool_enabled;
+      let prev_ack = locked.store.settings.proxy_pool_risk_ack;
+      locked.store.settings.proxy_pool_enabled = enabled;
+      locked.store.settings.proxy_pool_risk_ack = ack;
+      if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+        locked.store.settings.proxy_pool_enabled = prev_enabled;
+        locked.store.settings.proxy_pool_risk_ack = prev_ack;
+        return Err(err);
+      }
+      self.mark_store_dirty();
+      locked.notice = Some(if enabled {
+        crate::ui_strings::tr("Proxy pools are on for bound accounts")
+      } else {
+        crate::ui_strings::tr("Proxy pools are off — bound accounts connect directly")
+      });
+      Self::snapshot_from_locked(&locked)
+    };
+    crate::diag_log::diag_log(&format!(
+      "[proxy-pool] global switch {}",
+      if enabled { "ON" } else { "OFF (kill switch, direct)" }
+    ));
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
   pub async fn update_relay_proxy_settings(
     &self,
     app: &AppHandle,
@@ -9209,7 +9263,7 @@ impl SessionManager {
       .ok_or_else(|| crate::ui_strings::tr("未找到对应的服务配置"))?;
     let entry_url = spec.info.entry_url;
 
-    let (accounts, pools) = {
+    let (accounts, pools, pool_enabled) = {
       let locked = self.inner.lock().await;
       let accs = locked
         .store
@@ -9218,12 +9272,16 @@ impl SessionManager {
         .filter(|a| a.provider_id == provider_id)
         .cloned()
         .collect::<Vec<_>>();
-      (accs, locked.store.proxy_pools.clone())
+      (
+        accs,
+        locked.store.proxy_pools.clone(),
+        locked.store.settings.proxy_pool_enabled,
+      )
     };
 
     let mut unique_proxies = HashSet::new();
     for acc in &accounts {
-      if let Some(pid) = acc.proxy_pool_id.as_deref() {
+      if let Some(pid) = acc.proxy_pool_id.as_deref().filter(|_| pool_enabled) {
         if let Some(pool) = pools.iter().find(|p| p.id == pid) {
           for p in &pool.proxies {
             unique_proxies.insert(platform::resolve_proxy_url_template(
@@ -9270,6 +9328,26 @@ impl SessionManager {
 
     let mut out = Vec::with_capacity(accounts.len());
     for acc in accounts {
+      if !pool_enabled {
+        if let Some(pid) = acc.proxy_pool_id.as_deref() {
+          let pool_name = pools
+            .iter()
+            .find(|p| p.id == pid)
+            .map(|p| p.name.clone());
+          out.push(AccountProxyHealthResult {
+            provider_id: acc.provider_id.clone(),
+            uuid: acc.uuid.clone(),
+            configured: true,
+            ok: true,
+            latency_ms: None,
+            message: crate::ui_strings::tr(
+              "Proxy pools are off — this account connects directly",
+            ),
+            route_label: pool_name,
+          });
+          continue;
+        }
+      }
       if let Some(pid) = acc.proxy_pool_id.as_deref() {
         if let Some(pool) = pools.iter().find(|p| p.id == pid) {
           let mut best_ms: Option<u64> = None;

@@ -12,6 +12,50 @@ const MAX_HEADER_BYTES: usize = 32 * 1024;
 const POOL_FAIL_THRESHOLD: u8 = 2;
 const POOL_COOLDOWN: Duration = Duration::from_secs(60);
 
+/// Stack v0.5.61: why an upstream pool node could not be used.
+/// `Refused` is the proxy itself answering the CONNECT with a
+/// non-2xx status; everything else (TCP failure, timeout, SOCKS
+/// handshake) is a connection failure. Only connection failures
+/// count toward cooldown/failover. A 403/429 refusal must NOT hop
+/// to another node/IP — changing IP right after a refusal is the
+/// evasive pattern that gets accounts flagged. (A platform 403/429
+/// inside the TLS tunnel is never seen here at all, so it can never
+/// trigger failover either.)
+#[derive(Debug)]
+enum UpstreamConnectError {
+  Refused(u16, String),
+  Other(String),
+}
+
+impl UpstreamConnectError {
+  fn message(&self) -> &str {
+    match self {
+      UpstreamConnectError::Refused(_, msg) => msg,
+      UpstreamConnectError::Other(msg) => msg,
+    }
+  }
+}
+
+impl From<String> for UpstreamConnectError {
+  fn from(msg: String) -> Self {
+    UpstreamConnectError::Other(msg)
+  }
+}
+
+fn is_no_hop_refusal(code: u16) -> bool {
+  matches!(code, 403 | 429)
+}
+
+/// Log-safe node label: scheme://host:port, never credentials.
+fn proxy_node_label(upstream: &url::Url) -> String {
+  format!(
+    "{}://{}:{}",
+    upstream.scheme(),
+    upstream.host_str().unwrap_or("?"),
+    upstream.port_or_known_default().unwrap_or(0)
+  )
+}
+
 static BRIDGE_MAP: OnceLock<Mutex<HashMap<String, url::Url>>> = OnceLock::new();
 
 pub fn hash_pool_node_index(account_uuid: &str, len: usize) -> usize {
@@ -135,13 +179,16 @@ impl PoolRouteState {
     }
   }
 
-  fn mark_failure(&mut self, idx: usize) {
+  /// Returns true when this failure put the node into cooldown.
+  fn mark_failure(&mut self, idx: usize) -> bool {
     if idx < self.proxies.len() {
       self.fail_counts[idx] = self.fail_counts[idx].saturating_add(1);
       if self.fail_counts[idx] >= POOL_FAIL_THRESHOLD {
         self.cooldown_until[idx] = Some(Instant::now() + POOL_COOLDOWN);
+        return true;
       }
     }
+    false
   }
 }
 
@@ -546,7 +593,7 @@ async fn connect_upstream_for_request(
   method: &str,
   target: &str,
   version: &str,
-) -> Result<(TcpStream, bool, Vec<u8>), String> {
+) -> Result<(TcpStream, bool, Vec<u8>), UpstreamConnectError> {
   if method.eq_ignore_ascii_case("CONNECT") {
     let (target_host, target_port) = split_host_port(target, 443)?;
     let mut remote = connect_upstream_tcp(upstream).await?;
@@ -572,7 +619,10 @@ async fn connect_upstream_for_request(
         .and_then(|s| s.parse::<u16>().ok())
         .unwrap_or(0);
       if !(200..300).contains(&code) {
-        return Err(format!("Upstream HTTP proxy refused CONNECT: {status_line}"));
+        return Err(UpstreamConnectError::Refused(
+          code,
+          format!("Upstream HTTP proxy refused CONNECT: {status_line}"),
+        ));
       }
       return Ok((remote, true, resp_buf[resp_end..].to_vec()));
     } else {
@@ -674,7 +724,7 @@ async fn handle_client(mut client: TcpStream, upstream: url::Url) -> Result<(), 
       if method.eq_ignore_ascii_case("CONNECT") {
         let _ = client.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
       }
-      Err(err)
+      Err(err.message().to_string())
     }
   }
 }
@@ -696,27 +746,66 @@ async fn handle_pool_client(mut client: TcpStream, state: Arc<RwLock<PoolRouteSt
   };
 
   if candidates.is_empty() {
+    crate::diag_log::diag_log(
+      "[proxy-pool] all nodes in cooldown; connection blocked (no direct fallback)",
+    );
     let _ = client
       .write_all(b"HTTP/1.1 502 Bad Gateway\r\nX-Proxy-Pool-Error: all-upstreams-unavailable\r\n\r\n")
       .await;
     return Err("All proxy pool nodes are unavailable. Direct connection blocked.".to_string());
   }
 
+  let sticky_idx = candidates[0];
   for idx in candidates {
     let Some(upstream) = proxies_snapshot.get(idx) else {
       continue;
     };
     match connect_upstream_for_request(upstream, head_str, method, target, version).await {
       Ok((remote, send_200, extra_downstream)) => {
+        if idx != sticky_idx {
+          crate::diag_log::diag_log(&format!(
+            "[proxy-pool] failover to {} (sticky node {} unavailable)",
+            proxy_node_label(upstream),
+            proxies_snapshot
+              .get(sticky_idx)
+              .map(proxy_node_label)
+              .unwrap_or_default()
+          ));
+        }
         {
           let mut guard = state.write().await;
           guard.mark_success(idx);
         }
         return finish_tunnel(client, remote, send_200, extra_downstream, extra_bytes).await;
       }
+      Err(UpstreamConnectError::Refused(code, msg)) if is_no_hop_refusal(code) => {
+        // 403/429 from the proxy: do not hop to another IP and do
+        // not count it toward cooldown (not a connection failure).
+        crate::diag_log::diag_log(&format!(
+          "[proxy-pool] node {} refused CONNECT with {code}; not hopping to another node",
+          proxy_node_label(upstream)
+        ));
+        let _ = client
+          .write_all(
+            format!(
+              "HTTP/1.1 502 Bad Gateway\r\nX-Proxy-Pool-Error: upstream-refused-{code}\r\n\r\n"
+            )
+            .as_bytes(),
+          )
+          .await;
+        return Err(msg);
+      }
       Err(_) => {
-        let mut guard = state.write().await;
-        guard.mark_failure(idx);
+        let cooled = {
+          let mut guard = state.write().await;
+          guard.mark_failure(idx)
+        };
+        if cooled {
+          crate::diag_log::diag_log(&format!(
+            "[proxy-pool] node {} in cooldown after repeated connection failures",
+            proxy_node_label(upstream)
+          ));
+        }
       }
     }
   }
@@ -871,5 +960,88 @@ mod tests {
     st.update_proxies(Some("acc-pin"), "pool-pin", vec![url_a, url_b], Some(Some(0)));
     assert_eq!(st.pinned_index, 0);
     assert!(st.manual_pinned);
+  }
+
+  #[test]
+  fn sticky_node_is_stable_per_account() {
+    let urls: Vec<url::Url> = (0..5)
+      .map(|i| url::Url::parse(&format!("socks5://127.0.0.1:{}", 20000 + i)).unwrap())
+      .collect();
+    for uuid in ["acc-a", "acc-b", "123e4567-e89b-12d3-a456-426614174000"] {
+      let first = hash_pool_node_index(uuid, urls.len());
+      assert_eq!(first, hash_pool_node_index(uuid, urls.len()));
+      assert!(first < urls.len());
+      let mut st = PoolRouteState::new(uuid, "pool-sticky", urls.clone(), None);
+      assert_eq!(st.pinned_index, first);
+      assert!(!st.manual_pinned);
+      assert_eq!(st.candidate_indices().first().copied(), Some(first));
+      // Re-resolving with the same list keeps the sticky node.
+      st.update_proxies(Some(uuid), "pool-sticky", urls.clone(), Some(None));
+      assert_eq!(st.pinned_index, first);
+    }
+  }
+
+  #[test]
+  fn cooldown_only_after_repeated_connection_failures() {
+    let urls: Vec<url::Url> = (0..3)
+      .map(|i| url::Url::parse(&format!("socks5://127.0.0.1:{}", 21000 + i)).unwrap())
+      .collect();
+    let mut st = PoolRouteState::new("acc-cool", "pool-cool", urls, Some(0));
+    assert!(!st.mark_failure(0), "first failure: no cooldown yet");
+    assert!(st.candidate_indices().contains(&0));
+    assert!(st.mark_failure(0), "second failure: cooldown starts");
+    let cands = st.candidate_indices();
+    assert!(!cands.contains(&0), "cooled node is skipped");
+    assert_eq!(cands.first().copied(), Some(1), "failover order starts at next node");
+    st.mark_success(1);
+    assert_eq!(st.pinned_index, 1, "successful failover becomes the new sticky node");
+    assert_eq!(st.fail_counts[1], 0);
+  }
+
+  #[test]
+  fn refusal_403_429_is_no_hop_others_are_not() {
+    assert!(is_no_hop_refusal(403));
+    assert!(is_no_hop_refusal(429));
+    assert!(!is_no_hop_refusal(407));
+    assert!(!is_no_hop_refusal(502));
+    assert!(!is_no_hop_refusal(200));
+  }
+
+  #[tokio::test]
+  async fn pool_router_does_not_hop_after_403_refusal() {
+    // First (pinned) node: HTTP proxy answering CONNECT with 403.
+    let refuse_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let refuse_addr = refuse_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+      if let Ok((mut sock, _)) = refuse_listener.accept().await {
+        let mut buf = [0u8; 512];
+        let _ = sock.read(&mut buf).await;
+        let _ = sock
+          .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+          .await;
+      }
+    });
+    // Second node would succeed if the router (wrongly) hopped.
+    let live_addr = spawn_mock_socks5(None).await;
+    let refuse_url = url::Url::parse(&format!("http://{refuse_addr}")).unwrap();
+    let live_url = url::Url::parse(&format!("socks5://{live_addr}")).unwrap();
+    let local_pool = resolve_pool_http_proxy(
+      "acc-nohop-test",
+      "pool-nohop",
+      vec![refuse_url, live_url],
+      Some(0),
+    )
+    .unwrap();
+    let mut stream = TcpStream::connect(format!("127.0.0.1:{}", local_pool.port().unwrap()))
+      .await
+      .unwrap();
+    stream
+      .write_all(b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n")
+      .await
+      .unwrap();
+    let (resp, end) = read_http_head(&mut stream).await.unwrap();
+    let head = std::str::from_utf8(&resp[..end]).unwrap();
+    assert!(head.contains("502"), "expected blocked, got: {head}");
+    assert!(head.contains("upstream-refused-403"), "got: {head}");
   }
 }

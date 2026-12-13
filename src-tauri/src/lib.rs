@@ -1117,6 +1117,20 @@ async fn delete_proxy_pool(
 }
 
 #[tauri::command]
+async fn set_proxy_pool_enabled(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  enabled: bool,
+  risk_ack: Option<bool>,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
+  }
+  mgr.set_proxy_pool_enabled(&app, enabled, risk_ack).await
+}
+
+#[tauri::command]
 async fn test_proxy_pool(
   app: AppHandle,
   mgr: State<'_, Arc<SessionManager>>,
@@ -3000,6 +3014,7 @@ pub fn run() {
       save_proxy_pool,
       delete_proxy_pool,
       test_proxy_pool,
+      set_proxy_pool_enabled,
       check_accounts_proxy_health,
       copy_account_cookie,
       import_account_cookies,

@@ -18,6 +18,7 @@
     "allow-save-proxy-pool",
     "allow-delete-proxy-pool",
     "allow-test-proxy-pool",
+    "allow-set-proxy-pool-enabled",
     "allow-copy-account-cookie",
     "allow-import-account-cookies",
     "allow-start-cue-browser-login",

@@ -285,6 +285,7 @@ type ModalMode =
       relayBypassTunDraft: boolean;
       relaySaving?: boolean;
       relayError?: string;
+      poolSwitchSaving?: boolean;
       relaySavedMsg?: string;
     }
   | {
@@ -11050,7 +11051,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       : null;
     const poolNodeOptions = selectedPool
       ? [
-          ...(selectedPool.subscriptionNodes ?? [])
+          // Stack v0.5.61: subscription (sing-box) nodes are desktop-only;
+          // on Android only manual HTTP/SOCKS5 proxies can be used.
+          ...(isMobilePlatform(state.platform)
+            ? []
+            : (selectedPool.subscriptionNodes ?? []))
             .filter((n) => n.enabled)
             .map((n) => ({
               id: n.id,
@@ -11096,6 +11101,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     </select>
                     <button id="proxy-test-btn" class="btn mini-test-btn" type="button" ${saving || proxyTesting ? "disabled" : ""}>${proxyTesting ? t("探测中...") : t("测速查IP")}</button>
                   </div>
+                  ${!state.settings.proxyPoolEnabled ? `<div class="modal-hint">${tHtml("Pools are currently off globally — this account will connect directly until you turn them on in Manage proxy pools.")}</div>` : ""}
+                  ${isMobilePlatform(state.platform) && (selectedPool.subscriptionNodes ?? []).some((n) => n.enabled) ? `<div class="modal-hint">${tHtml("Subscription nodes in this pool only work on desktop; on Android only manual proxies are used.")}</div>` : ""}
                 `
                 : `
                   <label class="modal-desc" for="modal-proxy-input">${tHtml("独立代理（HTTP / SOCKS5，留空使用系统网络）")}</label>
@@ -11752,6 +11759,22 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             <button id="pool-new-tab-btn" class="pool-tab-btn ${!ppModal.poolId ? "active" : ""}" type="button" ${saving ? "disabled" : ""}>${tHtml("+ 新建池")}</button>
           </div>
           <div class="modal-scroll-body">
+          <div class="relay-proxy-card pool-global-card">
+            <div class="relay-proxy-head">
+              <label class="relay-proxy-title-row">
+                <input id="pool-global-enabled-checkbox" type="checkbox" ${state.settings.proxyPoolEnabled ? "checked" : ""} ${saving || ppModal.poolSwitchSaving || (!state.settings.proxyPoolEnabled && !state.settings.proxyPoolRiskAck) ? "disabled" : ""} />
+                <span>${tHtml("Use proxy pools (global switch)")}</span>
+              </label>
+            </div>
+            <div class="modal-hint">${state.settings.proxyPoolEnabled ? tHtml("On: bound accounts use their pool, sticky per account. Accounts without a pool connect directly.") : tHtml("Off: every account connects directly, even bound ones. Pools and bindings are kept.")}</div>
+            ${!state.settings.proxyPoolRiskAck ? `
+              <div class="update-error-box pool-risk-box" role="alert">
+                <div>⚠️ ${tHtml("Proxy IPs — especially datacenter IPs — can get accounts flagged or suspended. Login stays direct; only protocol traffic uses the pool. Start with one non-critical account.")}</div>
+                <div class="modal-hint">${tHtml("Acknowledge the risk warning above to turn pools on.")}</div>
+                <button id="pool-risk-ack-btn" class="btn mini-test-btn" type="button" ${ppModal.poolSwitchSaving ? "disabled" : ""}>${tHtml("I understand the risk")}</button>
+              </div>
+            ` : ""}
+          </div>
           ${
             isDesktop
               ? `
@@ -11828,6 +11851,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   }
                   <button id="pool-test-btn" class="btn mini-test-btn" type="button" title="${escapeHtml(t("按「{0}」入口真实测速", testTargetShortName))}" ${busyPool ? "disabled" : ""}>${testing ? t("测速中...") : t("测速")}</button>
                 </div>
+                ${!isDesktop ? `<div class="modal-hint">${tHtml("Subscription nodes (sing-box) only work on desktop. On Android, add manual HTTP / SOCKS5 proxies here.")}</div>` : ""}
                 ${
                   activeTab === "sub"
                     ? `
@@ -11897,10 +11921,10 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                     `<button class="preset-chip" data-pool-timezone-preset="${escapeHtml(p.value)}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(t(p.label))}</button>`
                 ).join("")}
               </div>
-              <label class="pool-bypass-tun-row">
+              ${isDesktop ? `<label class="pool-bypass-tun-row">
                 <input id="pool-bypass-tun-checkbox" type="checkbox" ${ppModal.bypassTunDraft ? "checked" : ""} ${saving ? "disabled" : ""} />
                 <span>${tHtml("绕过系统 TUN 直连节点（避免与小火箭/Clash 双层代理）")}</span>
-              </label>
+              </label>` : ""}
             </div>
             <div class="proxy-pool-col">
               <div class="pool-label-row">
@@ -22458,6 +22482,32 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#settings-open-proxy-pool-btn")?.addEventListener("click", openProxyPoolModal);
 
   if (modal.kind === "proxy-pool") {
+    // Stack v0.5.61: global pool switch (kill switch) + risk ack.
+    const applyPoolSwitch = async (enabled: boolean, riskAck: boolean | null) => {
+      const cur = modal;
+      if (cur.kind !== "proxy-pool" || cur.poolSwitchSaving) return;
+      cur.poolSwitchSaving = true;
+      cur.error = undefined;
+      render();
+      try {
+        snapshot = await invoke<ManagerSnapshot>("set_proxy_pool_enabled", {
+          enabled,
+          riskAck,
+        });
+        proxyHealthMap.clear();
+      } catch (err) {
+        if (modal === cur) cur.error = String(err);
+      } finally {
+        cur.poolSwitchSaving = false;
+        if (modal === cur) render();
+      }
+    };
+    document.querySelector<HTMLInputElement>("#pool-global-enabled-checkbox")?.addEventListener("change", (ev) => {
+      void applyPoolSwitch((ev.currentTarget as HTMLInputElement).checked, null);
+    });
+    document.querySelector("#pool-risk-ack-btn")?.addEventListener("click", () => {
+      void applyPoolSwitch(Boolean(state.settings.proxyPoolEnabled), true);
+    });
     document.querySelector<HTMLInputElement>("#relay-enabled-checkbox")?.addEventListener("change", (ev) => {
       if (modal.kind !== "proxy-pool" || modal.relaySaving) return;
       modal.relayEnabledDraft = (ev.currentTarget as HTMLInputElement).checked;

@@ -94,6 +94,10 @@ export interface AppSettings {
   webdav?: WebDavConfig;
   // Stack v0.5.44 (A4): user provider-section order.
   providerOrder?: string[];
+  // Stack v0.5.61: global proxy-pool switch (default off) + one-time
+  // risk warning acknowledgement.
+  proxyPoolEnabled?: boolean;
+  proxyPoolRiskAck?: boolean;
 }
 
 export interface AiReplyNotificationPayload {

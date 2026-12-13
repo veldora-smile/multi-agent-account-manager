@@ -797,6 +797,12 @@ static TABLE: &[(&str, &str, &str)] = &[
     ("HTTP {} (session ended)", "HTTP {} (session ended)", "HTTP {} (sesi berakhir)"),
     ("connection failed", "connection failed", "koneksi gagal"),
 
+    ("Please read and acknowledge the proxy risk warning first", "Please read and acknowledge the proxy risk warning first", "Baca dan setujui peringatan risiko proxy dulu ya"),
+    ("Proxy pools are on for bound accounts", "Proxy pools are on for bound accounts", "Proxy pool aktif buat akun yang terikat"),
+    ("Proxy pools are off — bound accounts connect directly", "Proxy pools are off — bound accounts connect directly", "Proxy pool mati — akun terikat koneksi langsung"),
+    ("Proxy pools are off — this account connects directly", "Proxy pools are off — this account connects directly", "Proxy pool mati — akun ini koneksi langsung"),
+    ("{route_tag} · {message} · exit {ip}{loc}", "{route_tag} · {message} · exit {ip}{loc}", "{route_tag} · {message} · IP keluar {ip}{loc}"),
+    ("{message} · exit {ip}{loc}", "{message} · exit {ip}{loc}", "{message} · IP keluar {ip}{loc}"),
 ];
 
 #[cfg(test)]

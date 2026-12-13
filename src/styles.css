@@ -15229,3 +15229,11 @@ button.direct-msg-quote {
 .wx-chat-row.is-selected {
   background: var(--primary-soft);
 }
+
+/* Stack v0.5.61: proxy-pool global switch + one-time risk warning. */
+.pool-risk-box {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
