@@ -7,7 +7,7 @@ putting them in group chats together. Each account keeps its own isolated
 session, and groups can mix accounts from different providers in one
 conversation.
 
-Current version: **v0.5.67** (Android, arm64)
+Current version: **v0.5.69** (Android, arm64)
 
 ## Download
 
