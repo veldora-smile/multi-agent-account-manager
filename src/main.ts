@@ -3533,6 +3533,15 @@ function attachRowIdentity(): string | null {
 }
 
 let modalOverlayScrollTop = 0;
+/** Stack v0.5.71 tahap 2: kind of the modal currently in the DOM
+ * (set at the end of render()). render() compares it with the kind
+ * it is about to draw: only a same-kind re-render restores the
+ * .inline-modal scrollTop captured before innerHTML is replaced.
+ * Comparing against modal.kind alone cannot work — setModal has
+ * already swapped `modal` to the next kind before render() runs,
+ * so the old overlay's scroll would leak into a freshly opened
+ * modal that must start at the top. */
+let renderedModalKind: ModalMode["kind"] = "none";
 let groupMemberPickerScrollTop = 0;
 let modalCardScrollTop = 0;
 /** Stack v0.5.37 (D2): saved scrollTop of the dashboard list
@@ -18238,6 +18247,25 @@ function render(): void {
         }
       : null;
 
+  // Stack v0.5.71 tahap 2 (Settings bounce): capture the modal
+  // overlay's scrollTop before innerHTML destroys it. Plain render()
+  // callers (sound preset, choose audio, Save, ...) used to land the
+  // rebuilt overlay at scrollTop 0 — the modal jumped to the top.
+  // Only same-kind re-renders restore (see renderedModalKind); a
+  // modal that just opened or changed kind starts at the top, as
+  // setModal's scroll reset intends. The previous error-box text is
+  // captured too so a newly appearing Save error can be scrolled
+  // into view after the rebuild instead of hiding at the bottom.
+  const prevRenderedModalKind = renderedModalKind;
+  const modalSameKindRerender =
+    modal.kind !== "none" && prevRenderedModalKind === modal.kind;
+  const modalScrollCapture = modalSameKindRerender
+    ? (document.querySelector<HTMLElement>(".inline-modal")?.scrollTop ?? null)
+    : null;
+  const prevModalErrorText = modalSameKindRerender
+    ? (document.querySelector<HTMLElement>("#modal-error-box")?.textContent ?? null)
+    : null;
+
   const provider = currentProvider(snapshot);
   const isMobile = isMobilePlatform(snapshot.platform);
   const isGroupsView = viewMode === "groups";
@@ -18333,6 +18361,27 @@ function render(): void {
   const cueDrawerEl = document.querySelector(".cue-direct-drawer");
   if (cueDrawerEl && !cueDrawerWasOpen) cueDrawerEl.classList.add("animate-in");
   bindEvents(snapshot, provider);
+  // Stack v0.5.71 tahap 2: restore the modal overlay scroll captured
+  // above (same-kind re-render only), keeping the shared
+  // modalOverlayScrollTop in sync for rerenderPreservingScroll /
+  // callCommand. If a modal error box just appeared or changed —
+  // e.g. Settings Save failed and the box sits at the very bottom —
+  // scroll it into view; an unchanged error on a snapshot re-render
+  // must not yank the user back to it.
+  if (modalScrollCapture !== null) {
+    const modalOverlayEl = document.querySelector<HTMLElement>(".inline-modal");
+    if (modalOverlayEl) {
+      modalOverlayEl.scrollTop = modalScrollCapture;
+      modalOverlayScrollTop = modalScrollCapture;
+    }
+  }
+  if (modalSameKindRerender) {
+    const modalErrorBoxEl = document.querySelector<HTMLElement>("#modal-error-box");
+    if (modalErrorBoxEl && modalErrorBoxEl.textContent !== prevModalErrorText) {
+      modalErrorBoxEl.scrollIntoView({ block: "nearest" });
+    }
+  }
+  renderedModalKind = modal.kind;
   if (accountInputSelection) {
     // Stack v0.5.35 (R12): on mobile, do NOT re-focus the group
     // composer when the soft keyboard is closed — render() rebuilds
