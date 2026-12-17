@@ -265,6 +265,59 @@ type ExtAgentFormState = {
   confirmDiscard?: boolean;
 };
 
+/** Stack v0.5.71 tahap 5: shape of the Rust `check_stack_update`
+ * command result (updater.rs UpdateCheckResult, camelCase). */
+interface StackUpdateCheckResult {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  releaseNotes: string;
+  pubDate: string | null;
+  downloadUrl: string | null;
+  sha256: string | null;
+  filename: string | null;
+  size: number | null;
+  releasePageUrl: string;
+  feedUnreachable: boolean;
+}
+
+/** Stack v0.5.71 tahap 5 (B2/B3): Settings draft state, extracted so
+ * the proxy-pool modal can hold it and hand it back untouched. */
+interface SettingsModalState {
+  kind: "settings";
+  minimizeToTray: boolean;
+  globalShortcut: string;
+  autoApprove: boolean;
+  runInBackground: boolean;
+  isolateSameProxyKeepAlive: boolean;
+  silentSyncIntervalMins: number;
+  enableProtocolTransport: boolean;
+  uiZoomPercent: number;
+  replyNotificationEnabled: boolean;
+  replySoundEnabled: boolean;
+  replySoundPreset: string;
+  replySoundVolume: number;
+  replySoundCustomName: string | null;
+  replySoundCustomDataUrl: string | null;
+  clearReplySoundCustom: boolean;
+  notifyOnlyWhenBackground: boolean;
+  storageInfo?: StorageInfo | null;
+  /** Which storage action is running; the busy label shows only on
+   * that action's button (refresh keeps both labels normal). */
+  storageBusyAction?: "refresh" | "cache" | "media";
+  storageMsg?: string;
+  /** Two-step inline confirmation (B3), clear-account-data pattern. */
+  confirmClearCache?: boolean;
+  confirmDeleteMedia?: boolean;
+  /** JSON snapshot of the Save-pending draft at open (B2 dirty guard). */
+  baseline?: string;
+  confirmDiscard?: boolean;
+  /** Scroll position to restore when returning from Manage pools. */
+  returnScrollTop?: number;
+  error?: string;
+  saving?: boolean;
+}
+
 type ModalMode =
   | { kind: "none" }
   | { kind: "group-mode"; groupId: string }
@@ -300,6 +353,10 @@ type ModalMode =
       relayError?: string;
       poolSwitchSaving?: boolean;
       relaySavedMsg?: string;
+      /** Stack v0.5.71 tahap 5 (B2): when Manage pools was opened from
+       * Settings, the unsaved Settings draft rides along here and is
+       * restored verbatim when this modal closes (any close path). */
+      returnToSettings?: SettingsModalState;
     }
   | {
       kind: "group";
@@ -346,30 +403,7 @@ type ModalMode =
     }
   | ({ kind: "external-agents" } & ExtAgentFormState)
   | { kind: "delete-group"; group: GroupChatRecord }
-  | {
-      kind: "settings";
-      minimizeToTray: boolean;
-      globalShortcut: string;
-      autoApprove: boolean;
-      runInBackground: boolean;
-      isolateSameProxyKeepAlive: boolean;
-      silentSyncIntervalMins: number;
-      enableProtocolTransport: boolean;
-      uiZoomPercent: number;
-      replyNotificationEnabled: boolean;
-      replySoundEnabled: boolean;
-      replySoundPreset: string;
-      replySoundVolume: number;
-      replySoundCustomName: string | null;
-      replySoundCustomDataUrl: string | null;
-      clearReplySoundCustom: boolean;
-      notifyOnlyWhenBackground: boolean;
-      storageInfo?: StorageInfo | null;
-      storageBusy?: boolean;
-      storageMsg?: string;
-      error?: string;
-      saving?: boolean;
-    }
+  | SettingsModalState
   | {
       kind: "sync";
       tab: "lan" | "webdav" | "server" | "file";
@@ -416,7 +450,12 @@ type ModalMode =
       copyHint?: string;
       error?: string;
     }
-  | { kind: "update" }
+  | {
+      kind: "update";
+      updateCheckBusy?: boolean;
+      updateCheckResult?: StackUpdateCheckResult | null;
+      updateCheckError?: string;
+    }
   | { kind: "community" }
   | { kind: "cue-auth"; providerId?: ProviderId; uuid: string }
   | {
@@ -3073,6 +3112,7 @@ async function applyFrontendUiZoom(zoomPercent: number, persist: boolean): Promi
       syncViewModeFromSnapshot(nextSnap);
       if (modal.kind === "settings") {
         modal.uiZoomPercent = clamped;
+        settingsBaselineWithZoom(modal, clamped);
       }
       rerenderPreservingScroll();
     }
@@ -9395,7 +9435,9 @@ async function setModal(next: ModalMode): Promise<void> {
     // Stack v0.5.46 (F): no auto-focus — on mobile that popped the
     // keyboard over half the modal before the user picked a tab.
   } else if (next.kind === "settings") {
-    document.querySelector<HTMLInputElement>("#modal-shortcut-input")?.focus();
+    document
+      .querySelector<HTMLInputElement>("#modal-shortcut-input")
+      ?.focus({ preventScroll: true });
   } else if (next.kind === "remove" || next.kind === "delete-group") {
     document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.focus();
   }
@@ -9631,6 +9673,29 @@ function renderUpdateModal(): string {
   ];
   const list = (items: string[]) =>
     `<ul class="about-list">${items.map((i) => `<li>${tHtml(i)}</li>`).join("")}</ul>`;
+  // Stack v0.5.71 tahap 5: real update check (the Rust
+  // check_stack_update command + fork feed existed with no caller).
+  const upd = modal.kind === "update" ? modal : null;
+  const updResult = upd?.updateCheckResult ?? null;
+  const updStatus = upd?.updateCheckBusy
+    ? ""
+    : upd?.updateCheckError
+      ? `<span class="about-update-status" role="alert">${escapeHtml(upd.updateCheckError)}</span>`
+      : updResult?.feedUnreachable
+        ? `<span class="about-update-status" role="alert">${tHtml("Could not check for updates. Check your connection and try again.")}</span>`
+        : updResult?.hasUpdate
+          ? `<span class="about-update-status is-update">${tHtml("Update available: v{0}", escapeHtml(updResult.latestVersion))}</span>${
+              updResult.releasePageUrl
+                ? `<button id="about-open-release-btn" class="btn mini-test-btn" type="button">${tHtml("Open release page")}</button>`
+                : ""
+            }`
+          : updResult
+            ? `<span class="about-update-status">${tHtml("当前已是最新版本。")}</span>`
+            : "";
+  const updNotes =
+    updResult?.hasUpdate && updResult.releaseNotes.trim()
+      ? `<div class="update-notes">${escapeHtml(updResult.releaseNotes.trim())}</div>`
+      : "";
   return `
     <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
       <div class="modal-card about-modal-card">
@@ -9639,6 +9704,11 @@ function renderUpdateModal(): string {
         <div class="update-version-row">
           <span class="update-version-pill">Stack · ${tHtml("当前 v{0}", escapeHtml(__STACK_VERSION__))}</span>
         </div>
+        <div class="about-update-row">
+          <button id="about-check-update-btn" class="btn mini-test-btn" type="button" ${upd?.updateCheckBusy ? "disabled" : ""}>${upd?.updateCheckBusy ? t("检查中...") : t("检查更新")}</button>
+          ${updStatus}
+        </div>
+        ${updNotes}
         <div class="modal-desc">${tHtml("Stack brings your AI accounts together in one place. Add web accounts or API/CLI members, then let them work side by side in group chats.")}</div>
         <div class="about-section-title">${tHtml("Features")}</div>
         ${list(features)}
@@ -11754,12 +11824,12 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                   return `<span class="notify-sound-name" title="${escapeHtml(soundTitle)}">${escapeHtml(soundTitle)}</span>`;
                 })()}
                 <div class="notify-sound-actions">
-                  <input id="modal-reply-sound-file" type="file" accept="audio/*,.mp3,.wav,.ogg,.m4a,.aac,.flac,.webm" hidden />
+                  <input id="modal-reply-sound-file" type="file" accept="audio/*,.mp3,.wav,.ogg,.m4a,.aac,.flac,.webm,.opus" hidden />
                   <button id="modal-pick-sound-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("选择音频")}</button>
                   ${modal.replySoundCustomDataUrl ? `<button id="modal-clear-sound-btn" class="btn mini-test-btn" type="button" ${saving ? "disabled" : ""}>${tHtml("恢复默认")}</button>` : ""}
                 </div>
               </div>
-              <div class="modal-hint">${tHtml("内置 4 套通知音效，也可上传 MP3 / WAV / M4A / OGG 自定义音频（2MB 以内）。")}</div>
+              <div class="modal-hint">${tHtml("Built-in sounds included, or upload a custom MP3 / WAV / M4A / OGG / AAC / FLAC / WebM / OPUS file (up to 2MB).")}</div>
             </div>
             <label class="setting-row" for="modal-notify-background-only-checkbox">
               <span class="setting-label">${tHtml("仅窗口后台或非当前会话时提醒")}</span>
@@ -11832,12 +11902,21 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <div class="storage-row total"><span>${tHtml("总计")}</span><strong>${modal.storageInfo ? formatBytes(modal.storageInfo.totalBytes) : "…"}</strong></div>
             </div>
             <div class="modal-hint">${tHtml("清理缓存只删文件缓存，不会退出登录：Cookie、会话与账号不受影响。")}</div>
-            <button id="modal-clear-cache-btn" class="btn" type="button" ${saving || modal.storageBusy ? "disabled" : ""}>${modal.storageBusy ? t("清理中...") : t("清理缓存")}</button>
+            <button id="modal-clear-cache-btn" class="btn${modal.confirmClearCache ? " danger-outline" : ""}" type="button" ${saving || modal.storageBusyAction ? "disabled" : ""}>${modal.storageBusyAction === "cache" ? t("清理中...") : modal.confirmClearCache ? t("Tap again to clear cache") : t("清理缓存")}</button>
             <div class="modal-hint">${tHtml("删除媒体会删掉所有已保存的图片、视频与文件，之后只显示提示、请让成员重新发送。清理缓存不会删媒体。")}</div>
-            <button id="modal-clear-media-btn" class="btn" type="button" ${saving || modal.storageBusy ? "disabled" : ""}>${modal.storageBusy ? t("清理中...") : t("删除媒体")}</button>
+            <button id="modal-clear-media-btn" class="btn${modal.confirmDeleteMedia ? " danger-outline" : ""}" type="button" ${saving || modal.storageBusyAction ? "disabled" : ""}>${modal.storageBusyAction === "media" ? t("Deleting…") : modal.confirmDeleteMedia ? t("Tap again to delete all media") : t("删除媒体")}</button>
             ${modal.storageMsg ? `<div class="modal-hint">${escapeHtml(modal.storageMsg)}</div>` : ""}
           </div>
           ${modal.error ? `<div id="modal-error-box" class="update-error-box" role="alert">${escapeHtml(modal.error)}</div>` : ""}
+          ${
+            modal.confirmDiscard
+              ? `<div id="settings-discard-confirm" class="ext-confirm-bar" role="alertdialog">
+                   <span>${escapeHtml(t("Discard unsaved changes?"))}</span>
+                   <button id="settings-discard-keep-btn" class="btn" type="button">${escapeHtml(t("Keep editing"))}</button>
+                   <button id="settings-discard-yes-btn" class="btn danger" type="button">${escapeHtml(t("Discard"))}</button>
+                 </div>`
+              : ""
+          }
           <div class="modal-footer">
             <button id="modal-cancel-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("取消")}</button>
             <button id="modal-confirm-btn" class="btn primary" type="button" ${saving ? "disabled" : ""}>${saving ? t("保存中...") : t("保存")}</button>
@@ -15858,6 +15937,103 @@ function closeModalWithKnowledgeGuard(): boolean {
   document
     .querySelector("#knowledge-discard-confirm")
     ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  return true;
+}
+
+/** Stack v0.5.71 tahap 5 (B2): snapshot of only the Save-pending
+ * Settings draft fields. Immediate-effect controls (language, chat
+ * background, proto-capture, clear cache / delete media) are not
+ * draft, so they never mark the modal dirty. The custom-sound
+ * dataUrl can be ~2.9M chars, so the snapshot carries length+hash
+ * instead of a second full copy. */
+function settingsDraftSnapshot(m: SettingsModalState): string {
+  const dataUrlMark = (v: string | null): string | null => {
+    if (!v) return null;
+    let h = 5381;
+    for (let i = 0; i < v.length; i += 1) {
+      h = ((h << 5) + h + v.charCodeAt(i)) | 0;
+    }
+    return `${v.length}:${h}`;
+  };
+  return JSON.stringify({
+    minimizeToTray: m.minimizeToTray,
+    globalShortcut: m.globalShortcut.trim(),
+    autoApprove: m.autoApprove,
+    runInBackground: m.runInBackground,
+    isolateSameProxyKeepAlive: m.isolateSameProxyKeepAlive,
+    silentSyncIntervalMins: m.silentSyncIntervalMins,
+    enableProtocolTransport: m.enableProtocolTransport,
+    uiZoomPercent: m.uiZoomPercent,
+    replyNotificationEnabled: m.replyNotificationEnabled,
+    replySoundEnabled: m.replySoundEnabled,
+    replySoundPreset: m.replySoundPreset,
+    replySoundVolume: m.replySoundVolume,
+    replySoundCustomName: m.clearReplySoundCustom ? null : m.replySoundCustomName,
+    replySoundCustomDataUrl: m.clearReplySoundCustom
+      ? null
+      : dataUrlMark(m.replySoundCustomDataUrl),
+    notifyOnlyWhenBackground: m.notifyOnlyWhenBackground,
+  });
+}
+
+function settingsModalIsDirty(m: SettingsModalState): boolean {
+  return m.baseline !== undefined && settingsDraftSnapshot(m) !== m.baseline;
+}
+
+/** Desktop Ctrl +/- zoom inside Settings persists immediately, so it
+ * must move the baseline too — otherwise the dirty guard would ask
+ * about a change that is already saved. */
+function settingsBaselineWithZoom(m: SettingsModalState, zoom: number): void {
+  if (m.baseline === undefined) return;
+  try {
+    const obj = JSON.parse(m.baseline) as Record<string, unknown>;
+    obj.uiZoomPercent = zoom;
+    m.baseline = JSON.stringify(obj);
+  } catch {
+    // A corrupt baseline only means the guard may ask once; keep it.
+  }
+}
+
+/** Stack v0.5.71 tahap 5 (B2): discard guard for Settings — same
+ * pattern as knowledge/ext: clean closes at once, dirty shows the
+ * in-modal confirm bar first. Returns true when handled. */
+function closeModalWithSettingsGuard(): boolean {
+  if (modal.kind !== "settings") return false;
+  if (modal.saving) return true;
+  if (!settingsModalIsDirty(modal)) {
+    void setModal({ kind: "none" });
+    return true;
+  }
+  modal.confirmDiscard = true;
+  render();
+  document
+    .querySelector("#settings-discard-confirm")
+    ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  return true;
+}
+
+/** Stack v0.5.71 tahap 5 (B2): close the proxy-pool modal, returning
+ * to the exact Settings draft it was opened from when there is one.
+ * The zoom preview that setModal reverted on the way into the pool
+ * is re-applied so the draft looks exactly as it was left. Returns
+ * false when the pool modal is not open. */
+async function closeProxyPoolModal(): Promise<boolean> {
+  if (modal.kind !== "proxy-pool") return false;
+  const back = modal.returnToSettings;
+  if (!back) {
+    await setModal({ kind: "none" });
+    return true;
+  }
+  await setModal(back);
+  if (back.returnScrollTop !== undefined) {
+    const overlay = document.querySelector<HTMLElement>(".inline-modal");
+    if (overlay) overlay.scrollTop = back.returnScrollTop;
+    back.returnScrollTop = undefined;
+  }
+  const savedZoom = clampUiZoomPercent(snapshot?.settings?.uiZoomPercent);
+  if (back.uiZoomPercent !== savedZoom) {
+    void applyFrontendUiZoom(back.uiZoomPercent, false);
+  }
   return true;
 }
 
@@ -23030,7 +23206,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#settings-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "none") return;
-    await setModal({
+    const settingsModal: SettingsModalState = {
       kind: "settings",
       minimizeToTray: state.settings.minimizeToTray,
       globalShortcut: state.settings.globalShortcut,
@@ -23048,54 +23224,57 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       replySoundCustomDataUrl: state.settings.replySoundCustomDataUrl ?? null,
       clearReplySoundCustom: false,
       notifyOnlyWhenBackground: Boolean(state.settings.notifyOnlyWhenBackground),
-    });
+    };
+    settingsModal.baseline = settingsDraftSnapshot(settingsModal);
+    await setModal(settingsModal);
     void refreshStorageInfo();
   });
 
   async function refreshStorageInfo(): Promise<void> {
     if (modal.kind !== "settings") return;
     const cur = modal;
-    if (cur.storageBusy) return;
-    cur.storageBusy = true;
+    if (cur.storageBusyAction) return;
+    cur.storageBusyAction = "refresh";
     render();
     try {
-      const info = await invoke<StorageInfo>("get_storage_info");
-      if (modal === cur && modal.kind === "settings") {
-        modal.storageInfo = info;
-      }
+      cur.storageInfo = await invoke<StorageInfo>("get_storage_info");
     } catch {
       // keep the previous (or empty) display — storage is best-effort
     } finally {
-      if (modal === cur && modal.kind === "settings") {
-        modal.storageBusy = false;
-        render();
-      }
+      // Clear on the object itself: if Manage pools replaced the
+      // modal meanwhile, the draft returns later and must not come
+      // back with the storage buttons stuck disabled.
+      cur.storageBusyAction = undefined;
+      if (modal === cur) render();
     }
   }
 
+  // Stack v0.5.71 tahap 5 (B3): two-step inline confirmation, same
+  // pattern as clear-account-data — first tap arms, second executes.
   document.querySelector("#modal-clear-cache-btn")?.addEventListener("click", async () => {
-    if (modal.kind !== "settings" || modal.storageBusy) return;
+    if (modal.kind !== "settings" || modal.storageBusyAction) return;
     const cur = modal;
+    if (!cur.confirmClearCache) {
+      cur.confirmClearCache = true;
+      cur.confirmDeleteMedia = false;
+      render();
+      return;
+    }
+    cur.confirmClearCache = false;
     const before = cur.storageInfo?.totalBytes ?? 0;
-    cur.storageBusy = true;
+    cur.storageBusyAction = "cache";
     cur.storageMsg = undefined;
     render();
     try {
       const info = await invoke<StorageInfo>("clear_app_cache");
-      if (modal === cur && modal.kind === "settings") {
-        modal.storageInfo = info;
-        const freed = before > info.totalBytes ? before - info.totalBytes : 0;
-        modal.storageMsg = t("缓存已清理，释放 {0}。账号仍保持登录。", formatBytes(freed));
-      }
+      cur.storageInfo = info;
+      const freed = before > info.totalBytes ? before - info.totalBytes : 0;
+      cur.storageMsg = t("缓存已清理，释放 {0}。账号仍保持登录。", formatBytes(freed));
     } catch (err) {
-      if (modal === cur && modal.kind === "settings") {
-        modal.storageMsg = t("清理失败：{0}", String(err));
-      }
+      cur.storageMsg = t("清理失败：{0}", String(err));
     } finally {
-      if (modal === cur && modal.kind === "settings") {
-        modal.storageBusy = false;
-        render();
-      }
+      cur.storageBusyAction = undefined;
+      if (modal === cur) render();
     }
   });
 
@@ -23103,32 +23282,33 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   // in the persistent media dir. Media deleted this way shows the
   // honest M3 placeholder afterwards (ask the member to resend).
   document.querySelector("#modal-clear-media-btn")?.addEventListener("click", async () => {
-    if (modal.kind !== "settings" || modal.storageBusy) return;
+    if (modal.kind !== "settings" || modal.storageBusyAction) return;
     const cur = modal;
-    cur.storageBusy = true;
+    if (!cur.confirmDeleteMedia) {
+      cur.confirmDeleteMedia = true;
+      cur.confirmClearCache = false;
+      render();
+      return;
+    }
+    cur.confirmDeleteMedia = false;
+    cur.storageBusyAction = "media";
     cur.storageMsg = undefined;
     render();
     try {
       const res = await invoke<MediaClearResult>("clear_media_files");
-      if (modal === cur && modal.kind === "settings") {
-        modal.storageMsg = t("媒体已删除 {0} 个文件，释放 {1}。", String(res.removed), formatBytes(res.freedBytes));
-        // Refresh the numbers directly (refreshStorageInfo early-returns
-        // while storageBusy is true, and we are still busy here).
-        try {
-          modal.storageInfo = await invoke<StorageInfo>("get_storage_info");
-        } catch {
-          // keep the previous display — storage is best-effort
-        }
+      cur.storageMsg = t("媒体已删除 {0} 个文件，释放 {1}。", String(res.removed), formatBytes(res.freedBytes));
+      // Refresh the numbers directly (refreshStorageInfo early-returns
+      // while a storage action is busy, and we are still busy here).
+      try {
+        cur.storageInfo = await invoke<StorageInfo>("get_storage_info");
+      } catch {
+        // keep the previous display — storage is best-effort
       }
     } catch (err) {
-      if (modal === cur && modal.kind === "settings") {
-        modal.storageMsg = t("删除失败：{0}", String(err));
-      }
+      cur.storageMsg = t("删除失败：{0}", String(err));
     } finally {
-      if (modal === cur && modal.kind === "settings") {
-        modal.storageBusy = false;
-        render();
-      }
+      cur.storageBusyAction = undefined;
+      if (modal === cur) render();
     }
   });
 
@@ -23921,6 +24101,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   };
 
   const openProxyPoolModal = async () => {
+    // Stack v0.5.71 tahap 5 (B2): from Settings, the unsaved draft
+    // rides along and comes back verbatim on any pool close path.
+    const returnToSettings = modal.kind === "settings" ? modal : undefined;
+    if (returnToSettings) {
+      returnToSettings.returnScrollTop =
+        document.querySelector<HTMLElement>(".inline-modal")?.scrollTop ?? 0;
+    }
     const pools = state.proxyPools ?? [];
     const firstPool: ProxyPool | undefined = pools[0];
     const selectedAccounts = firstPool
@@ -23946,6 +24133,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       relayNodeIdDraft: relayCfg?.nodeId ?? "",
       relayManualUrlDraft: relayCfg?.manualUrl ?? "",
       relayBypassTunDraft: relayCfg?.bypassTun ?? true,
+      returnToSettings,
     });
   };
 
@@ -24394,7 +24582,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       render();
       const ok = await callCommand("delete_proxy_pool", { poolId: modal.poolId });
       if (ok) {
-        await setModal({ kind: "none" });
+        await closeProxyPoolModal();
       } else if (modal.kind === "proxy-pool") {
         modal.saving = false;
         render();
@@ -25583,6 +25771,29 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     await setModal({ kind: "update" });
   });
 
+  document.querySelector("#about-check-update-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "update" || modal.updateCheckBusy) return;
+    const cur = modal;
+    cur.updateCheckBusy = true;
+    cur.updateCheckError = undefined;
+    render();
+    try {
+      cur.updateCheckResult = await invoke<StackUpdateCheckResult>("check_stack_update");
+    } catch (err) {
+      cur.updateCheckResult = null;
+      cur.updateCheckError = String(err);
+    } finally {
+      cur.updateCheckBusy = false;
+      if (modal === cur) render();
+    }
+  });
+  document.querySelector("#about-open-release-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "update") return;
+    const url = modal.updateCheckResult?.releasePageUrl ?? "";
+    if (/^https:\/\//i.test(url)) {
+      await invoke("open_external_url", { url }).catch(() => {});
+    }
+  });
   document.querySelector("#about-open-telegram-btn")?.addEventListener("click", async () => {
     await invoke("open_external_url", { url: TELEGRAM_COMMUNITY_URL }).catch(() => {});
   });
@@ -26376,7 +26587,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.replySoundCustomName = null;
       modal.replySoundCustomDataUrl = null;
       modal.clearReplySoundCustom = true;
-      modal.replySoundEnabled = true;
+      // Stack v0.5.71 tahap 5: picking a sound auditions it but does
+      // not silently flip the sound toggle back on.
       modal.error = undefined;
       ensureNotifyAudioContext();
       render();
@@ -26409,7 +26621,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const isAudioMime = file.type.toLowerCase().startsWith("audio/");
     const hasAudioExt = /\.(mp3|wav|ogg|m4a|aac|flac|webm|opus)$/i.test(file.name);
     if (!isAudioMime && !hasAudioExt) {
-      currentModal.error = t("请选择 MP3 / WAV / OGG / M4A 等常见音频文件");
+      currentModal.error = t("Please choose an MP3 / WAV / M4A / OGG / AAC / FLAC / WebM / OPUS audio file");
       render();
       return;
     }
@@ -26449,7 +26661,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       currentModal.replySoundCustomName = file.name;
       currentModal.replySoundCustomDataUrl = normalized;
       currentModal.clearReplySoundCustom = false;
-      currentModal.replySoundEnabled = true;
+      // Same as presets: audition only, toggle stays as the user set it.
       render();
       playReplyNotificationSound(true, {
         volume: currentModal.replySoundVolume,
@@ -26480,18 +26692,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const currentModal = modal;
     if (currentModal.kind !== "settings" || currentModal.saving) return;
     currentModal.error = undefined;
-    if (currentModal.replySoundEnabled) {
-      ensureNotifyAudioContext();
-      playReplyNotificationSound(true, {
-        volume: currentModal.replySoundVolume,
-        preset: currentModal.replySoundPreset,
-        customDataUrl: currentModal.replySoundCustomDataUrl,
-      });
-    }
+    // Stack v0.5.71 tahap 5 (B4): send the DRAFT toggles. The old
+    // enableSound:false + play-locally split made popup-OFF/sound-ON
+    // play the sound and then error "enable at least one". Now the
+    // sound returns once via ai-reply-notify, which plays the draft
+    // preset/volume/custom while this modal is open (see listener).
+    if (currentModal.replySoundEnabled) ensureNotifyAudioContext();
     try {
       await invoke("test_reply_notification", {
         enablePopup: currentModal.replyNotificationEnabled,
-        enableSound: false,
+        enableSound: currentModal.replySoundEnabled,
       });
     } catch (err) {
       if (modal === currentModal) {
@@ -26954,6 +27164,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     await setModal({ kind: "none" });
   });
 
+  // Stack v0.5.71 tahap 5 (B2): settings discard-confirm bar actions.
+  document.querySelector("#settings-discard-keep-btn")?.addEventListener("click", () => {
+    if (modal.kind !== "settings") return;
+    modal.confirmDiscard = false;
+    render();
+  });
+  document.querySelector("#settings-discard-yes-btn")?.addEventListener("click", async () => {
+    if (modal.kind !== "settings") return;
+    modal.confirmDiscard = false;
+    await setModal({ kind: "none" });
+  });
+
   // Stack v0.5.43 (B5/B7): shared ext form handlers — same bindings
   // serve the Configure modal and wizard step 2 via currentExtForm().
   document.querySelectorAll<HTMLButtonElement>("[data-ext-kind]").forEach((btn) => {
@@ -27352,6 +27574,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           }
           ev.preventDefault();
           ev.stopPropagation();
+          if (modal.kind === "settings" && closeModalWithSettingsGuard()) return;
           await setModal({ kind: "none" });
         }
       });
@@ -27487,6 +27710,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (modal.kind === "external-agents" && closeModalWithExtGuard()) return;
     // Stack v0.5.46 (F): Cancel on a dirty knowledge modal asks first.
     if (modal.kind === "group-knowledge" && closeModalWithKnowledgeGuard()) return;
+    // Stack v0.5.71 tahap 5 (B2): Cancel on dirty Settings asks
+    // first; Cancel in Manage pools returns to the Settings draft.
+    if (modal.kind === "settings" && closeModalWithSettingsGuard()) return;
+    if (modal.kind === "proxy-pool" && (await closeProxyPoolModal())) return;
     await setModal({ kind: "none" });
   });
 
@@ -27751,7 +27978,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       }
       if (saved && modal === currentModal) {
-        await setModal({ kind: "none" });
+        await closeProxyPoolModal();
         void refreshProxyHealth(provider.id);
       }
     } else if (currentModal.kind === "remove") {
@@ -28266,6 +28493,15 @@ function handleAndroidBackPress(): "handled" | "exit" {
       render();
       return "handled";
     case "modal":
+      // Stack v0.5.71 tahap 5 (B2): back on dirty Settings asks
+      // first; back in Manage pools returns to the Settings draft.
+      if (modal.kind === "settings" && closeModalWithSettingsGuard()) {
+        return "handled";
+      }
+      if (modal.kind === "proxy-pool") {
+        void closeProxyPoolModal();
+        return "handled";
+      }
       void setModal({ kind: "none" });
       return "handled";
     case "group-tools":
@@ -28721,7 +28957,17 @@ async function bootstrap(): Promise<void> {
             )
           : false;
     if (p.playSound && !mutedTarget) {
-      playReplyNotificationSound(p.kind === "test");
+      if (p.kind === "test" && modal.kind === "settings") {
+        // Stack v0.5.71 tahap 5 (B4): the test plays what the draft
+        // says (preset/volume/custom), not the saved settings.
+        playReplyNotificationSound(true, {
+          volume: modal.replySoundVolume,
+          preset: modal.replySoundPreset,
+          customDataUrl: modal.replySoundCustomDataUrl,
+        });
+      } else {
+        playReplyNotificationSound(p.kind === "test");
+      }
     }
   });
 
@@ -28808,6 +29054,15 @@ async function bootstrap(): Promise<void> {
           // Stack v0.5.46 (F): backdrop tap on a dirty knowledge
           // modal asks before discarding.
           if (modal.kind === "group-knowledge" && closeModalWithKnowledgeGuard()) {
+            return;
+          }
+          // Stack v0.5.71 tahap 5 (B2): backdrop tap on dirty
+          // Settings asks; on Manage pools it returns to Settings.
+          if (modal.kind === "settings" && closeModalWithSettingsGuard()) {
+            return;
+          }
+          if (modal.kind === "proxy-pool") {
+            void closeProxyPoolModal();
             return;
           }
           void setModal({ kind: "none" });
@@ -28922,6 +29177,14 @@ async function bootstrap(): Promise<void> {
         }
         // Stack v0.5.46 (F): Escape on a dirty knowledge modal asks.
         if (modal.kind === "group-knowledge" && closeModalWithKnowledgeGuard()) {
+          return;
+        }
+        // Stack v0.5.71 tahap 5 (B2): Escape on dirty Settings
+        // asks; on Manage pools it returns to Settings.
+        if (modal.kind === "settings" && closeModalWithSettingsGuard()) {
+          return;
+        }
+        if (modal.kind === "proxy-pool" && (await closeProxyPoolModal())) {
           return;
         }
         await setModal({ kind: "none" });

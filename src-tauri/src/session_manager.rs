@@ -6792,6 +6792,28 @@ impl SessionManager {
     desktop || run_in_background || foreground
   }
 
+  /// Stack v0.5.71 tahap 5 (B5): "notify only when background /
+  /// outside the active chat" suppression. Desktop keys off window
+  /// focus; mobile keys off app foreground (Suspended/Resumed).
+  /// Before this, the mobile popup was never held — only the
+  /// frontend held the sound, so the banner still appeared over
+  /// the very chat being read.
+  fn notify_suppressed_for(
+    only_when_background: bool,
+    desktop: bool,
+    window_focused: bool,
+    app_foreground: bool,
+    is_same_chat: bool,
+  ) -> bool {
+    only_when_background
+      && is_same_chat
+      && if desktop {
+        window_focused
+      } else {
+        app_foreground
+      }
+  }
+
   fn background_work_allowed(&self) -> bool {
     Self::background_work_allowed_for(
       cfg!(desktop),
@@ -6919,13 +6941,22 @@ impl SessionManager {
     if !show_popup && !play_sound && !group_silent {
       return;
     }
-    if only_when_background
-      && cfg!(desktop)
-      && self.main_window_focused.load(Ordering::SeqCst)
-      && is_same_chat
-    {
-      return;
-    }
+    // Stack v0.5.71 tahap 5 (B5): hold the popup AND sound on
+    // mobile too (app foreground + same chat), not only desktop.
+    // The event still emits with both flags off — like the muted
+    // path above — so unread tally and auto-unarchive in the
+    // frontend keep working; only the noise is held.
+    let (show_popup, play_sound) = if Self::notify_suppressed_for(
+      only_when_background,
+      cfg!(desktop),
+      self.main_window_focused.load(Ordering::SeqCst),
+      self.app_foreground.load(Ordering::SeqCst),
+      is_same_chat,
+    ) {
+      (false, false)
+    } else {
+      (show_popup, play_sound)
+    };
 
     let payload = AiReplyNotificationPayload {
       kind: kind.to_string(),
@@ -42964,6 +42995,29 @@ mod tests {
     assert!(SessionManager::background_work_allowed_for(false, true, true));
     assert!(SessionManager::background_work_allowed_for(false, false, true));
     assert!(!SessionManager::background_work_allowed_for(false, false, false));
+  }
+
+  #[test]
+  fn notify_suppressed_matrix() {
+    // Stack v0.5.71 tahap 5 (B5): suppression needs the toggle on
+    // AND the same chat AND (desktop: window focused / mobile:
+    // app foregrounded). Args: only_bg, desktop, focused, fg, same.
+    // Mobile, reading the chat in the foreground: held.
+    assert!(SessionManager::notify_suppressed_for(true, false, false, true, true));
+    // Mobile, app backgrounded: banner must appear.
+    assert!(!SessionManager::notify_suppressed_for(true, false, false, false, true));
+    // Mobile, another chat: banner must appear.
+    assert!(!SessionManager::notify_suppressed_for(true, false, false, true, false));
+    // Mobile, window_focused is not the signal (stale true must
+    // not hold a backgrounded app's banner).
+    assert!(!SessionManager::notify_suppressed_for(true, false, true, false, true));
+    // Desktop keeps the old focus semantics.
+    assert!(SessionManager::notify_suppressed_for(true, true, true, true, true));
+    assert!(!SessionManager::notify_suppressed_for(true, true, false, true, true));
+    assert!(!SessionManager::notify_suppressed_for(true, true, true, true, false));
+    // Toggle off never suppresses, either platform.
+    assert!(!SessionManager::notify_suppressed_for(false, false, false, true, true));
+    assert!(!SessionManager::notify_suppressed_for(false, true, true, true, true));
   }
   use super::*;
   // Stack v0.5.28: the w3 helpers use DirectApprovalOption, which the
