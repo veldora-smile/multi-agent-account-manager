@@ -18,6 +18,10 @@ class MainActivity : TauriActivity() {
   // root (second press within 2s) and only then do we finish().
   private var mainWebView: WebView? = null
   private var imeInsetsInstalled = false
+  // Stack v0.5.71 tahap 3 (keyboard nutup saat balasan masuk): last
+  // IME visibility pushed to JS; null = nothing sent yet, so the
+  // first insets pass always syncs the JS side once.
+  private var lastImeVisible: Boolean? = null
 
   override fun onCreate(savedInstanceState: Bundle?) {
     enableEdgeToEdge()
@@ -75,6 +79,29 @@ class MainActivity : TauriActivity() {
       ViewCompat.setOnApplyWindowInsetsListener(target) { view, insets ->
         val ime = insets.getInsets(WindowInsetsCompat.Type.ime())
         view.setPadding(view.paddingLeft, view.paddingTop, view.paddingRight, ime.bottom)
+        // Stack v0.5.71 tahap 3: tell JS whether the soft keyboard is
+        // open. Since the padding above shrinks the WebView itself,
+        // visualViewport.height ~= innerHeight whether the keyboard
+        // is open or closed, so the old JS comparison always read
+        // "closed" and render() never restored composer focus — the
+        // focused textarea was destroyed and the IME closed the
+        // keyboard whenever a reply landed mid-typing. Change-only:
+        // insets fire per animation frame while the IME slides, JS
+        // only needs the boolean (+ bottom for diagnostics). If this
+        // runs before the page JS exists the value is lost, which is
+        // safe: the first keyboard open is a change and re-sends, and
+        // until then the JS baseline fallback reads "closed".
+        val imeVisible = ime.bottom > 0
+        if (imeVisible != lastImeVisible) {
+          lastImeVisible = imeVisible
+          webView.evaluateJavascript(
+            "window.__stackImeVisible=$imeVisible;" +
+              "window.__stackImeBottom=${ime.bottom};" +
+              "window.dispatchEvent(new CustomEvent('stack-ime-visibility'," +
+              "{detail:{visible:$imeVisible,bottom:${ime.bottom}}}));",
+            null,
+          )
+        }
         WindowInsetsCompat.CONSUMED
       }
       ViewCompat.requestApplyInsets(target)

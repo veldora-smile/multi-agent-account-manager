@@ -760,6 +760,72 @@ function isAnyInputComposing(): boolean {
   return composingElements.size > 0;
 }
 
+/** Stack v0.5.71 tahap 3 (keyboard nutup saat balasan masuk):
+ * soft-keyboard detection that survives the native IME-insets
+ * padding (MainActivity.installImeInsets, v0.5.70). That padding
+ * shrinks the WebView itself, so on Android
+ * visualViewport.height ~= innerHeight with the keyboard open AND
+ * closed — the old render() guard (vv >= innerHeight - 80) therefore
+ * always read "closed", focus was never restored after the wholesale
+ * rebuild, and the IME closed the keyboard whenever a reply landed
+ * mid-typing.
+ *
+ * Primary signal (Android): MainActivity pushes ime.bottom > 0 into
+ * window.__stackImeVisible (+ __stackImeBottom and a
+ * 'stack-ime-visibility' CustomEvent) on every visibility change.
+ * Fallbacks, in order: iOS keeps the visualViewport shrink test
+ * (innerHeight does not shrink there); Android without a native
+ * signal yet (first insets pass can land before this JS exists, or
+ * evaluateJavascript failed) compares innerHeight against the
+ * maximum baseline seen since the last rotation/width change — the
+ * IME padding shrinks innerHeight by the keyboard height, so a
+ * >80px drop from baseline means open. The baseline only ever grows
+ * between rotations, so closing the keyboard restores innerHeight
+ * to baseline and reads closed again: a keyboard the user dismissed
+ * is never popped back up by a render (the v0.5.35 rule). */
+type StackImeWindow = Window & {
+  __stackImeVisible?: boolean;
+  __stackImeBottom?: number;
+};
+let innerHeightBaseline = window.innerHeight;
+let innerWidthAtBaseline = window.innerWidth;
+function noteInnerHeightForKeyboardBaseline(): void {
+  if (window.innerWidth !== innerWidthAtBaseline) {
+    // Rotation / width-changing resize: heights from the old
+    // orientation say nothing about this one — restart the baseline.
+    innerWidthAtBaseline = window.innerWidth;
+    innerHeightBaseline = window.innerHeight;
+    return;
+  }
+  if (window.innerHeight > innerHeightBaseline) {
+    innerHeightBaseline = window.innerHeight;
+  }
+}
+window.addEventListener("resize", noteInnerHeightForKeyboardBaseline);
+window.addEventListener("orientationchange", () => {
+  innerWidthAtBaseline = window.innerWidth;
+  innerHeightBaseline = window.innerHeight;
+});
+window.addEventListener("stack-ime-visibility", (ev) => {
+  const detail = (ev as CustomEvent<{ visible?: boolean; bottom?: number }>).detail;
+  if (detail?.visible === false) {
+    // Keyboard fully closed: whatever innerHeight is now (padding
+    // released) is a trustworthy closed-state height.
+    noteInnerHeightForKeyboardBaseline();
+  }
+  logDiag(
+    `[kb-ime] visible=${detail?.visible === true} bottom=${detail?.bottom ?? -1} innerH=${window.innerHeight} baseline=${innerHeightBaseline}`
+  );
+});
+function isSoftKeyboardOpen(): boolean {
+  const nativeVisible = (window as StackImeWindow).__stackImeVisible;
+  if (typeof nativeVisible === "boolean") return nativeVisible;
+  noteInnerHeightForKeyboardBaseline();
+  const vv = window.visualViewport;
+  if (vv && window.innerHeight - vv.height > 80) return true;
+  return innerHeightBaseline - window.innerHeight > 80;
+}
+
 /** Stack v0.5.70 (lag/double ngetik): one debounced + IME-guarded
  * binding for every live search input. Before this, five search bars
  * re-rendered the whole app per keystroke with no debounce and no
@@ -3548,9 +3614,14 @@ let modalCardScrollTop = 0;
  * (.dash-table-wrap) — re-renders (e.g. quota refresh) used to snap
  * it back to the top. */
 let dashTableScrollTop = 0;
-/** Stack v0.5.37 (X5): whether the group composer had focus when a
- * modal opened — focus returns to it when the modal closes. */
-let chatInputFocusedBeforeModal = false;
+/** Stack v0.5.37 (X5) + v0.5.71 tahap 3: composer state captured
+ * when a modal opened over a focused composer (group OR direct) —
+ * focus + selection return to it when the modal closes.
+ * keyboardWasOpen gates the return on mobile: if the user had
+ * dismissed the keyboard before opening the modal, closing it must
+ * not pop the keyboard back up (desktop always returns focus). */
+let composerFocusBeforeModal: (ComposerCapture & { keyboardWasOpen: boolean }) | null =
+  null;
 
 /** Stack v0.5.48 (A): modal gating unified into syncSurfaceMotion
  * (identity = modal kind): the CARD settles once on open / kind
@@ -9133,11 +9204,15 @@ async function setModal(next: ModalMode): Promise<void> {
   // snapshot render inside the exit window (new node, animation
   // restarts) — the flickering semi-transparent modal on the phone.
   // Direct fullscreen likewise closes with no exit delay.
-  // Stack v0.5.37 (X5): remember whether the group composer had
-  // focus when a modal opened, so focus can return to it when the
-  // modal closes. The U5 visualViewport keyboard logic is untouched.
+  // Stack v0.5.37 (X5) + v0.5.71 tahap 3: remember the focused
+  // composer (group or direct) when a modal opens — value synced to
+  // its draft map, selection/scroll captured — so focus can return
+  // to it when the modal closes. Direct used to lose focus here.
   if (!wasActive && isActive) {
-    chatInputFocusedBeforeModal = document.activeElement?.id === "group-chat-input";
+    const capture = syncComposerDraftFromDom();
+    composerFocusBeforeModal = capture
+      ? { ...capture, keyboardWasOpen: isSoftKeyboardOpen() }
+      : null;
   }
   if (isActive) {
     hideQuotaHoverPopover();
@@ -9170,13 +9245,37 @@ async function setModal(next: ModalMode): Promise<void> {
     }
   }
   render();
-  // Stack v0.5.37 (X5): modal closed — return focus to the group
-  // composer if it had focus before the modal opened.
-  if (wasActive && !isActive && chatInputFocusedBeforeModal) {
-    chatInputFocusedBeforeModal = false;
-    document
-      .querySelector<HTMLTextAreaElement>("#group-chat-input")
-      ?.focus({ preventScroll: true });
+  // Stack v0.5.37 (X5) + v0.5.71 tahap 3: modal closed — return
+  // focus + selection to whichever composer had focus before the
+  // modal opened. Value is NOT forced back from the capture: the
+  // draft map (already synced at open) is the source the rebuilt
+  // node rendered from, and a modal action such as template insert
+  // may have legitimately appended to it meanwhile. On mobile the
+  // return only happens if the keyboard was open at capture time,
+  // so closing a modal never pops a dismissed keyboard back up.
+  if (wasActive && !isActive && composerFocusBeforeModal) {
+    const capture = composerFocusBeforeModal;
+    composerFocusBeforeModal = null;
+    const mayRefocus =
+      !snapshot ||
+      !isMobilePlatform(snapshot.platform) ||
+      capture.keyboardWasOpen;
+    if (mayRefocus) {
+      const el = document.querySelector<HTMLTextAreaElement>(`#${capture.id}`);
+      if (el && el.dataset.composerDraftKey === capture.stamp) {
+        autoGrowComposerInput(el);
+        el.focus({ preventScroll: true });
+        const len = el.value.length;
+        const start = Math.min(capture.start ?? len, len);
+        const end = Math.min(capture.end ?? start, len);
+        try {
+          el.setSelectionRange(start, end, capture.direction ?? undefined);
+        } catch {
+          // Selection is best-effort; focus already returned.
+        }
+        el.scrollTop = capture.scrollTop;
+      }
+    }
   }
   if (next.kind === "add" || next.kind === "rename") {
     const input = document.querySelector<HTMLInputElement>("#modal-alias-input");
@@ -14591,6 +14690,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           <button id="direct-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("管理 / 插入 Prompt 模板（输入 / 也可呼出）")}">${ICON_TEMPLATE}</button>
           <textarea
             id="cue-direct-input"
+            data-composer-draft-key="direct:${escapeHtml(draftKey)}"
             class="group-chat-input"
             rows="${isMobile ? 1 : 2}"
             maxlength="20000"
@@ -16909,7 +17009,8 @@ const KNOWN_CHINESE_GROUP_ERRORS = new Set([
 const expandedErrorDetailMsgIds = new Set<string>();
 
 /**
- * Stack v0.5.5: grow the group composer textarea to fit its content
+ * Stack v0.5.5: grow a composer textarea (group + direct, same
+ * .group-chat-input class/max-height) to fit its content
  * (up to its CSS max-height, then it scrolls inside). The mobile input
  * used to be a fixed 1-row pill with no grow logic, so long prefilled
  * quick-task templates were clipped at the bottom.
@@ -16917,19 +17018,119 @@ const expandedErrorDetailMsgIds = new Set<string>();
 // Stack v0.5.17 (b-3): cache the composer's max-height — getComputedStyle
 // forces a synchronous style recalc on every keystroke. Invalidated on
 // rotate/resize (handleRotateOrResize), when the CSS max-height can change.
-let cachedGroupComposerMaxHeight: number | null = null;
+let cachedComposerMaxHeight: number | null = null;
 
-function autoGrowGroupComposerInput(el: HTMLTextAreaElement): void {
-  if (cachedGroupComposerMaxHeight === null) {
+function autoGrowComposerInput(el: HTMLTextAreaElement): void {
+  if (cachedComposerMaxHeight === null) {
     const max = Number.parseInt(getComputedStyle(el).maxHeight, 10);
-    cachedGroupComposerMaxHeight = Number.isFinite(max) && max > 0 ? max : 132;
+    cachedComposerMaxHeight = Number.isFinite(max) && max > 0 ? max : 132;
   }
-  const limit = cachedGroupComposerMaxHeight;
+  const limit = cachedComposerMaxHeight;
   const prevHeight = el.style.height;
   el.style.height = "auto";
   const nextHeight = `${Math.min(el.scrollHeight, limit)}px`;
   // Only write the height back when it actually changes.
   el.style.height = nextHeight === prevHeight ? prevHeight : nextHeight;
+}
+
+/** Stack v0.5.71 tahap 3 (keyboard nutup saat balasan masuk):
+ * live composer state captured before render() destroys the node.
+ * The draft maps only ever held text committed through `input`
+ * events; a word still composing in Gboard, or any value the input
+ * handler had not seen, died with the textarea. Capturing the live
+ * node at render time closes that hole for both composers. */
+type ComposerCapture = {
+  id: "group-chat-input" | "cue-direct-input";
+  /** data-composer-draft-key of the captured node; restore only
+   * lands on a rebuilt node with the same stamp, so switching
+   * chats while the composer still holds focus can never pour the
+   * old chat's text into the new chat's composer. */
+  stamp: string;
+  value: string;
+  start: number | null;
+  end: number | null;
+  direction: "forward" | "backward" | "none" | null;
+  scrollTop: number;
+};
+
+function captureComposerState(el: HTMLTextAreaElement): ComposerCapture {
+  return {
+    id: el.id as ComposerCapture["id"],
+    stamp: el.dataset.composerDraftKey ?? "",
+    value: el.value,
+    start: el.selectionStart,
+    end: el.selectionEnd,
+    direction: el.selectionDirection,
+    scrollTop: el.scrollTop,
+  };
+}
+
+/** If a composer textarea currently has focus, write its live value
+ * into the matching draft map (keyed by the data-composer-draft-key
+ * stamped at render: "group:<gid>" / "direct:<provider>:<uuid>", so
+ * the modal direct shell captures into the right chat too) and
+ * return the full capture for post-render restore. */
+function syncComposerDraftFromDom(): ComposerCapture | null {
+  const el = document.activeElement;
+  if (!(el instanceof HTMLTextAreaElement)) return null;
+  if (el.id !== "group-chat-input" && el.id !== "cue-direct-input") return null;
+  const stamp = el.dataset.composerDraftKey ?? "";
+  if (stamp.startsWith("group:")) {
+    groupDrafts[stamp.slice("group:".length)] = el.value;
+  } else if (stamp.startsWith("direct:")) {
+    cueDirectDrafts[stamp.slice("direct:".length)] = el.value;
+  }
+  return captureComposerState(el);
+}
+
+/** Clear a composer draft AND the live node showing it. Both halves
+ * matter since tahap 3: render() captures the focused node's live
+ * value back into the draft map, so clearing only the map (send
+ * success, new topic) would resurrect the just-sent text into the
+ * rebuilt composer. */
+function clearComposerDraft(stamp: string): void {
+  if (stamp.startsWith("group:")) {
+    groupDrafts[stamp.slice("group:".length)] = "";
+  } else if (stamp.startsWith("direct:")) {
+    cueDirectDrafts[stamp.slice("direct:".length)] = "";
+  }
+  for (const id of ["group-chat-input", "cue-direct-input"]) {
+    const el = document.querySelector<HTMLTextAreaElement>(`#${id}`);
+    if (el && el.dataset.composerDraftKey === stamp) {
+      el.value = "";
+      el.scrollTop = 0;
+      autoGrowComposerInput(el);
+    }
+  }
+}
+
+/** Restore a captured composer after the wholesale rebuild: value
+ * (only when the rebuilt node differs — e.g. the draft map had not
+ * seen the composing word), auto-grow (the direct composer never
+ * auto-grew on bind, so multi-line drafts rendered as one scrolled
+ * row and looked half-lost), and — only when refocus is allowed —
+ * focus + selection + inner scroll. Selection is clamped to the
+ * current value: a modal action (template insert) may have changed
+ * the draft while the capture was held. */
+function restoreComposerAfterRender(
+  capture: ComposerCapture,
+  refocus: boolean
+): void {
+  const el = document.querySelector<HTMLTextAreaElement>(`#${capture.id}`);
+  if (!el || el.dataset.composerDraftKey !== capture.stamp) return;
+  if (el.value !== capture.value) el.value = capture.value;
+  autoGrowComposerInput(el);
+  if (!refocus) return;
+  el.focus({ preventScroll: true });
+  const len = el.value.length;
+  const start = Math.min(capture.start ?? len, len);
+  const end = Math.min(capture.end ?? start, len);
+  try {
+    el.setSelectionRange(start, end, capture.direction ?? undefined);
+  } catch {
+    // Selection is best-effort; focus + value already restored.
+  }
+  el.scrollTop = capture.scrollTop;
 }
 
 function getLatestRoundCompletedReplies(
@@ -17962,6 +18163,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             <button id="group-template-btn" class="btn direct-attach-btn" type="button" title="${tHtml("Prompt 快捷指令模板（输入 / 呼出）")}">${ICON_TEMPLATE}</button>
             <textarea
               id="group-chat-input"
+              data-composer-draft-key="group:${escapeHtml(activeGroup.id)}"
               class="group-chat-input"
               rows="${isMobilePlatform(state.platform) ? 1 : 2}"
               maxlength="4000"
@@ -18236,6 +18438,10 @@ function render(): void {
     "pool-sub-url-input",
     "pool-sub-filter-input",
   ]);
+  // Stack v0.5.71 tahap 3: capture the focused composer's live
+  // value into its draft map before innerHTML destroys the node
+  // (composing word included), for restore after the rebuild.
+  const composerCapture = syncComposerDraftFromDom();
   const accountInputSelection =
     (focusedInput instanceof HTMLInputElement || focusedInput instanceof HTMLTextAreaElement) &&
     preservedInputIds.has(focusedInput.id)
@@ -18382,34 +18588,33 @@ function render(): void {
     }
   }
   renderedModalKind = modal.kind;
-  if (accountInputSelection) {
-    // Stack v0.5.35 (R12): on mobile, do NOT re-focus the group
-    // composer when the soft keyboard is closed — render() rebuilds
-    // #app wholesale on every snapshot, and re-focusing the composer
-    // here pops the keyboard back up after the user dismissed it
-    // (proven HP: the keyboard auto-opened whenever a message arrived
-    // in a group). The keyboard opens only on a real tap. When the
-    // keyboard IS open (user typing) the focus is restored as before
-    // so typing is not interrupted. Keyboard visibility uses the same
-    // visualViewport check as the bootstrap iOS-viewport sync
-    // (height < innerHeight - 80).
-    const keyboardClosed =
-      isMobile &&
-      (accountInputSelection.id === "group-chat-input" ||
-        accountInputSelection.id === "cue-direct-input") &&
-      window.visualViewport &&
-      window.visualViewport.height >= window.innerHeight - 80;
-    if (!keyboardClosed) {
-      const input = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(
-        `#${accountInputSelection.id}`
-      );
-      input?.focus({ preventScroll: true });
-      input?.setSelectionRange(
-        accountInputSelection.start,
-        accountInputSelection.end,
-        accountInputSelection.direction ?? undefined
-      );
-    }
+  if (composerCapture) {
+    // Stack v0.5.35 (R12) + v0.5.71 tahap 3: on mobile, do NOT
+    // re-focus a composer when the soft keyboard is closed —
+    // render() rebuilds #app wholesale on every snapshot, and
+    // re-focusing here pops the keyboard back up after the user
+    // dismissed it (proven HP v0.5.35). The keyboard opens only on
+    // a real tap. When the keyboard IS open (user typing) focus,
+    // value, selection and inner scroll are restored so a reply
+    // landing mid-typing no longer closes the keyboard. Detection
+    // is isSoftKeyboardOpen() — native IME signal on Android,
+    // visualViewport on iOS, innerHeight baseline as fallback. The
+    // old vv-vs-innerHeight comparison read "closed" unconditionally
+    // on Android since the v0.5.70 IME-insets padding shrank the
+    // WebView itself; that was this bug. Value + auto-grow restore
+    // even when refocus is withheld.
+    const keyboardClosed = isMobile && !isSoftKeyboardOpen();
+    restoreComposerAfterRender(composerCapture, !keyboardClosed);
+  } else if (accountInputSelection) {
+    const input = document.querySelector<HTMLInputElement | HTMLTextAreaElement>(
+      `#${accountInputSelection.id}`
+    );
+    input?.focus({ preventScroll: true });
+    input?.setSelectionRange(
+      accountInputSelection.start,
+      accountInputSelection.end,
+      accountInputSelection.direction ?? undefined
+    );
   }
   restoreChatMessageScrollPositions();
   // Stack v0.5.37 (U4c): refresh the long-press spotlight clone from
@@ -19442,7 +19647,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const input = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
       if (input) {
         input.focus();
-        autoGrowGroupComposerInput(input);
+        autoGrowComposerInput(input);
       }
     });
   });
@@ -21437,7 +21642,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const gid = state.activeGroupId;
     newTopicConfirmGroupId = null;
     if (!gid) return;
-    groupDrafts[gid] = "";
+    clearComposerDraft(`group:${gid}`);
     groupTargets[gid] = [];
     groupAutoChannels[gid] = [];
     await callCommand("start_group_new_topic", { groupId: gid, keepSharedContext });
@@ -21801,7 +22006,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
     groupSending = true;
     forceChatScrollBottomKeys.add(`group:${gid}`);
-    groupDrafts[gid] = "";
+    clearComposerDraft(`group:${gid}`);
     render();
     restoreScrollPosition();
     let ok = false;
@@ -22449,7 +22654,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     groupInputEl.addEventListener("input", () => {
       groupDrafts[activeGid] = groupInputEl.value;
-      autoGrowGroupComposerInput(groupInputEl);
+      autoGrowComposerInput(groupInputEl);
       if (composerIsComposing) return;
       // Stack v0.5.17 (b-3): one @mention scan per keystroke, shared by
       // the three consumers below (was 3x scanTextMentions per keystroke).
@@ -22518,7 +22723,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     });
     // Stack v0.5.5: size the textarea to any prefilled draft (quick-task templates).
-    autoGrowGroupComposerInput(groupInputEl);
+    autoGrowComposerInput(groupInputEl);
     // Stack v0.5.10 (R-1): initial state of the Review short-circuit hint
     // for a prefilled draft.
     updateReviewShortHint();
@@ -24808,7 +25013,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           replyToSnippet: directReplyTo[activeDraftKey]?.replyToSnippet ?? null,
         });
         forceChatScrollBottomKeys.add(directScrollKey);
-        cueDirectDrafts[activeDraftKey] = "";
+        clearComposerDraft(`direct:${activeDraftKey}`);
         directAttachedFiles[activeDraftKey] = [];
         delete directReplyTo[activeDraftKey];
       } catch (err) {
@@ -24821,7 +25026,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     cueDirectInput?.addEventListener("input", () => {
       cueDirectDrafts[activeDraftKey] = cueDirectInput.value;
+      // Stack v0.5.71 tahap 3: direct composer auto-grows like the
+      // group one (it never did — multi-line drafts showed as one
+      // scrolled row and looked half-lost after a render).
+      autoGrowComposerInput(cueDirectInput);
     });
+    if (cueDirectInput) autoGrowComposerInput(cueDirectInput);
     cueDirectInput?.addEventListener("dragover", (e) => {
       e.preventDefault();
     });
@@ -28663,7 +28873,7 @@ async function bootstrap(): Promise<void> {
     };
     const handleRotateOrResize = () => {
       // Stack v0.5.17 (b-3): the CSS max-height can change on rotate/resize.
-      cachedGroupComposerMaxHeight = null;
+      cachedComposerMaxHeight = null;
       syncIosViewport();
     };
     syncIosViewport();
