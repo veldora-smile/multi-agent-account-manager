@@ -4375,6 +4375,14 @@ body {
   color: #e6eee3;
 }
 
+/* Stack v0.5.72 tahap 3 (item 3): plain streaming body — raw text
+   with line breaks preserved while a reply streams; full markdown
+   replaces it at done. */
+.md-stream-plain {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 .group-msg-text.md-rendered > :first-child {
   margin-top: 0;
 }

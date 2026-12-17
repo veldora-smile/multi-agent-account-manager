@@ -782,6 +782,16 @@ document.addEventListener(
   "compositionstart",
   (ev) => {
     if (ev.target) composingElements.add(ev.target);
+    // Stack v0.5.72 tahap 3 (perf): composition frequency is one of
+    // the [perf] counters; a composing composer also counts as
+    // actively typing for the wholesale deferral gate.
+    perfCount("composition");
+    if (
+      ev.target instanceof HTMLTextAreaElement &&
+      (ev.target.id === "group-chat-input" || ev.target.id === "cue-direct-input")
+    ) {
+      lastComposerTypingAt = Date.now();
+    }
   },
   true
 );
@@ -867,16 +877,49 @@ function flushAsyncRenderOnCompositionEnd(): void {
 
 /** Request a wholesale render from an async/non-user trigger, or
  * queue `action` (state change + its render) instead of a plain
- * render. Runs synchronously when no composition is active. */
+ * render. Actions run synchronously when no composition is active.
+ *
+ * Stack v0.5.72 tahap 3 (item 5): PLAIN async renders are throttled
+ * to one per 200 ms, coalescing bursts (stream-chunk fallback,
+ * unread badge, toast paint, notice show) that used to rebuild #app
+ * per event while the user typed. The pending flag guarantees the
+ * coalesced paint still lands with the latest state; a composition
+ * starting inside the throttle window re-queues behind
+ * compositionend via flushAsyncRender's own guard. */
+const ASYNC_RENDER_THROTTLE_MS = 200;
+let asyncRenderThrottleTimer: number | undefined;
 function scheduleAsyncRender(action?: () => void): void {
-  if (!isAnyInputComposing()) {
-    if (action) action();
-    else rerenderPreservingScroll();
+  if (action) {
+    if (!isAnyInputComposing()) {
+      action();
+      return;
+    }
+    asyncRenderQueue.push(action);
+    armAsyncRenderTimer();
     return;
   }
-  if (action) asyncRenderQueue.push(action);
-  else asyncRenderPending = true;
-  armAsyncRenderTimer();
+  if (isAnyInputComposing()) {
+    asyncRenderPending = true;
+    armAsyncRenderTimer();
+    return;
+  }
+  if (asyncRenderThrottleTimer !== undefined) {
+    // Coalesced into the already-armed paint.
+    asyncRenderPending = true;
+    perfCount("asyncCoalesced");
+    return;
+  }
+  asyncRenderPending = true;
+  asyncRenderThrottleTimer = window.setTimeout(() => {
+    asyncRenderThrottleTimer = undefined;
+    if (!asyncRenderPending) return;
+    if (isAnyInputComposing()) {
+      armAsyncRenderTimer();
+      return;
+    }
+    asyncRenderPending = false;
+    rerenderPreservingScroll();
+  }, ASYNC_RENDER_THROTTLE_MS);
 }
 
 /** Stack v0.5.71 tahap 3 (keyboard nutup saat balasan masuk):
@@ -931,6 +974,9 @@ window.addEventListener("stack-ime-visibility", (ev) => {
     // Keyboard fully closed: whatever innerHeight is now (padding
     // released) is a trustworthy closed-state height.
     noteInnerHeightForKeyboardBaseline();
+    // Stack v0.5.72 tahap 3: the typing coalesce window for stream
+    // patches ends with the keyboard — paint the latest text now.
+    flushStreamBubblePatches();
   }
   logDiag(
     `[kb-ime] visible=${detail?.visible === true} bottom=${detail?.bottom ?? -1} innerH=${window.innerHeight} baseline=${innerHeightBaseline}`
@@ -943,6 +989,325 @@ function isSoftKeyboardOpen(): boolean {
   const vv = window.visualViewport;
   if (vv && window.innerHeight - vv.height > 80) return true;
   return innerHeightBaseline - window.innerHeight > 80;
+}
+
+/** Stack v0.5.72 tahap 3 (lag ngetik saat streaming, item 1):
+ * throttled [perf] instrumentation. Counters accumulate in memory
+ * and ONE summary line per minute goes to the Diagnosis log (only
+ * when something actually happened) — wholesale render count +
+ * duration, stream-patch flush count/bubbles + duration, chunk
+ * fallback fetches, composition starts, wholesale deferrals and
+ * coalesced async renders. This is the before/after evidence for
+ * items 2-5+7; it changes no behaviour. */
+const perfCounters = {
+  renders: 0,
+  renderMsTotal: 0,
+  renderMsMax: 0,
+  patches: 0,
+  patchBubbles: 0,
+  patchMsTotal: 0,
+  patchMsMax: 0,
+  fallback: 0,
+  fallbackCoalesced: 0,
+  composition: 0,
+  wholesaleDeferred: 0,
+  asyncCoalesced: 0,
+};
+type PerfCounterKey = keyof typeof perfCounters;
+let perfWindowStartedAt = Date.now();
+function perfCount(key: PerfCounterKey): void {
+  perfCounters[key] += 1;
+  maybeFlushPerfLog();
+}
+function perfNoteRender(ms: number): void {
+  perfCounters.renders += 1;
+  perfCounters.renderMsTotal += ms;
+  if (ms > perfCounters.renderMsMax) perfCounters.renderMsMax = ms;
+  maybeFlushPerfLog();
+}
+function perfNotePatch(ms: number, bubbles: number): void {
+  perfCounters.patches += 1;
+  perfCounters.patchBubbles += bubbles;
+  perfCounters.patchMsTotal += ms;
+  if (ms > perfCounters.patchMsMax) perfCounters.patchMsMax = ms;
+  maybeFlushPerfLog();
+}
+function maybeFlushPerfLog(): void {
+  const now = Date.now();
+  if (now - perfWindowStartedAt < 60_000) return;
+  const c = perfCounters;
+  const active =
+    c.renders + c.patches + c.fallback + c.composition > 0;
+  if (active) {
+    const avg = (total: number, n: number) =>
+      n > 0 ? Math.round(total / n) : 0;
+    logDiag(
+      `[perf] window=${Math.round((now - perfWindowStartedAt) / 1000)}s ` +
+        `wholesale=${c.renders} avg=${avg(c.renderMsTotal, c.renders)}ms max=${Math.round(c.renderMsMax)}ms ` +
+        `patch=${c.patches} bubbles=${c.patchBubbles} avg=${avg(c.patchMsTotal, c.patches)}ms max=${Math.round(c.patchMsMax)}ms ` +
+        `fallback=${c.fallback}+${c.fallbackCoalesced}coalesced composition=${c.composition} ` +
+        `deferred=${c.wholesaleDeferred} asyncCoalesced=${c.asyncCoalesced}`
+    );
+  }
+  for (const key of Object.keys(c) as PerfCounterKey[]) c[key] = 0;
+  perfWindowStartedAt = now;
+}
+
+/** Stack v0.5.72 tahap 3 (items 2+4): "user is typing right now"
+ * gate shared by the stream-patch coalesce and the wholesale
+ * deferral. Composer = group/direct textarea; the stamp comes from
+ * a capture-phase input listener (covers both composers without
+ * touching their bind handlers or capture/restore) plus
+ * compositionstart above. Focus is never forced here — this only
+ * reads state, so a closed keyboard stays closed. */
+let lastComposerTypingAt = 0;
+document.addEventListener(
+  "input",
+  (ev) => {
+    const el = ev.target;
+    if (
+      el instanceof HTMLTextAreaElement &&
+      (el.id === "group-chat-input" || el.id === "cue-direct-input")
+    ) {
+      lastComposerTypingAt = Date.now();
+    }
+  },
+  true
+);
+document.addEventListener("focusout", (ev) => {
+  const el = ev.target;
+  if (
+    el instanceof HTMLTextAreaElement &&
+    (el.id === "group-chat-input" || el.id === "cue-direct-input")
+  ) {
+    // Composer blurred: end the patch coalesce window now.
+    flushStreamBubblePatches();
+  }
+});
+function composerFocusedWithKeyboard(): boolean {
+  const el = document.activeElement;
+  return (
+    el instanceof HTMLTextAreaElement &&
+    (el.id === "group-chat-input" || el.id === "cue-direct-input") &&
+    isSoftKeyboardOpen()
+  );
+}
+
+/** Stack v0.5.72 tahap 3 (item 4): wholesale snapshot renders are
+ * deferred while the composer is focused, the keyboard is open and
+ * the user typed within the idle window — the rebuild then lands
+ * once typing pauses (~1 s idle), never starved past the cap.
+ * Returns the remaining delay, 0 when the gate is off. */
+const TYPING_IDLE_MS = 1000;
+const TYPING_DEFER_CAP_MS = 4000;
+function typingWholesaleDelayMs(nowMs: number, deferStartedAtMs: number): number {
+  if (!composerFocusedWithKeyboard()) return 0;
+  const idleRemaining = TYPING_IDLE_MS - (nowMs - lastComposerTypingAt);
+  if (idleRemaining <= 0) return 0;
+  const capRemaining = deferStartedAtMs
+    ? deferStartedAtMs + TYPING_DEFER_CAP_MS - nowMs
+    : TYPING_DEFER_CAP_MS;
+  return Math.max(0, Math.min(idleRemaining, capRemaining));
+}
+
+/** Stack v0.5.72 tahap 3 (item 4): snapshot changes that must NEVER
+ * wait for typing idle — a manual approval card appearing
+ * (waiting_approval / pendingApproval), a terminal status
+ * transition (done/error/needs_auth/conn_down), new media, a new
+ * message, a notice, or switching chats. Everything else (streaming
+ * status churn, quota, unread, stage labels) may defer. The
+ * auto-allow resolver is backend-side and untouched; this only
+ * decides when the already-decided state paints. */
+function snapshotHasCriticalChange(
+  prev: ManagerSnapshot | null,
+  next: ManagerSnapshot
+): boolean {
+  if (!prev) return true;
+  if (prev.notice !== next.notice) return true;
+  if (prev.activeGroupId !== next.activeGroupId) return true;
+  const isTerminal = (status: string) =>
+    status === "done" ||
+    status === "error" ||
+    status === "needs_auth" ||
+    status === "waiting_approval" ||
+    status === "conn_down";
+  const messagesCritical = (
+    prevMsgs: GroupChatMessage[],
+    nextMsgs: GroupChatMessage[]
+  ): boolean => {
+    if (prevMsgs.length !== nextMsgs.length) return true;
+    for (let i = 0; i < nextMsgs.length; i += 1) {
+      const pm = prevMsgs[i];
+      const nm = nextMsgs[i];
+      if (!pm || pm.id !== nm.id) return true;
+      if (nm.status === "waiting_approval" && pm.status !== "waiting_approval") {
+        return true;
+      }
+      if (nm.pendingApproval && !pm.pendingApproval) return true;
+      if (isTerminal(nm.status) && !isTerminal(pm.status)) return true;
+      if ((nm.media?.length ?? 0) > (pm.media?.length ?? 0)) return true;
+    }
+    return false;
+  };
+  if (prev.groupChats.length !== next.groupChats.length) return true;
+  for (const ng of next.groupChats) {
+    const pg = prev.groupChats.find((g) => g.id === ng.id);
+    if (!pg) return true;
+    if (messagesCritical(pg.messages, ng.messages)) return true;
+  }
+  const prevDirect = prev.cueDirectChats ?? [];
+  const nextDirect = next.cueDirectChats ?? [];
+  if (prevDirect.length !== nextDirect.length) return true;
+  for (const nc of nextDirect) {
+    const pc = prevDirect.find(
+      (c) =>
+        (c.providerId ?? "cue") === (nc.providerId ?? "cue") &&
+        c.accountUuid === nc.accountUuid
+    );
+    if (!pc) return true;
+    if (messagesCritical(pc.messages, nc.messages)) return true;
+  }
+  return false;
+}
+
+/** Stack v0.5.72 tahap 3 (items 2+3): the one stream-bubble patch
+ * scheduler for group + direct.
+ *  - Coalesce: while the composer is focused with the keyboard
+ *    open, patches batch for 400 ms (latest content per bubble
+ *    wins) instead of one DOM swap per 120 ms chunk; otherwise the
+ *    old per-frame rAF behaviour. Terminal/blur/keyboard-close
+ *    flush immediately.
+ *  - Cheap patch: during streaming the bubble shows plain text
+ *    (escaped, mention-highlighted, pre-wrap) — no full markdown
+ *    re-parse of the growing bubble per chunk, and partial content
+ *    never enters the markdown LRU. The wholesale render at done
+ *    paints full markdown. Copy reads msg.content from the
+ *    snapshot, so copied text stays whole either way.
+ *  - Aliases resolve once per flush per group (not per chunk);
+ *    atBottom comes from the scroll listener's cached state, not a
+ *    scrollHeight read per chunk (forced layout). */
+interface StreamBubblePatchJob {
+  content: string;
+  gid: string | null;
+  listEl: HTMLElement | null;
+  terminal: boolean;
+}
+const pendingStreamBubblePatches = new Map<HTMLElement, StreamBubblePatchJob>();
+let streamPatchRafId: number | null = null;
+let streamPatchTimer: number | undefined;
+const STREAM_PATCH_TYPING_COALESCE_MS = 400;
+/** atBottom per chat list, maintained by the scroll listener in
+ * bootstrap (noteChatListScroll) and by our own patch scrolls. */
+const chatListAtBottom = new WeakMap<HTMLElement, boolean>();
+function noteChatListScroll(el: HTMLElement): void {
+  chatListAtBottom.set(
+    el,
+    el.scrollHeight - el.scrollTop - el.clientHeight <= 64
+  );
+}
+function queueStreamBubblePatch(
+  el: HTMLElement,
+  content: string,
+  gid: string | null,
+  listEl: HTMLElement | null,
+  terminal = false
+): void {
+  const prev = pendingStreamBubblePatches.get(el);
+  pendingStreamBubblePatches.set(el, {
+    content,
+    gid,
+    listEl: listEl ?? prev?.listEl ?? null,
+    terminal: terminal || (prev?.terminal ?? false),
+  });
+  if (terminal) {
+    flushStreamBubblePatches();
+    return;
+  }
+  if (composerFocusedWithKeyboard()) {
+    if (streamPatchTimer === undefined && streamPatchRafId === null) {
+      streamPatchTimer = window.setTimeout(() => {
+        streamPatchTimer = undefined;
+        flushStreamBubblePatches();
+      }, STREAM_PATCH_TYPING_COALESCE_MS);
+    }
+    return;
+  }
+  if (streamPatchRafId === null && streamPatchTimer === undefined) {
+    streamPatchRafId = requestAnimationFrame(() => {
+      streamPatchRafId = null;
+      flushStreamBubblePatches();
+    });
+  }
+}
+function clearPendingStreamBubblePatches(): void {
+  pendingStreamBubblePatches.clear();
+  if (streamPatchTimer !== undefined) {
+    window.clearTimeout(streamPatchTimer);
+    streamPatchTimer = undefined;
+  }
+  if (streamPatchRafId !== null) {
+    cancelAnimationFrame(streamPatchRafId);
+    streamPatchRafId = null;
+  }
+}
+function flushStreamBubblePatches(): void {
+  if (streamPatchTimer !== undefined) {
+    window.clearTimeout(streamPatchTimer);
+    streamPatchTimer = undefined;
+  }
+  if (streamPatchRafId !== null) {
+    cancelAnimationFrame(streamPatchRafId);
+    streamPatchRafId = null;
+  }
+  if (pendingStreamBubblePatches.size === 0) return;
+  const startedAt = performance.now();
+  const pending = [...pendingStreamBubblePatches.entries()];
+  pendingStreamBubblePatches.clear();
+  // Mention aliases per group, resolved once for this flush from
+  // the latest snapshot (same set renderGroupRightStage uses).
+  const aliasesByGid = new Map<string, string[]>();
+  const aliasesFor = (gid: string | null): string[] => {
+    if (!gid || !snapshot) return [];
+    let aliases = aliasesByGid.get(gid);
+    if (!aliases) {
+      const group = snapshot.groupChats.find((g) => g.id === gid);
+      aliases = group
+        ? group.members.flatMap((m) => {
+            const meta = resolveMemberMeta(snapshot!, m);
+            const alias = displayAccountAlias(meta.alias);
+            const tag = memberProviderTag(m.providerId);
+            return [alias, `${alias}(${tag})`, `${tag}:${alias}`];
+          })
+        : [];
+      aliasesByGid.set(gid, aliases);
+    }
+    return aliases;
+  };
+  const listsToScroll = new Set<HTMLElement>();
+  let patched = 0;
+  for (const [el, job] of pending) {
+    if (!el.isConnected) continue;
+    el.innerHTML = job.terminal
+      ? renderMessageTextWithMentions(job.content, aliasesFor(job.gid))
+      : renderStreamingPlainText(job.content, aliasesFor(job.gid));
+    patched += 1;
+    if (job.listEl?.isConnected) listsToScroll.add(job.listEl);
+  }
+  for (const listEl of listsToScroll) {
+    const scrollKey = listEl.dataset.chatScrollKey ?? "";
+    let atBottom = chatListAtBottom.get(listEl);
+    if (atBottom === undefined) {
+      // No scroll event seen for this list yet (fresh render):
+      // measure once, then the listener keeps it current.
+      noteChatListScroll(listEl);
+      atBottom = chatListAtBottom.get(listEl) ?? true;
+    }
+    if (atBottom || forceChatScrollBottomKeys.has(scrollKey)) {
+      listEl.scrollTop = listEl.scrollHeight;
+      chatListAtBottom.set(listEl, true);
+    }
+  }
+  if (patched > 0) perfNotePatch(performance.now() - startedAt, patched);
 }
 
 /** Stack v0.5.70 (lag/double ngetik): one debounced + IME-guarded
@@ -9910,7 +10275,7 @@ async function setModal(next: ModalMode): Promise<void> {
     if (mayRefocus) {
       const el = document.querySelector<HTMLTextAreaElement>(`#${capture.id}`);
       if (el && el.dataset.composerDraftKey === capture.stamp) {
-        autoGrowComposerInput(el);
+        autoGrowComposerInput(el, true);
         el.focus({ preventScroll: true });
         const len = el.value.length;
         const start = Math.min(capture.start ?? len, len);
@@ -15077,7 +15442,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               const mediaHtml = renderGroupMessageMedia(msg.media ?? [], msg.id);
               const bodyContent =
                 msg.content.trim() || mediaHtml
-                  ? `${msg.content.trim() ? renderFoldableMessageText({ foldKey: `direct:${draftKey}:${msg.id}`, text: msg.content, memberAliases: [], eligible: msg.status === "done" && q === "", extraClass: streamInClass(msg) }) : ""}${mediaHtml}`
+                  ? `${msg.content.trim() ? renderFoldableMessageText({ foldKey: `direct:${draftKey}:${msg.id}`, text: msg.content, memberAliases: [], eligible: msg.status === "done" && q === "", extraClass: streamInClass(msg), plainStreaming: msg.status === "streaming" }) : ""}${mediaHtml}`
                   : msg.status === "sending"
                     ? `<div class="group-msg-pending">${tHtml("已建立连接，正在思考…")}${thinkingDotsHtml()}</div>`
                     : msg.status === "streaming"
@@ -17411,12 +17776,24 @@ const MARKDOWN_RENDER_CACHE_MAX = 300;
  * is a SIBLING of the text div, never inside it, so copy/select-all
  * of the text does not drag the label along. extraClass carries the
  * streaming fade-in class when the caller has one. */
+/** Stack v0.5.72 tahap 3 (item 3): cheap streaming body — escaped
+ * plain text with mention highlight, pre-wrap via .md-stream-plain.
+ * No markdown parse of the growing bubble and nothing enters the
+ * markdown LRU; full markdown paints at done. The Ngobrol marker
+ * strip matches the markdown path so it never flashes mid-stream. */
+function renderStreamingPlainText(content: string, memberAliases: string[]): string {
+  const plain = stripNgobrolMarkerForDisplay(content).replace(/\r\n/g, "\n");
+  return `<div class="md-stream-plain">${renderPlainTextWithMentions(plain, memberAliases)}</div>`;
+}
+
 function renderFoldableMessageText(opts: {
   foldKey: string;
   text: string;
   memberAliases: string[];
   eligible: boolean;
   extraClass?: string;
+  /** Streaming bubble: plain body instead of markdown (item 3). */
+  plainStreaming?: boolean;
 }): string {
   const state = decideLongMsgFold(
     opts.text.length,
@@ -17424,7 +17801,10 @@ function renderFoldableMessageText(opts: {
     expandedLongMsgIds.has(opts.foldKey)
   );
   const foldedClass = state === "folded" ? " is-folded" : "";
-  const textHtml = `<div class="group-msg-text md-rendered${opts.extraClass ?? ""}${foldedClass}">${renderMessageTextWithMentions(opts.text, opts.memberAliases)}</div>`;
+  const bodyHtml = opts.plainStreaming
+    ? renderStreamingPlainText(opts.text, opts.memberAliases)
+    : renderMessageTextWithMentions(opts.text, opts.memberAliases);
+  const textHtml = `<div class="group-msg-text md-rendered${opts.extraClass ?? ""}${foldedClass}">${bodyHtml}</div>`;
   if (state === "none") return textHtml;
   const label = state === "folded" ? t("展开全文") : t("收起");
   return `${textHtml}<button class="group-msg-read-more" type="button" data-long-msg-toggle="${escapeHtml(opts.foldKey)}" aria-expanded="${state === "expanded" ? "true" : "false"}">${escapeHtml(label)}</button>`;
@@ -17817,17 +18197,62 @@ const expandedErrorDetailMsgIds = new Set<string>();
 // rotate/resize (handleRotateOrResize), when the CSS max-height can change.
 let cachedComposerMaxHeight: number | null = null;
 
-function autoGrowComposerInput(el: HTMLTextAreaElement): void {
+/** Stack v0.5.72 tahap 3 (item 7): autoGrow used to read
+ * scrollHeight (forced layout on a dirty tree) on every keystroke,
+ * on top of the streaming patch layout. Now: unchanged value skips
+ * entirely, input-path grows coalesce into one rAF, and a composer
+ * already at max height that only grew skips the measure (it stays
+ * capped). Bind/restore/clear pass immediate=true so the rebuilt
+ * node is sized before paint, exactly as before. */
+const autoGrowState = new WeakMap<
+  HTMLTextAreaElement,
+  { value: string; heightPx: number; rafId: number | null }
+>();
+function measureAutoGrowComposerInput(el: HTMLTextAreaElement): void {
   if (cachedComposerMaxHeight === null) {
     const max = Number.parseInt(getComputedStyle(el).maxHeight, 10);
     cachedComposerMaxHeight = Number.isFinite(max) && max > 0 ? max : 132;
   }
   const limit = cachedComposerMaxHeight;
+  const prev = autoGrowState.get(el);
+  if (
+    prev &&
+    prev.heightPx >= limit &&
+    el.value.length >= prev.value.length &&
+    el.value.split("\n").length >= prev.value.split("\n").length &&
+    el.style.height === `${limit}px`
+  ) {
+    // Already capped and the text only grew: height cannot change.
+    autoGrowState.set(el, { value: el.value, heightPx: limit, rafId: null });
+    return;
+  }
   const prevHeight = el.style.height;
   el.style.height = "auto";
-  const nextHeight = `${Math.min(el.scrollHeight, limit)}px`;
+  const heightPx = Math.min(el.scrollHeight, limit);
+  const nextHeight = `${heightPx}px`;
   // Only write the height back when it actually changes.
   el.style.height = nextHeight === prevHeight ? prevHeight : nextHeight;
+  autoGrowState.set(el, { value: el.value, heightPx, rafId: null });
+}
+function autoGrowComposerInput(el: HTMLTextAreaElement, immediate = false): void {
+  const prev = autoGrowState.get(el);
+  if (prev && prev.value === el.value && el.style.height) return;
+  if (immediate) {
+    if (prev?.rafId != null) cancelAnimationFrame(prev.rafId);
+    measureAutoGrowComposerInput(el);
+    return;
+  }
+  if (prev?.rafId != null) return;
+  const rafId = requestAnimationFrame(() => {
+    const state = autoGrowState.get(el);
+    if (state) state.rafId = null;
+    if (el.isConnected) measureAutoGrowComposerInput(el);
+  });
+  autoGrowState.set(el, {
+    value: prev?.value ?? "",
+    heightPx: prev?.heightPx ?? 0,
+    rafId,
+  });
 }
 
 /** Stack v0.5.71 tahap 3 (keyboard nutup saat balasan masuk):
@@ -17906,7 +18331,7 @@ function clearComposerDraft(stamp: string): void {
     if (el && el.dataset.composerDraftKey === stamp) {
       el.value = "";
       el.scrollTop = 0;
-      autoGrowComposerInput(el);
+      autoGrowComposerInput(el, true);
     }
   }
 }
@@ -17926,7 +18351,7 @@ function restoreComposerAfterRender(
   const el = document.querySelector<HTMLTextAreaElement>(`#${capture.id}`);
   if (!el || el.dataset.composerDraftKey !== capture.stamp) return;
   if (el.value !== capture.value) el.value = capture.value;
-  autoGrowComposerInput(el);
+  autoGrowComposerInput(el, true);
   if (!refocus) return;
   el.focus({ preventScroll: true });
   const len = el.value.length;
@@ -18378,7 +18803,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 : t("{0} 正在输入…", senderDisplayName);
             const bodyContent =
               msg.content.trim() || mediaHtml
-                ? `${msg.content.trim() ? renderFoldableMessageText({ foldKey: `group:${activeGroup.id}:${msg.id}`, text: msg.content, memberAliases, eligible: msg.status === "done" && groupQ === "" && !(isReviewStageMsg && reviewRoundFinished && !showReviewStages), extraClass: streamInClass(msg) }) : ""}${mediaHtml}`
+                ? `${msg.content.trim() ? renderFoldableMessageText({ foldKey: `group:${activeGroup.id}:${msg.id}`, text: msg.content, memberAliases, eligible: msg.status === "done" && groupQ === "" && !(isReviewStageMsg && reviewRoundFinished && !showReviewStages), extraClass: streamInClass(msg), plainStreaming: msg.status === "streaming" }) : ""}${mediaHtml}`
                 : msg.status === "queued"
                   ? `<div class="group-msg-pending">${tHtml("正在协调成员次序，稍后接入发言…")}${thinkingDotsHtml()}</div>`
                   : msg.status === "sending"
@@ -19094,11 +19519,20 @@ function streamingOnlyChanges(
   return changes;
 }
 
-const pendingStreamBubbleHtml = new Map<
-  HTMLElement,
-  { content: string; memberAliases: string[] }
+/** Stack v0.5.72 tahap 3 (item 3): cached bubble/list elements for
+ * the streaming patch — querySelector over the whole message list
+ * per chunk was part of the per-chunk cost. Entries validate via
+ * isConnected (a wholesale render replaces the nodes, the next
+ * chunk re-queries once) and the map is pruned when it grows. */
+const streamBubbleElCache = new Map<
+  string,
+  { textEl: HTMLElement; listEl: HTMLElement }
 >();
-let streamBubbleRafId: number | null = null;
+function streamBubbleRowOnScreen(msgId: string): boolean {
+  return Boolean(
+    document.querySelector(`.group-msg[data-msg-id="${CSS.escape(msgId)}"]`)
+  );
+}
 
 function tryUpdateStreamingBubblesInPlace(
   snap: ManagerSnapshot,
@@ -19107,53 +19541,48 @@ function tryUpdateStreamingBubblesInPlace(
   if (changes.length === 0) return true;
   const activeGroup = snap.groupChats.find((g) => g.id === snap.activeGroupId);
   if (!activeGroup) return false;
-  const listEl = document.querySelector<HTMLElement>(
-    `.group-messages[data-chat-scroll-key="group:${CSS.escape(activeGroup.id)}"]`
-  );
-  if (!listEl) return false;
-  // Mention aliases, same set renderGroupRightStage uses for highlighting.
-  const memberAliases = activeGroup.members.flatMap((m) => {
-    const meta = resolveMemberMeta(snap, m);
-    const alias = displayAccountAlias(meta.alias);
-    const tag = memberProviderTag(m.providerId);
-    return [alias, `${alias}(${tag})`, `${tag}:${alias}`];
-  });
-  const wasAtBottom =
-    listEl.scrollHeight - listEl.scrollTop - listEl.clientHeight <= 64;
-  const forceBottom = forceChatScrollBottomKeys.has(`group:${activeGroup.id}`);
   // Resolve every target first: a missing node must fall back to a
   // full render BEFORE anything is patched.
-  const targets: Array<{ el: HTMLElement; content: string }> = [];
+  const targets: Array<{
+    el: HTMLElement;
+    content: string;
+    listEl: HTMLElement;
+  }> = [];
+  let listEl: HTMLElement | null = null;
   for (const ch of changes) {
+    const cacheKey = `${ch.gid}:${ch.msgId}`;
+    const cached = streamBubbleElCache.get(cacheKey);
+    if (cached?.textEl.isConnected && cached.listEl.isConnected) {
+      listEl = cached.listEl;
+      targets.push({ el: cached.textEl, content: ch.content, listEl });
+      continue;
+    }
+    if (!listEl?.isConnected) {
+      listEl = document.querySelector<HTMLElement>(
+        `.group-messages[data-chat-scroll-key="group:${CSS.escape(activeGroup.id)}"]`
+      );
+    }
+    if (!listEl) return false;
     const textEl = listEl.querySelector<HTMLElement>(
       `.group-msg[data-msg-id="${CSS.escape(ch.msgId)}"] .group-msg-text`
     );
     // No text node yet (still showing the "typing…" pending state) or a
     // collapsed review bubble — fall back to a full render.
     if (!textEl) return false;
-    // Stack v0.5.70 (read more): streaming again (retry) — unfold.
-    unfoldStreamingBubble(textEl);
-    targets.push({ el: textEl, content: ch.content });
+    if (streamBubbleElCache.size > 64) {
+      for (const [key, entry] of streamBubbleElCache) {
+        if (!entry.textEl.isConnected) streamBubbleElCache.delete(key);
+      }
+    }
+    streamBubbleElCache.set(cacheKey, { textEl, listEl });
+    targets.push({ el: textEl, content: ch.content, listEl });
   }
-  // Stack v0.5.65 (perf): one markdown parse per animation frame.
-  // Snapshots can arrive faster than frames; re-parsing the whole
-  // bubble per snapshot is quadratic on long replies. The latest
-  // content per bubble wins; a newer snapshot replaces the pending
-  // frame instead of queueing another parse.
-  for (const t of targets) pendingStreamBubbleHtml.set(t.el, { content: t.content, memberAliases });
-  if (streamBubbleRafId === null) {
-    streamBubbleRafId = requestAnimationFrame(() => {
-      streamBubbleRafId = null;
-      const pending = [...pendingStreamBubbleHtml.entries()];
-      pendingStreamBubbleHtml.clear();
-      for (const [el, job] of pending) {
-        if (!el.isConnected) continue;
-        el.innerHTML = renderMessageTextWithMentions(job.content, job.memberAliases);
-      }
-      if (wasAtBottom || forceBottom) {
-        listEl.scrollTop = listEl.scrollHeight;
-      }
-    });
+  for (const t of targets) {
+    // Stack v0.5.70 (read more): streaming again (retry) — unfold.
+    unfoldStreamingBubble(t.el);
+    // Items 2+3: coalesced plain-text patch (see
+    // queueStreamBubblePatch); aliases/atBottom resolve at flush.
+    queueStreamBubblePatch(t.el, t.content, activeGroup.id, t.listEl);
   }
   return true;
 }
@@ -19161,6 +19590,12 @@ function tryUpdateStreamingBubblesInPlace(
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  // Stack v0.5.72 tahap 3 (item 1): wholesale duration for [perf].
+  const perfRenderStartedAt = performance.now();
+  // The rebuild below paints the latest snapshot content (chunk
+  // handlers mutate it in place), so queued stream patches against
+  // the old nodes are dropped instead of firing into detached DOM.
+  clearPendingStreamBubblePatches();
   // Stack v0.5.42 (S1): diagnostic — a timestamped line per render
   // while the sheet is open, so the phone log can tell whether a
   // render landed inside a tap window (D1) or not (D2/D3). Paired
@@ -19457,6 +19892,7 @@ function render(): void {
   } else if (activeQuotaHoverKey) {
     hideQuotaHoverPopover();
   }
+  perfNoteRender(performance.now() - perfRenderStartedAt);
 }
 
 /** Stack v0.5.64: tap-outside / Escape closes the model dropdown
@@ -20573,7 +21009,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const input = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
       if (input) {
         input.focus({ preventScroll: true });
-        autoGrowComposerInput(input);
+        autoGrowComposerInput(input, true);
       }
     });
   });
@@ -23647,7 +24083,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     });
     // Stack v0.5.5: size the textarea to any prefilled draft (quick-task templates).
-    autoGrowComposerInput(groupInputEl);
+    autoGrowComposerInput(groupInputEl, true);
     // Stack v0.5.10 (R-1): initial state of the Review short-circuit hint
     // for a prefilled draft.
     updateReviewShortHint();
@@ -25969,7 +26405,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       // scrolled row and looked half-lost after a render).
       autoGrowComposerInput(cueDirectInput);
     });
-    if (cueDirectInput) autoGrowComposerInput(cueDirectInput);
+    if (cueDirectInput) autoGrowComposerInput(cueDirectInput, true);
     cueDirectInput?.addEventListener("dragover", (e) => {
       e.preventDefault();
     });
@@ -29105,6 +29541,9 @@ async function bootstrap(): Promise<void> {
       const el = ev.target as HTMLElement | null;
       if (el?.classList?.contains("group-messages")) {
         chatScrollActiveUntil = Date.now() + 180;
+        // Tahap 3 item 3: keep the patch scheduler's atBottom
+        // current here so a chunk never reads scrollHeight.
+        noteChatListScroll(el);
       }
     },
     { capture: true, passive: true }
@@ -29112,7 +29551,12 @@ async function bootstrap(): Promise<void> {
   const scheduleDeferredSnapshotRender = (): void => {
     if (pendingFullRenderTimer !== null) return;
     const now = Date.now();
-    if (!chatScrollDeferStartedAt) chatScrollDeferStartedAt = now;
+    // Tahap 3 item 4: a defer start left over from an earlier cycle
+    // (a critical snapshot rendered through another path meanwhile)
+    // must not make every later cap read as already expired.
+    if (!chatScrollDeferStartedAt || now - chatScrollDeferStartedAt > 10_000) {
+      chatScrollDeferStartedAt = now;
+    }
     // Stack v0.5.70: an active IME composition in ANY field also
     // defers the wholesale render — rebuilding #app destroys the
     // composing input node and the IME re-commits (double typing).
@@ -29124,7 +29568,12 @@ async function bootstrap(): Promise<void> {
         chatScrollActiveUntil,
         gestureRenderHoldUntilMs, chatScrollDeferStartedAt
       ),
-      isAnyInputComposing() ? 150 : 0
+      isAnyInputComposing() ? 150 : 0,
+      // Tahap 3 item 4: non-critical wholesale waits for typing
+      // idle (composer focused + keyboard open + just typed),
+      // capped — see typingWholesaleDelayMs. Critical snapshots
+      // never enter this path from the listener.
+      typingWholesaleDelayMs(now, chatScrollDeferStartedAt)
     );
     pendingFullRenderTimer = window.setTimeout(() => {
       pendingFullRenderTimer = null;
@@ -29133,7 +29582,8 @@ async function bootstrap(): Promise<void> {
         snapshotRenderDelayMs(Date.now(),
           chatScrollActiveUntil,
           gestureRenderHoldUntilMs, chatScrollDeferStartedAt
-        ) > 0
+        ) > 0 ||
+        typingWholesaleDelayMs(Date.now(), chatScrollDeferStartedAt) > 0
       ) {
         scheduleDeferredSnapshotRender();
         return;
@@ -29160,6 +29610,39 @@ async function bootstrap(): Promise<void> {
     content: string;
     status: string;
   }
+  // Stack v0.5.72 tahap 3 (item 5): the get_manager_state fallback
+  // is in-flight-guarded + coalesced — a burst of unpatchable
+  // chunks used to fire one full-state fetch + wholesale render per
+  // chunk (the group flood). At most one fetch runs; chunks landing
+  // during it queue exactly one more.
+  let streamFallbackInFlight = false;
+  let streamFallbackQueued = false;
+  const runStreamChunkFallback = async (): Promise<void> => {
+    if (streamFallbackInFlight) {
+      streamFallbackQueued = true;
+      perfCount("fallbackCoalesced");
+      return;
+    }
+    streamFallbackInFlight = true;
+    try {
+      do {
+        streamFallbackQueued = false;
+        perfCount("fallback");
+        snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+        // Tahap 6: fallback render queues behind an active IME
+        // composition like the snapshot path — the fetched state
+        // is already in `snapshot`, so the deferred paint shows
+        // the latest chunk, never a stale one. Tahap 3: plain
+        // async renders are also throttled/coalesced (item 5).
+        scheduleAsyncRender();
+      } while (streamFallbackQueued);
+    } catch {
+      // Next full snapshot (terminal status) still arrives.
+    } finally {
+      streamFallbackInFlight = false;
+    }
+  };
+
   await listen<StreamChunkEvent>("stream-chunk", async (event) => {
     const chunk = event.payload;
     if (!snapshot || modal.kind !== "none") return;
@@ -29170,8 +29653,16 @@ async function bootstrap(): Promise<void> {
       if (group && msg) {
         msg.content = chunk.content;
         msg.status = "streaming";
+        // Tahap 3 item 5: bubble not on screen (other group open,
+        // group list/search surface, beyond the visible cap) =
+        // in-memory patch only, exactly like the direct path —
+        // before this, every such group chunk fell through to a
+        // get_manager_state + wholesale render (the flood). Only a
+        // row that IS on screen but has no text node yet (pending
+        // state) still falls back to render the first chunk.
         patched =
           snapshot.activeGroupId !== chunk.groupId ||
+          !streamBubbleRowOnScreen(chunk.msgId) ||
           tryUpdateStreamingBubblesInPlace(snapshot, [
             { gid: chunk.groupId, msgId: chunk.msgId, content: chunk.content },
           ]);
@@ -29194,24 +29685,17 @@ async function bootstrap(): Promise<void> {
           // done+folded message) — the in-place patch only swaps
           // innerHTML, so drop the fold clip + toggle explicitly.
           unfoldStreamingBubble(textEl);
-          pendingStreamBubbleHtml.set(textEl, {
-            content: chunk.content,
-            memberAliases: [],
-          });
-          if (streamBubbleRafId === null) {
-            streamBubbleRafId = requestAnimationFrame(() => {
-              streamBubbleRafId = null;
-              const pending = [...pendingStreamBubbleHtml.entries()];
-              pendingStreamBubbleHtml.clear();
-              for (const [el, job] of pending) {
-                if (!el.isConnected) continue;
-                el.innerHTML = renderMessageTextWithMentions(
-                  job.content,
-                  job.memberAliases
-                );
-              }
-            });
-          }
+          // Tahap 3 items 2+3: same coalesced plain-text scheduler
+          // as group; a terminal chunk status (not emitted today —
+          // terminal arrives by snapshot) flushes full markdown at
+          // once instead of waiting out the typing coalesce.
+          queueStreamBubblePatch(
+            textEl,
+            chunk.content,
+            null,
+            textEl.closest<HTMLElement>(".group-messages"),
+            chunk.status !== "streaming" && chunk.status !== "sending"
+          );
           patched = true;
         } else if (
           !document.querySelector(
@@ -29228,16 +29712,7 @@ async function bootstrap(): Promise<void> {
       }
     }
     if (!patched) {
-      try {
-        snapshot = await invoke<ManagerSnapshot>("get_manager_state");
-        // Tahap 6: fallback render queues behind an active IME
-        // composition like the snapshot path — the fetched state
-        // is already in `snapshot`, so the deferred paint shows
-        // the latest chunk, never a stale one.
-        scheduleAsyncRender();
-      } catch {
-        // Next full snapshot (terminal status) still arrives.
-      }
+      await runStreamChunkFallback();
     }
   });
 
@@ -29295,6 +29770,22 @@ async function bootstrap(): Promise<void> {
     if (snapshot.activeAccount || !snapshot.switchingAccount) {
       optimisticSwitching = null;
     }
+    // Stack v0.5.72 tahap 3 (item 4): while the user is typing in a
+    // focused composer with the keyboard open, NON-critical
+    // wholesale renders wait for typing idle (capped) instead of
+    // rebuilding #app under the keystrokes. Critical changes —
+    // waiting_approval card, terminal status, new media/message,
+    // notice — are exempt and paint through the paths below; they
+    // also flush any coalesced stream patch first so the final
+    // text is never held back by the typing coalesce (item 2).
+    const criticalChange = snapshotHasCriticalChange(prevSnapshot, nextSnapshot);
+    if (criticalChange) {
+      flushStreamBubblePatches();
+    } else if (typingWholesaleDelayMs(Date.now(), 0) > 0) {
+      perfCount("wholesaleDeferred");
+      scheduleDeferredSnapshotRender();
+      return;
+    }
     if (
       snapshotRenderDelayMs(Date.now(),
         chatScrollActiveUntil,
@@ -29304,7 +29795,7 @@ async function bootstrap(): Promise<void> {
       scheduleDeferredSnapshotRender();
       return;
     }
-    if (snapshotHasStreamingMessage(nextSnapshot)) {
+    if (snapshotHasStreamingMessage(nextSnapshot) && !criticalChange) {
       if (streamingRenderTimer !== null) return;
       streamingRenderTimer = window.setTimeout(() => {
         streamingRenderTimer = null;
@@ -29313,7 +29804,8 @@ async function bootstrap(): Promise<void> {
           snapshotRenderDelayMs(Date.now(),
             chatScrollActiveUntil,
             gestureRenderHoldUntilMs, chatScrollDeferStartedAt
-          ) > 0
+          ) > 0 ||
+          typingWholesaleDelayMs(Date.now(), chatScrollDeferStartedAt) > 0
         ) {
           scheduleDeferredSnapshotRender();
           return;
