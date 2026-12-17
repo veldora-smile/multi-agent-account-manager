@@ -4351,12 +4351,28 @@ body {
   padding: 2px 0 0;
   border: none;
   background: transparent;
-  color: inherit;
+  /* Stack v0.5.71 tahap 1: sage so Read more/Show less stands apart
+     from the message text (was color:inherit + opacity .85, i.e. the
+     same colour as the body). Member bubbles: --primary is #5e7a63
+     light / #8fb398 dark, both AA on their bubble backgrounds. */
+  color: var(--primary);
   font: inherit;
   font-size: 13px;
   font-weight: 650;
-  opacity: 0.85;
+  opacity: 1;
   cursor: pointer;
+}
+/* User bubble (mobile green #5e7a63): near-white sage tint. */
+.group-bubble.user .group-msg-read-more {
+  color: #eef4ec;
+}
+/* Desktop user bubble is bright green in light mode, so the tint
+   above would vanish there; dark green in dark mode needs it back. */
+.wx-desktop .group-bubble.user .group-msg-read-more {
+  color: #2f5233;
+}
+:root[data-theme="dark"] .wx-desktop .group-bubble.user .group-msg-read-more {
+  color: #e6eee3;
 }
 
 .group-msg-text.md-rendered > :first-child {
@@ -13570,6 +13586,19 @@ body.wx-col-resizing * {
 .group-action-sheet-spotlight .group-msg-user-col,
 .direct-action-sheet-spotlight .group-msg-user-col {
   flex-shrink: 0;
+}
+/* Stack v0.5.71 tahap 1 (clone "tes" kepotong kiri): the spotlight
+   max-width:100% rules above (specificity 0,2,0) lose to
+   .mobile-shell .group-msg.user { max-width:88% } (0,3,0) because
+   the overlay lives inside .mobile-shell. The clone row was only
+   88% of the spotlight box while its non-shrinking contents stayed
+   full width, so justify-content:flex-end spilled the excess to
+   the left where overflow:hidden clipped the bubble. This 0,4,0
+   override makes the clone fill the box exactly, as designed. */
+.mobile-shell .group-action-sheet-spotlight .group-msg.user,
+.mobile-shell .direct-action-sheet-spotlight .group-msg.user {
+  width: 100%;
+  max-width: 100%;
 }
 /* Stack v0.5.38: WA-iPhone floating menu — replaces the bottom sheet
    (.group-action-sheet, deleted: it covered the bottom-most message).
