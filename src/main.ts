@@ -958,12 +958,28 @@ function flushAsyncRender(): void {
   const actions = asyncRenderQueue.splice(0, asyncRenderQueue.length);
   const needPlainRender = asyncRenderPending;
   asyncRenderPending = false;
+  // Actions always run (a surface-close finish must not wait);
+  // only the plain paint below is sheet-gated (tahap 2).
   for (const action of actions) action();
   // Actions render as part of their work (surface-close / dismiss),
   // but a queued plain render still runs after them: an action that
   // turned into a no-op meanwhile (notice already dismissed by tap)
   // must not swallow state another trigger queued a paint for.
-  if (needPlainRender) rerenderPreservingScroll();
+  if (needPlainRender) {
+    // Stack v0.5.75 tahap 2: a plain async paint (toast/unread/
+    // stream-fallback) is non-critical — while a long-press sheet
+    // is open it waits, rechecking every 250 ms, instead of
+    // rebuilding #app under the sheet (blink). The pending flag
+    // guarantees the paint still lands with the latest state once
+    // the sheet closes.
+    if (actionSheetOpen()) {
+      asyncRenderPending = true;
+      logSheetGateDefer("async-flush");
+      armAsyncRenderTimer(250);
+      return;
+    }
+    rerenderPreservingScroll();
+  }
 }
 
 function flushAsyncRenderOnCompositionEnd(): void {
@@ -995,9 +1011,11 @@ function scheduleAsyncRender(action?: () => void): void {
     armAsyncRenderTimer();
     return;
   }
-  if (isAnyInputComposing()) {
+  if (isAnyInputComposing() || actionSheetOpen()) {
+    // Tahap 2: sheet-open plain paints queue like composing ones.
     asyncRenderPending = true;
-    armAsyncRenderTimer();
+    if (actionSheetOpen()) logSheetGateDefer("async-schedule");
+    armAsyncRenderTimer(actionSheetOpen() ? 250 : 150);
     return;
   }
   if (asyncRenderThrottleTimer !== undefined) {
@@ -1010,8 +1028,9 @@ function scheduleAsyncRender(action?: () => void): void {
   asyncRenderThrottleTimer = window.setTimeout(() => {
     asyncRenderThrottleTimer = undefined;
     if (!asyncRenderPending) return;
-    if (isAnyInputComposing()) {
-      armAsyncRenderTimer();
+    if (isAnyInputComposing() || actionSheetOpen()) {
+      if (actionSheetOpen()) logSheetGateDefer("async-throttle");
+      armAsyncRenderTimer(actionSheetOpen() ? 250 : 150);
       return;
     }
     asyncRenderPending = false;
@@ -2291,6 +2310,30 @@ let directMenuAnimStartedAt = 0;
 let directMenuFinalPlacement: HeldMenuPlacement | null = null;
 let directSpotlightAppliedGeom: string | null = null;
 let directMenuFallbackPoint: { x: number; y: number } | null = null;
+
+/** Stack v0.5.75 tahap 2 (blink long-press): true while either
+ * long-press action sheet is open. Non-critical wholesale snapshot
+ * renders are gated until the sheet closes (see the snapshot
+ * listener + scheduleDeferredSnapshotRender in bootstrap, and the
+ * plain-async gate in scheduleAsyncRender): rebuilding #app under
+ * the open sheet re-rastered the whole message list + 16 px blur +
+ * clone and pulsed a second time ~150 ms after opening, when the
+ * 650 ms gesture hold expired inside the 260 ms enter animation.
+ * Critical changes (approval card, new media/message, terminal
+ * status, notice — snapshotHasCriticalChange) still paint, and
+ * in-place streaming patches are untouched. */
+function actionSheetOpen(): boolean {
+  return groupActionSheet !== null || directActionSheet !== null;
+}
+let lastSheetGateLogAtMs = 0;
+function logSheetGateDefer(where: string): void {
+  const now = Date.now();
+  if (now - lastSheetGateLogAtMs < 2000) return;
+  lastSheetGateLogAtMs = now;
+  logDiag(
+    `[sheet-gate] defer non-critical render where=${where} sheet=${groupActionSheet ? "group" : "direct"}`
+  );
+}
 /** Stack v0.5.45 (B6-long-press): direct text-select mode, separate
  * from the group textSelectMode{groupId} for the same reason. */
 let directTextSelectMode: {
@@ -2920,6 +2963,20 @@ function spotlightHtmlForRow(row: HTMLElement): string {
   clone.style.visibility = "";
   clone.style.removeProperty("contain-intrinsic-size");
   if (clone.style.display === "none") clone.style.display = "";
+  // Stack v0.5.75 tahap 2: the clone must not replay transient
+  // gesture/entry state — .is-new re-runs the bubble-in animation
+  // (a blink source on a just-arrived message), .lp-pressing keeps
+  // the 0.98 press scale, and a leftover .swipe-reply-hint paints
+  // the reply icon inside the spotlight. The swiping classes only
+  // carry transition:none/will-change; strip them too so the clone
+  // never inherits a mid-swipe paint state.
+  clone.classList.remove("is-new", "lp-pressing");
+  clone
+    .querySelectorAll(".is-new, .lp-pressing, .swiping, .direct-swiping")
+    .forEach((el) =>
+      el.classList.remove("is-new", "lp-pressing", "swiping", "direct-swiping")
+    );
+  clone.querySelectorAll(".swipe-reply-hint").forEach((el) => el.remove());
   // Stack v0.5.70 (read more): the clone always shows the FULL text —
   // strip the fold clip and drop the toggle button, or select-all in
   // the sheet would hide its lower handle under the fold. One place,
@@ -31540,7 +31597,17 @@ async function bootstrap(): Promise<void> {
     },
     { capture: true, passive: true }
   );
-  const scheduleDeferredSnapshotRender = (minDelayMs = 0): void => {
+  // Stack v0.5.75 tahap 2: a deferred paint that carries a critical
+  // change (approval/media/terminal/notice) must still land while a
+  // long-press sheet is open; a non-critical one waits for the sheet
+  // to close. The flag only ever upgrades while a paint is pending
+  // and clears when a wholesale render actually paints.
+  let deferredSnapshotCritical = false;
+  const scheduleDeferredSnapshotRender = (
+    minDelayMs = 0,
+    critical = false
+  ): void => {
+    if (critical) deferredSnapshotCritical = true;
     if (pendingFullRenderTimer !== null) return;
     const now = Date.now();
     // Tahap 3 item 4: a defer start left over from an earlier cycle
@@ -31570,6 +31637,15 @@ async function bootstrap(): Promise<void> {
     );
     pendingFullRenderTimer = window.setTimeout(() => {
       pendingFullRenderTimer = null;
+      // Tahap 2 sheet gate: recheck at fire time — this timer may
+      // have been armed before the sheet opened (scroll/gesture/
+      // typing deferral, streaming wholesale coalesce). Poll at
+      // 250 ms until the sheet closes; critical paints pass.
+      if (actionSheetOpen() && !deferredSnapshotCritical) {
+        logSheetGateDefer("deferred-timer");
+        scheduleDeferredSnapshotRender(250);
+        return;
+      }
       if (
         isAnyInputComposing() ||
         snapshotRenderDelayMs(Date.now(),
@@ -31582,6 +31658,7 @@ async function bootstrap(): Promise<void> {
         return;
       }
       chatScrollDeferStartedAt = 0;
+      deferredSnapshotCritical = false;
       lastFullRenderAt = Date.now();
       render();
     }, delay);
@@ -31818,19 +31895,41 @@ async function bootstrap(): Promise<void> {
       scheduleDeferredSnapshotRender();
       return;
     }
+    // Stack v0.5.75 tahap 2 (blink): while a long-press sheet is
+    // open, a NON-critical snapshot never rebuilds #app — it waits
+    // (250 ms poll in the deferred timer) until the sheet closes,
+    // however long that takes; the 650 ms gesture hold expiring
+    // mid-enter-animation was the second pulse. Critical changes
+    // (approval card, new media/message, terminal, notice) fall
+    // through and paint; streaming bubbles already patched in
+    // place above and keep patching while the sheet is open.
+    if (!criticalChange && actionSheetOpen()) {
+      perfCount("wholesaleDeferred");
+      logSheetGateDefer("snapshot-listener");
+      scheduleDeferredSnapshotRender(250);
+      return;
+    }
     if (
       snapshotRenderDelayMs(Date.now(),
         chatScrollActiveUntil,
         gestureRenderHoldUntilMs, chatScrollDeferStartedAt
       ) > 0
     ) {
-      scheduleDeferredSnapshotRender();
+      scheduleDeferredSnapshotRender(0, criticalChange);
       return;
     }
     if (snapshotHasStreamingMessage(nextSnapshot) && !criticalChange) {
       if (streamingRenderTimer !== null) return;
       streamingRenderTimer = window.setTimeout(() => {
         streamingRenderTimer = null;
+        // Tahap 2: this coalesce only ever carries non-critical
+        // streaming churn — if a sheet opened meanwhile, hand the
+        // paint to the sheet-gated deferred timer.
+        if (actionSheetOpen()) {
+          logSheetGateDefer("streaming-timer");
+          scheduleDeferredSnapshotRender(250);
+          return;
+        }
         if (
           isAnyInputComposing() ||
           snapshotRenderDelayMs(Date.now(),
@@ -31864,16 +31963,25 @@ async function bootstrap(): Promise<void> {
     // Stack v0.5.70: never rebuild #app mid-IME-composition (any
     // field) — defer; the deferred timer rechecks until it ends.
     if (isAnyInputComposing()) {
-      scheduleDeferredSnapshotRender();
+      scheduleDeferredSnapshotRender(0, criticalChange);
       return;
     }
     const nowMs = Date.now();
     if (nowMs - lastFullRenderAt >= 150) {
       lastFullRenderAt = nowMs;
+      deferredSnapshotCritical = false;
       render();
     } else if (pendingFullRenderTimer === null) {
+      // Tahap 2: remember if this burst paint is critical, so the
+      // sheet gate lets it through when the timer fires.
+      if (criticalChange) deferredSnapshotCritical = true;
       pendingFullRenderTimer = window.setTimeout(() => {
         pendingFullRenderTimer = null;
+        if (actionSheetOpen() && !deferredSnapshotCritical) {
+          logSheetGateDefer("burst-timer");
+          scheduleDeferredSnapshotRender(250);
+          return;
+        }
         if (
           isAnyInputComposing() ||
           snapshotRenderDelayMs(Date.now(),
@@ -31884,6 +31992,7 @@ async function bootstrap(): Promise<void> {
           scheduleDeferredSnapshotRender();
           return;
         }
+        deferredSnapshotCritical = false;
         lastFullRenderAt = Date.now();
         // Scroll positions are saved fresh here, right before the
         // rebuild — not at snapshot-arrival time — so a scroll the
