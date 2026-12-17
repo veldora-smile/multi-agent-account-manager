@@ -14980,6 +14980,16 @@ button.direct-msg-quote {
   right: auto;
 }
 
+/* Stack v0.5.75 tahap 1: the browser owns vertical scroll on message
+   rows/bubbles (touchcancel = swipe cancelled, desired); horizontal
+   swipe-reply is classified in JS (classifySwipeGesture). A
+   horizontally scrollable pre/table inside the bubble is its own
+   scroll container, so its horizontal pan is not intersected away. */
+.group-msg,
+.group-bubble {
+  touch-action: pan-y;
+}
+
 /* Long-press press feedback (removed before clone capture). */
 .group-bubble {
   transition: transform var(--motion-fast) var(--ease-out);

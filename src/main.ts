@@ -2365,21 +2365,66 @@ function computeDirectSheetLayout(rowRect: HeldSpotlightRect, contentHeight: num
   return computeFinalSpotlightLayout(rowRect, contentHeight, menuSize, vw, vh);
 }
 
-/** Stack v0.5.45 (B6-long-press): swipe-to-reply slide for a finger
- * dx — damped, capped at 80 px. Stack v0.5.46: direction flipped to
- * RIGHT like WhatsApp and the group swipe (user decision); never
+/** Swipe-to-reply slide for a finger dx — damped, capped at 80 px.
+ * Direction RIGHT like WhatsApp (user decision, v0.5.46); never
  * leftward. Pure, Node-tested. */
-function directSwipeSlidePx(dx: number): number {
+function swipeSlidePx(dx: number): number {
   if (!Number.isFinite(dx) || dx <= 0) return 0;
   return Math.min(dx * 0.45, 80);
 }
 
-/** Stack v0.5.45 (B6-long-press): release past 60 px right within
- * 800 ms arms the reply (mirrors the group swipe threshold).
- * Pure, Node-tested. */
-function directSwipeShouldFire(dx: number, dtMs: number): boolean {
-  return Number.isFinite(dx) && dx > 60 && dtMs >= 0 && dtMs < 800;
+/** Stack v0.5.75 tahap 1: ONE swipe/long-press gesture classifier
+ * for group + direct rows. The old rule (engage dx>10 && |dx|>|dy|,
+ * fire dx>60 within 800 ms, no axis lock) let a diagonal thumb arc
+ * while scrolling engage at dx=11/dy=10 and still fire after
+ * travelling hundreds of px down — scrolls kept arming reply.
+ *  - engage: dx >= 20 && dx >= 1.8*|dy| (clear horizontal intent);
+ *  - vertical-reject lock: |dy| >= 12 && |dy| >= |dx| before engage
+ *    kills the gesture for good (the browser owns vertical scroll,
+ *    touch-action: pan-y); after engage, |dy| > 48 || |dy| > dx
+ *    cancels it the same way;
+ *  - fire: dx > 60 && dx >= 1.5*|dy| on release within 600 ms
+ *    (the 60 px distance stays, so discoverability does not drop).
+ * Pure, Node-tested (matrix in the tahap 1 commit report). */
+type SwipeGestureState = "pending" | "engaged" | "rejected";
+function classifySwipeGesture(
+  dx: number,
+  dy: number,
+  prev: SwipeGestureState
+): SwipeGestureState {
+  if (prev === "rejected") return "rejected";
+  const ady = Math.abs(dy);
+  if (prev === "engaged") {
+    return ady > 48 || ady > dx ? "rejected" : "engaged";
+  }
+  if (ady >= 12 && ady >= Math.abs(dx)) return "rejected";
+  if (dx >= 20 && dx >= 1.8 * ady) return "engaged";
+  return "pending";
 }
+
+function swipeGestureShouldFire(dx: number, dy: number, dtMs: number): boolean {
+  return (
+    Number.isFinite(dx) &&
+    Number.isFinite(dy) &&
+    dx > 60 &&
+    dx >= 1.5 * Math.abs(dy) &&
+    dtMs >= 0 &&
+    dtMs < 600
+  );
+}
+
+/** Stack v0.5.75 tahap 1: group swipe and group long-press live in
+ * two separate bindings (row vs bubble) with no shared closure —
+ * that is how hold-500 ms (sheet opens) then slide right used to
+ * arm reply BEHIND the sheet (bug, not a feature; direct already
+ * had mutual exclusion in one handler). These two registries are
+ * the bridge: openSheet cancels the row's swipe through the map,
+ * and finishSwipe refuses to fire for a gesture whose long-press
+ * already fired (timestamp cleared on the next touchstart, so a
+ * later honest swipe is never blocked). Re-registered on every
+ * bindEvents pass; a stale entry only touches a detached node. */
+const groupSwipeCancelByMsgId = new Map<string, () => void>();
+const groupLpFiredAtByMsgId = new Map<string, number>();
 
 /** Stack v0.5.45 (B6-long-press): composer-preview snippet cap for
  * a quoted direct message (the prompt snippet is capped again in
@@ -22962,17 +23007,22 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   // Stack v0.5.7 (item 10): swipe right on a member's bubble to reply.
   // The bubble follows the finger (translateX with damping, max ~80px)
   // and a reply icon fades in behind it; releasing past the threshold
-  // arms the reply, otherwise the bubble springs back smoothly. Only
-  // engages once horizontal intent is clear (|dx| > |dy|) so vertical
-  // scrolling never fights the swipe. transform only — no layout thrash.
+  // arms the reply, otherwise the bubble springs back smoothly.
+  // Stack v0.5.75 tahap 1: engage/fire/reject come from the shared
+  // classifySwipeGesture (same as direct) — a diagonal scroll arc no
+  // longer engages, vertical travel after engage cancels, and a
+  // long-press that already fired (or an open sheet) can never arm
+  // reply behind the sheet. transform only — no layout thrash.
   document.querySelectorAll<HTMLElement>(".group-msg.assistant").forEach((el) => {
     const col = el.querySelector<HTMLElement>(".group-msg-col");
     if (!col) return;
+    const msgId = el.dataset.msgId;
     let startX = 0;
     let startY = 0;
     let startT = 0;
-    let swiping = false;
+    let gesture: SwipeGestureState = "pending";
     let lastDx = 0;
+    let lastDy = 0;
     let hintEl: HTMLElement | null = null;
     const ensureHint = (): HTMLElement => {
       if (!hintEl) {
@@ -23001,9 +23051,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         setSlide(0);
       }
       if (hintEl) hintEl.style.opacity = "0";
-      swiping = false;
       lastDx = 0;
+      lastDy = 0;
     };
+    // Tahap 1: openSheet (timer AND contextmenu paths) cancels this
+    // row's swipe through the registry — slide back, gesture dead
+    // until the next touchstart.
+    if (msgId) {
+      groupSwipeCancelByMsgId.set(msgId, () => {
+        gesture = "rejected";
+        resetSlide(false);
+      });
+    }
     el.addEventListener(
       "touchstart",
       (e) => {
@@ -23011,8 +23070,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         startX = t0.clientX;
         startY = t0.clientY;
         startT = Date.now();
-        swiping = false;
+        // A fresh gesture clears the previous long-press mark; the
+        // mark is only re-set if THIS press fires the sheet.
+        if (msgId) groupLpFiredAtByMsgId.delete(msgId);
+        gesture = groupActionSheet ? "rejected" : "pending";
         lastDx = 0;
+        lastDy = 0;
         col.style.transition = "";
         ensureHint();
       },
@@ -23021,43 +23084,77 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     el.addEventListener(
       "touchmove",
       (e) => {
+        if (gesture === "rejected") return;
+        if (groupActionSheet) {
+          gesture = "rejected";
+          resetSlide(false);
+          return;
+        }
         const t0 = e.changedTouches[0];
         const dx = t0.clientX - startX;
         const dy = t0.clientY - startY;
-        if (!swiping) {
-          if (dx > 10 && Math.abs(dx) > Math.abs(dy)) {
-            swiping = true;
-            col.classList.add("swiping");
-            holdSnapshotRenders(300); // 0.5.48 (A)
-          } else {
+        if (gesture === "pending") {
+          // A horizontally scrollable code/table block keeps its own
+          // scroll — swipe-reply does not hijack it (direct parity;
+          // group used to steal the code/table slide).
+          const scroller = (e.target as HTMLElement | null)?.closest?.("pre, table") as HTMLElement | null;
+          if (scroller && scroller.scrollWidth > scroller.clientWidth + 4) {
+            gesture = "rejected";
             return;
           }
         }
+        const next = classifySwipeGesture(dx, dy, gesture);
+        if (next === "rejected") {
+          const wasEngaged = gesture === "engaged";
+          gesture = "rejected";
+          if (wasEngaged) resetSlide(true);
+          return;
+        }
+        if (next === "pending") return;
+        if (gesture !== "engaged") {
+          col.classList.add("swiping");
+          holdSnapshotRenders(300); // 0.5.48 (A)
+        }
+        gesture = "engaged";
         if (dx <= 0) {
           setSlide(0);
           lastDx = 0;
+          lastDy = dy;
           return;
         }
         e.preventDefault();
         holdSnapshotRenders(300); // 0.5.48 (A): bubble stays with finger
         lastDx = dx;
-        setSlide(Math.min(dx * 0.45, 80));
+        lastDy = dy;
+        setSlide(swipeSlidePx(dx));
       },
       { passive: false }
     );
     const finishSwipe = () => {
-      if (!swiping) return;
-      const fired = lastDx > 60 && Date.now() - startT < 800;
+      if (gesture !== "engaged") return;
+      gesture = "pending";
+      // Tahap 1 mutual exclusion: a long-press that fired for this
+      // same gesture (sheet open, or openSheet early-returned) never
+      // arms reply on release — direct parity.
+      const lpFiredThisGesture = msgId
+        ? groupLpFiredAtByMsgId.has(msgId)
+        : false;
+      const fired =
+        !lpFiredThisGesture &&
+        !groupActionSheet &&
+        swipeGestureShouldFire(lastDx, lastDy, Date.now() - startT);
       resetSlide(true);
       if (fired) {
-        const msgId = el.dataset.msgId;
         const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
         const msg = activeGroup?.messages.find((m) => m.id === msgId);
         if (msg) startGroupReply(state, msg);
       }
     };
     el.addEventListener("touchend", finishSwipe, { passive: true });
-    el.addEventListener("touchcancel", () => resetSlide(false), { passive: true });
+    el.addEventListener("touchcancel", () => {
+      gesture = "pending";
+      resetSlide(false);
+    }, { passive: true });
   });
 
   // Stack v0.5.6 (item 6): cancel the pending reply in the composer.
@@ -23173,7 +23270,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (!msgId) return;
     let lpTimer: ReturnType<typeof setTimeout> | null = null;
     let lpFired = false;
+    let lpStartX = 0;
+    let lpStartY = 0;
     const openSheet = () => {
+      // Stack v0.5.75 tahap 1: opening the sheet (timer or
+      // contextmenu) cancels this row's swipe and marks the gesture
+      // long-press-fired, so sliding right after the sheet opens
+      // can never arm reply behind it. Runs before every early
+      // return below — even a refused open must not leave an armed
+      // swipe. Also clears any slide transform before clone capture.
+      groupLpFiredAtByMsgId.set(msgId, Date.now());
+      groupSwipeCancelByMsgId.get(msgId)?.();
       // Stack v0.5.46 (motion): press feedback ends before the clone
       // is captured/measured, so the spotlight geometry is untouched.
       row.classList.remove("lp-pressing");
@@ -23342,7 +23449,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         // Stack v0.5.39 (B2): remember the press point — if the row
         // rect is gone when the sheet opens, the menu goes here.
         const touch = e.touches[0];
-        if (touch) heldMenuFallbackPoint = { x: touch.clientX, y: touch.clientY };
+        if (touch) {
+          heldMenuFallbackPoint = { x: touch.clientX, y: touch.clientY };
+          lpStartX = touch.clientX;
+          lpStartY = touch.clientY;
+        }
         lpFired = false;
         // Stack v0.5.41 (S1): no long-press sheet on the bubble being
         // text-selected — the user is dragging the native handles.
@@ -23364,7 +23475,24 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         lpTimer = null;
       }
     };
-    bubble.addEventListener("touchmove", cancelLp, { passive: true });
+    // Stack v0.5.75 tahap 1: cancel the long-press only past 8 px of
+    // travel (direct parity, 6 px there) — the old any-touchmove
+    // cancel made the group sheet die on 1 px of finger jitter.
+    // 8 px still cancels well before swipe engage (dx >= 20).
+    bubble.addEventListener(
+      "touchmove",
+      (e) => {
+        const touch = e.changedTouches[0];
+        if (!touch) return;
+        if (
+          Math.abs(touch.clientX - lpStartX) > 8 ||
+          Math.abs(touch.clientY - lpStartY) > 8
+        ) {
+          cancelLp();
+        }
+      },
+      { passive: true }
+    );
     bubble.addEventListener("touchcancel", cancelLp);
     bubble.addEventListener("touchend", (e) => {
       cancelLp();
@@ -23383,6 +23511,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (textSelectMode?.msgId === msgId) return;
       // Stack v0.5.39 (B2): press point for the menu fallback (desktop).
       heldMenuFallbackPoint = { x: e.clientX, y: e.clientY };
+      // Tahap 1: contextmenu is a long-press too — mark it fired so
+      // the release cannot arm swipe-reply (openSheet also cancels).
+      lpFired = true;
       openSheet();
     });
   });
@@ -23391,7 +23522,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   // opens the slim direct sheet, swipe-right arms reply-quote
   // (WA/Telegram). Separate from the group bindings above; group
   // rows never carry data-direct-chat-key. Vertical scroll wins
-  // unless horizontal intent is clear (|dx| > |dy| past 10 px);
+  // unless horizontal intent is clear (shared classifySwipeGesture,
+  // tahap 1: engage dx>=20 && dx>=1.8|dy|, vertical-reject lock);
   // a fired swipe/long-press suppresses the synthetic click so a
   // file card / image underneath never opens by accident.
   document.querySelectorAll<HTMLElement>(".group-msg[data-direct-chat-key]").forEach((row) => {
@@ -23405,8 +23537,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     let startX = 0;
     let startY = 0;
     let startT = 0;
-    let swiping = false;
+    let gesture: SwipeGestureState = "pending";
     let lastDx = 0;
+    let lastDy = 0;
     let suppressClickUntil = 0;
     let hintEl: HTMLElement | null = null;
     const ensureHint = (): HTMLElement => {
@@ -23438,10 +23571,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       }
       if (hintEl) hintEl.style.opacity = "0";
-      swiping = false;
       lastDx = 0;
+      lastDy = 0;
     };
     const openDirectSheet = () => {
+      // Tahap 1: opening the sheet cancels any swipe in flight
+      // (timer and contextmenu paths both land here).
+      gesture = "rejected";
+      resetSlide(false);
       row.classList.remove("lp-pressing");
       if (directActionSheet && directActionSheet.msgId === msgId) return;
       const msg = findDirectMessage(chatKey, msgId);
@@ -23518,8 +23655,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         startX = touch.clientX;
         startY = touch.clientY;
         startT = Date.now();
-        swiping = false;
+        gesture = directActionSheet ? "rejected" : "pending";
         lastDx = 0;
+        lastDy = 0;
         lpFired = false;
         if (col) col.style.transition = "";
         ensureHint();
@@ -23547,28 +23685,45 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           row.classList.remove("lp-pressing");
         }
         if (directTextSelectMode?.msgId === msgId) return;
-        if (!swiping) {
-          if (dx > 10 && Math.abs(dx) > Math.abs(dy)) {
-            // A horizontally scrollable code/table block keeps its
-            // own scroll — swipe-reply does not hijack it.
-            const scroller = (e.target as HTMLElement | null)?.closest?.("pre, table") as HTMLElement | null;
-            if (scroller && scroller.scrollWidth > scroller.clientWidth + 4) return;
-            swiping = true;
-            col?.classList.add("direct-swiping");
-            holdSnapshotRenders(300); // 0.5.48 (A)
-          } else {
+        if (gesture === "rejected") return;
+        if (lpFired || directActionSheet) {
+          gesture = "rejected";
+          resetSlide(false);
+          return;
+        }
+        if (gesture === "pending") {
+          // A horizontally scrollable code/table block keeps its
+          // own scroll — swipe-reply does not hijack it.
+          const scroller = (e.target as HTMLElement | null)?.closest?.("pre, table") as HTMLElement | null;
+          if (scroller && scroller.scrollWidth > scroller.clientWidth + 4) {
+            gesture = "rejected";
             return;
           }
         }
+        const next = classifySwipeGesture(dx, dy, gesture);
+        if (next === "rejected") {
+          const wasEngaged = gesture === "engaged";
+          gesture = "rejected";
+          if (wasEngaged) resetSlide(true);
+          return;
+        }
+        if (next === "pending") return;
+        if (gesture !== "engaged") {
+          col?.classList.add("direct-swiping");
+          holdSnapshotRenders(300); // 0.5.48 (A)
+        }
+        gesture = "engaged";
         if (dx <= 0) {
           setSlide(0);
           lastDx = 0;
+          lastDy = dy;
           return;
         }
         e.preventDefault();
         holdSnapshotRenders(300); // 0.5.48 (A)
         lastDx = dx;
-        setSlide(directSwipeSlidePx(dx));
+        lastDy = dy;
+        setSlide(swipeSlidePx(dx));
       },
       { passive: false }
     );
@@ -23584,8 +23739,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         e.preventDefault();
         return;
       }
-      if (!swiping) return;
-      const fired = directSwipeShouldFire(lastDx, Date.now() - startT);
+      if (gesture !== "engaged") return;
+      gesture = "pending";
+      const fired =
+        !directActionSheet &&
+        swipeGestureShouldFire(lastDx, lastDy, Date.now() - startT);
       resetSlide(true);
       if (fired) {
         suppressClickUntil = Date.now() + 400;
@@ -23600,6 +23758,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         window.clearTimeout(lpTimer);
         lpTimer = null;
       }
+      gesture = "pending";
       resetSlide(false);
     });
     bubble.addEventListener("contextmenu", (e) => {
@@ -23607,6 +23766,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (lpFired) return;
       if (directTextSelectMode?.msgId === msgId) return;
       directMenuFallbackPoint = { x: e.clientX, y: e.clientY };
+      // Tahap 1: contextmenu counts as long-press-fired, so the
+      // release cannot arm swipe-reply behind the sheet.
+      lpFired = true;
       openDirectSheet();
     });
     row.addEventListener(
