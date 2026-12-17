@@ -1855,6 +1855,34 @@ interface GlobalSearchHit {
   createdAtMs: number;
 }
 
+/** Stack v0.5.73 tahap 5: highlight every occurrence of the search
+ * query in a snippet/name, XSS-safe. Matches are located on the
+ * RAW text with a regex-escaped literal query (case-insensitive),
+ * then each segment — matched or not — is HTML-escaped before the
+ * <mark> tags are added, so neither the text nor the query can
+ * inject markup. (Escaping the whole string first and regexing the
+ * escaped form would also corrupt entities: query "amp" would
+ * match inside "&amp;".) Queries under 2 characters never
+ * highlight, matching the content-search minimum. Pure;
+ * node-tested verbatim. */
+function highlightSearchText(text: string, rawQuery: string): string {
+  const q = rawQuery.trim();
+  if (q.length < 2) return escapeHtml(text);
+  const pattern = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const re = new RegExp(pattern, "gi");
+  let out = "";
+  let last = 0;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(text)) !== null) {
+    out += escapeHtml(text.slice(last, m.index));
+    out += `<mark class="search-mark">${escapeHtml(m[0])}</mark>`;
+    last = m.index + m[0].length;
+    if (m[0].length === 0) re.lastIndex += 1;
+  }
+  out += escapeHtml(text.slice(last));
+  return out;
+}
+
 function makeSearchSnippet(content: string, queryLower: string): string {
   const flat = content.replace(/\s+/g, " ").trim();
   const idx = flat.toLowerCase().indexOf(queryLower);
@@ -6665,7 +6693,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(g.name)}</span>
+              <span class="wx-chat-name">${highlightSearchText(g.name, query)}</span>
               ${g.muted ? `<span class="wx-mute-icon" title="${tHtml("已静音")}">${ICON_MUTE}</span>` : ""}
               <span class="wx-brand-tag group">${tHtml("群({0})", g.members.length)}</span>
               <span class="wx-chat-time">${escapeHtml(formatShortTime(lastTs))}</span>
@@ -6746,7 +6774,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(displayAccountAlias(acc.alias))}</span>
+              <span class="wx-chat-name">${highlightSearchText(displayAccountAlias(acc.alias), query)}</span>
               ${mutedChatIds.has(id) ? `<span class="wx-mute-icon" title="${tHtml("已静音")}">${ICON_MUTE}</span>` : ""}
               <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(t(prov.shortName))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
@@ -6804,7 +6832,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
+              <span class="wx-chat-name">${highlightSearchText(ext.name, query)}</span>
               ${mutedChatIds.has(id) ? `<span class="wx-mute-icon" title="${tHtml("已静音")}">${ICON_MUTE}</span>` : ""}
               ${extBadgeHtml(ext)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
@@ -6864,11 +6892,11 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
               return `
                 <button class="wx-search-hit-row" ${attrs} type="button">
                   <div class="wx-search-hit-top">
-                    <span class="wx-search-hit-name">${escapeHtml(h.title)}</span>
+                    <span class="wx-search-hit-name">${highlightSearchText(h.title, query)}</span>
                     <span class="wx-brand-tag">${escapeHtml(h.badge)}</span>
                     <span class="wx-chat-time">${escapeHtml(formatShortTime(h.createdAtMs))}</span>
                   </div>
-                  <div class="wx-search-hit-snippet">${escapeHtml(h.snippet)}</div>
+                  <div class="wx-search-hit-snippet">${highlightSearchText(h.snippet, query)}</div>
                 </button>
               `;
             })
@@ -7004,7 +7032,7 @@ function renderDesktopContactsTab(
                                 </div>
                                 <div class="wx-contact-meta">
                                   <div class="wx-contact-name-row">
-                                    <span class="wx-contact-name">${escapeHtml(displayAccountAlias(acc.alias))}</span>
+                                    <span class="wx-contact-name">${highlightSearchText(displayAccountAlias(acc.alias), query)}</span>
                                   </div>
                                   <div class="wx-contact-sub ${presence.state === "limited" ? "limited" : isAlertSub ? "warn" : ""}">${escapeHtml(subParts.join(" · ") || t("点击打开会话"))}</div>
                                   ${renderSidebarQuotaStrip(acc, sidebarQuota)}
@@ -7064,7 +7092,7 @@ function renderDesktopContactsTab(
                             </div>
                             <div class="wx-contact-meta">
                               <div class="wx-contact-name-row">
-                                <span class="wx-contact-name">${escapeHtml(e.name)}</span>
+                                <span class="wx-contact-name">${highlightSearchText(e.name, query)}</span>
                                 ${extBadgeHtml(e)}
                               </div>
                               <div class="wx-contact-sub">${escapeHtml(e.kind === "openai_api" ? e.model || e.baseUrl : [e.command, ...e.args].join(" "))}</div>
@@ -7109,7 +7137,7 @@ function renderDesktopContactsTab(
                             </div>
                             <div class="wx-contact-meta">
                               <div class="wx-contact-name-row">
-                                <span class="wx-contact-name">${escapeHtml(g.name)}</span>
+                                <span class="wx-contact-name">${highlightSearchText(g.name, query)}</span>
                               </div>
                               <div class="wx-contact-sub">${tHtml("{0} 个成员 · {1} 条消息", g.members.length, g.messages.length)}</div>
                             </div>
@@ -7248,7 +7276,7 @@ function renderDesktopPoolsTab(state: ManagerSnapshot, query: string): string {
                  <div class="wx-contact-row" data-provider-id="${escapeHtml(a.providerId)}" data-switch-uuid="${escapeHtml(a.uuid)}">
                    <div class="wx-contact-avatar"><span>${escapeHtml(computeAvatarText(a))}</span></div>
                    <div class="wx-contact-meta">
-                     <div class="wx-contact-name">${escapeHtml(displayAccountAlias(a.alias))}</div>
+                     <div class="wx-contact-name">${highlightSearchText(displayAccountAlias(a.alias), query)}</div>
                      <div class="wx-contact-sub">${escapeHtml(a.proxyUrl || "")}</div>
                    </div>
                  </div>
@@ -14416,7 +14444,8 @@ function renderAccountRowHtml(
   isMobile: boolean,
   canReorder: boolean,
   supportsProxy: boolean,
-  supportsCookieCopy: boolean
+  supportsCookieCopy: boolean,
+  highlightQuery = ""
 ): string {
   const switchingKey = effectiveSwitchingKey(state);
   const switching = isSameKey(switchingKey, acc);
@@ -14562,7 +14591,7 @@ function renderAccountRowHtml(
         </div>
         <div class="account-meta">
           <div class="account-alias-row">
-            <span class="account-alias" title="${escapeHtml(displayAccountAlias(acc.alias))}">${escapeHtml(displayAccountAlias(acc.alias))}</span>
+            <span class="account-alias" title="${escapeHtml(displayAccountAlias(acc.alias))}">${highlightSearchText(displayAccountAlias(acc.alias), highlightQuery)}</span>
             ${proxyBadgeHtml}
             ${(acc.providerId === "hark" || acc.providerId === "muse" || acc.providerId === "dot") && acc.lightweightChat ? `<span class="proxy-badge lightweight-pill" title="${tHtml("已开启原生轻量单聊")}">${tHtml("轻量")}</span>` : ""}
             ${shortcutHint}
@@ -14746,7 +14775,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(g.name)}</span>
+              <span class="wx-chat-name">${highlightSearchText(g.name, mobileMessagesQuery)}</span>
               ${g.muted ? `<span class="wx-mute-icon" title="${tHtml("已静音")}">${ICON_MUTE}</span>` : ""}
               <span class="wx-brand-tag group">${tHtml("群({0})", g.members.length)}</span>
               ${isStreaming ? `<span class="loading-status-badge">${tHtml("回复中")}</span>` : ""}
@@ -14834,7 +14863,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(displayAccountAlias(acc.alias))}</span>
+              <span class="wx-chat-name">${highlightSearchText(displayAccountAlias(acc.alias), mobileMessagesQuery)}</span>
               ${mutedChatIds.has(accPinId) ? `<span class="wx-mute-icon" title="${tHtml("已静音")}">${ICON_MUTE}</span>` : ""}
               <span class="wx-brand-tag ${lightweight ? "proto" : "web"}">${escapeHtml(t(prov.shortName))}${lightweight ? t(" ⚡协议") : t(" · 网页")}</span>
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
@@ -14888,7 +14917,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
           </div>
           <div class="wx-chat-body">
             <div class="wx-chat-top">
-              <span class="wx-chat-name">${escapeHtml(ext.name)}</span>
+              <span class="wx-chat-name">${highlightSearchText(ext.name, mobileMessagesQuery)}</span>
               ${mutedChatIds.has(extPinId) ? `<span class="wx-mute-icon" title="${tHtml("已静音")}">${ICON_MUTE}</span>` : ""}
               ${extBadgeHtml(ext)}
               ${timeText ? `<span class="wx-chat-time">${escapeHtml(timeText)}</span>` : ""}
@@ -14946,11 +14975,11 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
               return `
                 <button class="wx-search-hit-row" ${attrs} type="button">
                   <div class="wx-search-hit-top">
-                    <span class="wx-search-hit-name">${escapeHtml(h.title)}</span>
+                    <span class="wx-search-hit-name">${highlightSearchText(h.title, mobileMessagesQuery)}</span>
                     <span class="wx-brand-tag">${escapeHtml(h.badge)}</span>
                     <span class="wx-chat-time">${escapeHtml(formatShortTime(h.createdAtMs))}</span>
                   </div>
-                  <div class="wx-search-hit-snippet">${escapeHtml(h.snippet)}</div>
+                  <div class="wx-search-hit-snippet">${highlightSearchText(h.snippet, mobileMessagesQuery)}</div>
                 </button>
               `;
             })
@@ -15075,7 +15104,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                             </div>
                             <div class="group-row-meta">
                               <div class="group-row-top">
-                                <span class="account-alias">${escapeHtml(g.name)}</span>
+                                <span class="account-alias">${highlightSearchText(g.name, mobileContactQuery)}</span>
                                 <span class="group-count-pill">${tHtml("{0}人", g.members.length)}</span>
                                 ${hasNeedsAuth ? `<span class="quota-warning-badge low">${tHtml("待授权")}</span>` : ""}
                               </div>
@@ -15151,7 +15180,8 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                               true,
                               false,
                               false,
-                              false
+                              false,
+                              mobileContactQuery
                             )
                           )
                           .join("")
@@ -15198,7 +15228,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                               <div class="avatar-wrap">${renderMemberAvatarNode(state, undefined, ext.name, "", ext.kind, ext.avatar)}</div>
                               <div class="im-chat-main">
                                 <div class="im-chat-top">
-                                  <span class="im-chat-name">${escapeHtml(ext.name)}</span>
+                                  <span class="im-chat-name">${highlightSearchText(ext.name, mobileContactQuery)}</span>
                                   ${extBadgeHtml(ext)}
                                 </div>
                                 <div class="im-chat-preview">${escapeHtml(extSubLabel(ext))}</div>
@@ -15848,7 +15878,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               // handler (looks the message up in the active group,
               // so this button was dead in direct chat).
               const metaParts = [
-                !isMobile ? `<span class="group-msg-name">${escapeHtml(cfg.displayName)}</span>` : "",
+                !isMobile ? `<span class="group-msg-name">${highlightSearchText(cfg.displayName, directSearchQuery)}</span>` : "",
                 statusPill,
                 cancelBtnHtml,
               ]
@@ -19119,7 +19149,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 <div class="group-msg assistant group-msg-collapsed${textSelectMode?.msgId === msg.id ? " text-select-active" : ""}" data-msg-id="${escapeHtml(msg.id)}">
                   <button class="group-stage-collapsed-row" data-expand-review-msg="${escapeHtml(msg.id)}" type="button">
                     ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind, meta?.ext?.avatar)}
-                    <span class="group-msg-name">${escapeHtml(senderDisplayName)}</span>
+                    <span class="group-msg-name">${highlightSearchText(senderDisplayName, groupSearchQuery)}</span>
                     <span class="group-stage-pill">${escapeHtml(localizeStageLabel(msg.stageLabel ?? ""))}</span>
                     <span class="group-stage-collapsed-preview">${escapeHtml(msg.content.trim().slice(0, 60))}</span>
                     <span class="group-stage-collapsed-hint">${tHtml("点击展开")}</span>
@@ -19284,7 +19314,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 </button>
                 <div class="group-msg-col">
                   <div class="group-msg-head">
-                    <span class="group-msg-name">${escapeHtml(senderDisplayName)}</span>
+                    <span class="group-msg-name">${highlightSearchText(senderDisplayName, groupSearchQuery)}</span>
                     ${meta ? `<span class="group-provider-tag">${escapeHtml(meta.providerShort)}</span>` : ""}
                     ${senderKey && activeGroup.leader && sameAccountKey(senderKey, activeGroup.leader) ? `<span class="group-chip-crown" title="${tHtml("Leader")}">${ICON_CROWN}</span>` : ""}
                     ${msg.autoRoutedChannel ? `<span class="group-auto-pill" title="${tHtml("由渠道按剩余额度自动选号")}">${tHtml("自动选号")}</span>` : ""}

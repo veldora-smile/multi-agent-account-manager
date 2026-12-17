@@ -10250,7 +10250,7 @@ input[type="search"]::-webkit-search-decoration {
   --wx-mob-hover: #eef2ea;
   --wx-mob-active: #e2eadf;
   --wx-mob-divider: rgba(28, 43, 30, 0.08);
-  --wx-mob-search-bg: #e8eee4;
+  --wx-mob-search-bg: #edf2e9;
   --wx-mob-text: #1d2b1f;
   --wx-mob-sub: #5d6f5f;
   --wx-mob-muted: #5f7161; /* v0.5.73 tahap 4: 2,41:1 -> 4,61:1 on bg */
@@ -16204,4 +16204,28 @@ button.direct-msg-quote {
   color: var(--chat-tone-bubble-user-text);
   font-size: 14px;
   font-weight: 700;
+}
+
+/* ===== Stack v0.5.73 tahap 5: search highlight =====
+   Sage mark, measured: light #cfe3c8 with #1d2b1f text = 10,92:1;
+   dark #47604b with #eef4ec text = 6,17:1. Inside a chat stage the
+   tone tokens take over so the mark also reads on a preset/photo
+   background that opposes the app theme. */
+.search-mark {
+  background: #cfe3c8;
+  color: #1d2b1f;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+:root[data-theme="dark"] .search-mark {
+  background: #47604b;
+  color: #eef4ec;
+}
+:root[data-chat-bg-tone="light"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) .search-mark {
+  background: #b9d6ae;
+  color: #1d2b1f;
+}
+:root[data-chat-bg-tone="dark"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) .search-mark {
+  background: #47604b;
+  color: #eef4ec;
 }
