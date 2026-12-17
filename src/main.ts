@@ -392,6 +392,9 @@ interface SettingsModalState {
   replySoundCustomDataUrl: string | null;
   clearReplySoundCustom: boolean;
   notifyOnlyWhenBackground: boolean;
+  /** Stack v0.5.73 tahap 3: chat background picked inside Settings
+   * is a Save/Cancel draft (the Me panel still applies at once). */
+  chatBgDraft: ChatBackground;
   storageInfo?: StorageInfo | null;
   /** Which storage action is running; the busy label shows only on
    * that action's button (refresh keeps both labels normal). */
@@ -3111,20 +3114,36 @@ applyTheme();
  * direct, API/CLI). Stored only in localStorage on this device —
  * never in the synced store, so sync is untouched. A photo is
  * downscaled before saving and gets a dark overlay layer so bubbles
- * stay readable. */
+ * stay readable.
+ * Stack v0.5.73 tahap 3: every preset carries a tone (light/dark);
+ * a photo is always dark tone. The tone — not the app theme —
+ * drives the text/surface tokens inside the chat stage
+ * (data-chat-bg-tone in styles.css), so a light preset under the
+ * dark app theme (or the reverse) stays readable. */
 type ChatBackground =
   | { kind: "default" }
   | { kind: "preset"; presetId: string }
   | { kind: "photo"; dataUrl: string };
+type ChatBgTone = "light" | "dark";
 const CHAT_BG_STORAGE_KEY = "maam_chat_background_v1";
-const CHAT_BG_PRESETS: Array<{ id: string; label: string; css: string; pill: string; pillText: string }> = [
-  { id: "sage", label: "Sage", css: "linear-gradient(160deg, #eef3ec, #dfe9dc 55%, #cfdfd0)", pill: "#dfe9dc", pillText: "#22301f" },
-  { id: "dark-sage", label: "Dark sage", css: "linear-gradient(160deg, #24352a, #18251d 60%, #101a14)", pill: "#18251d", pillText: "#e8f0e6" },
-  { id: "mist", label: "Mist", css: "linear-gradient(160deg, #f4f6f3, #e6ece7)", pill: "#e6ece7", pillText: "#22301f" },
-  { id: "forest", label: "Forest", css: "linear-gradient(160deg, #2e4a38, #1d3327 55%, #14241b)", pill: "#1d3327", pillText: "#e8f0e6" },
-  { id: "charcoal", label: "Charcoal", css: "linear-gradient(160deg, #2b2f2e, #191c1b)", pill: "#191c1b", pillText: "#eceeed" },
-  { id: "dusk", label: "Dusk", css: "linear-gradient(160deg, #e8e2d5, #d9dfd2 50%, #b9c8b4)", pill: "#d9dfd2", pillText: "#2c3324" },
+const CHAT_BG_PRESETS: Array<{ id: string; label: string; css: string; pill: string; pillText: string; tone: ChatBgTone }> = [
+  { id: "sage", label: "Sage", css: "linear-gradient(160deg, #eef3ec, #dfe9dc 55%, #cfdfd0)", pill: "#dfe9dc", pillText: "#22301f", tone: "light" },
+  { id: "dark-sage", label: "Dark sage", css: "linear-gradient(160deg, #24352a, #18251d 60%, #101a14)", pill: "#18251d", pillText: "#e8f0e6", tone: "dark" },
+  { id: "mist", label: "Mist", css: "linear-gradient(160deg, #f4f6f3, #e6ece7)", pill: "#e6ece7", pillText: "#22301f", tone: "light" },
+  { id: "forest", label: "Forest", css: "linear-gradient(160deg, #2e4a38, #1d3327 55%, #14241b)", pill: "#1d3327", pillText: "#e8f0e6", tone: "dark" },
+  { id: "charcoal", label: "Charcoal", css: "linear-gradient(160deg, #2b2f2e, #191c1b)", pill: "#191c1b", pillText: "#eceeed", tone: "dark" },
+  { id: "dusk", label: "Dusk", css: "linear-gradient(160deg, #e8e2d5, #d9dfd2 50%, #b9c8b4)", pill: "#d9dfd2", pillText: "#2c3324", tone: "light" },
 ];
+
+/** Pure: the tone a background choice paints with (null = default,
+ * the app theme decides). Node-tested verbatim. */
+function chatBackgroundTone(bg: ChatBackground): ChatBgTone | null {
+  if (bg.kind === "preset") {
+    return CHAT_BG_PRESETS.find((p) => p.id === bg.presetId)?.tone ?? null;
+  }
+  if (bg.kind === "photo") return "dark";
+  return null;
+}
 
 /** Pure: validate a stored background; anything unknown -> default.
  * Node-tested verbatim. */
@@ -3141,7 +3160,10 @@ function parseChatBackground(raw: string | null): ChatBackground {
     if (
       v.kind === "photo" &&
       typeof v.dataUrl === "string" &&
-      v.dataUrl.startsWith("data:image/") &&
+      // Base64 data URL only (what the canvas import produces): the
+      // value is interpolated into a CSS url("...") layer, so quotes
+      // or parentheses in stored data must never reach the stylesheet.
+      /^data:image\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=]+$/.test(v.dataUrl) &&
       v.dataUrl.length < 2_500_000
     ) {
       return { kind: "photo", dataUrl: v.dataUrl };
@@ -3159,7 +3181,11 @@ function chatBackgroundLayer(bg: ChatBackground): string | null {
     return CHAT_BG_PRESETS.find((p) => p.id === bg.presetId)?.css ?? null;
   }
   if (bg.kind === "photo") {
-    return `linear-gradient(rgba(8, 12, 10, 0.48), rgba(8, 12, 10, 0.48)), url("${bg.dataUrl}")`;
+    // Overlay 0.68 (was 0.48): measured worst case is a pure-white
+    // photo, which lands at #575a58 — dark-tone text 6.24:1, sub
+    // 5.11:1, user-bubble edge 3.46:1. At 0.48 white-photo text
+    // contrast collapsed below 3:1.
+    return `linear-gradient(rgba(8, 12, 10, 0.68), rgba(8, 12, 10, 0.68)), url("${bg.dataUrl}")`;
   }
   return null;
 }
@@ -3177,6 +3203,12 @@ let chatBgPanelOpen = false;
 function applyChatBackground(): void {
   const layer = chatBackgroundLayer(chatBackground);
   document.documentElement.dataset.chatBg = chatBackground.kind;
+  const tone = chatBackgroundTone(chatBackground);
+  if (tone) {
+    document.documentElement.dataset.chatBgTone = tone;
+  } else {
+    delete document.documentElement.dataset.chatBgTone;
+  }
   const root = document.documentElement.style;
   if (layer) {
     root.setProperty("--chat-bg-layer", layer);
@@ -3216,31 +3248,67 @@ function setChatBackground(bg: ChatBackground): boolean {
   return true;
 }
 
-function chatBackgroundLabel(): string {
-  if (chatBackground.kind === "photo") return t("My photo");
-  if (chatBackground.kind === "preset") {
+function chatBackgroundLabel(bg: ChatBackground = chatBackground): string {
+  if (bg.kind === "photo") return t("My photo");
+  if (bg.kind === "preset") {
     const preset = CHAT_BG_PRESETS.find(
-      (p) => p.id === (chatBackground as { presetId: string }).presetId
+      (p) => p.id === (bg as { presetId: string }).presetId
     );
     return preset ? t(preset.label) : t("Default background");
   }
   return t("Default background");
 }
 
-function renderChatBackgroundPanel(): string {
+/** Stack v0.5.73 tahap 3: mini preview (header pill + AI/user
+ * bubbles + composer pill) painted with the same tone tokens as the
+ * real chat stage, so what the panel shows is what the chat gets —
+ * including when the preset tone opposes the app theme. */
+function renderChatBackgroundPreview(selected: ChatBackground): string {
+  const tone = chatBackgroundTone(selected) ?? effectiveTheme();
+  const layer = chatBackgroundLayer(selected);
+  const preset =
+    selected.kind === "preset"
+      ? CHAT_BG_PRESETS.find((p) => p.id === (selected as { presetId: string }).presetId)
+      : undefined;
+  const pillBg =
+    preset?.pill ??
+    (selected.kind === "photo" ? "rgba(16, 22, 18, 0.82)" : "var(--chat-tone-chip)");
+  const pillText =
+    preset?.pillText ??
+    (selected.kind === "photo" ? "#f2f5f0" : "var(--chat-tone-text)");
+  const bgStyle = layer
+    ? `background:${layer};background-size:cover;background-position:center;`
+    : "";
+  return `
+    <div class="chat-bg-preview" data-tone="${tone}" style="${bgStyle}" aria-hidden="true">
+      <div class="chat-bg-preview-pill" style="background:${pillBg};color:${pillText}">
+        <span class="chat-bg-preview-title">Stack</span>
+        <span class="chat-bg-preview-sub">${escapeHtml(chatBackgroundLabel(selected))}</span>
+      </div>
+      <div class="chat-bg-preview-bubble ai">${tHtml("Same background for every chat")}</div>
+      <div class="chat-bg-preview-bubble user">${escapeHtml(chatBackgroundLabel(selected))}</div>
+      <div class="chat-bg-preview-composer" style="background:${pillBg};color:${pillText}">
+        <span class="chat-bg-preview-input">${tHtml("输入消息，@ 点名，/ 调出模板…")}</span>
+        <span class="chat-bg-preview-send">↑</span>
+      </div>
+    </div>`;
+}
+
+function renderChatBackgroundPanel(selected: ChatBackground = chatBackground): string {
   const swatches = CHAT_BG_PRESETS.map((preset) => {
     const active =
-      chatBackground.kind === "preset" && chatBackground.presetId === preset.id;
-    return `<button class="chat-bg-swatch${active ? " active" : ""}" type="button" data-chat-bg-preset="${preset.id}" style="background:${preset.css}" aria-label="${escapeHtml(t(preset.label))}" title="${escapeHtml(t(preset.label))}"><span>${escapeHtml(t(preset.label))}</span></button>`;
+      selected.kind === "preset" && selected.presetId === preset.id;
+    return `<button class="chat-bg-swatch${active ? " active" : ""}" type="button" data-chat-bg-preset="${preset.id}" style="background:${preset.css}" aria-label="${escapeHtml(t(preset.label))}" title="${escapeHtml(t(preset.label))}"><span style="color:${preset.pillText}">${escapeHtml(t(preset.label))}</span></button>`;
   }).join("");
   return `
     <div class="chat-bg-panel">
       <div class="chat-bg-panel-hint">${tHtml("Same background for every chat")}</div>
+      ${renderChatBackgroundPreview(selected)}
       <div class="chat-bg-swatches">${swatches}</div>
       <div class="chat-bg-actions">
         <input class="chat-bg-file-input" type="file" accept="image/*" hidden />
         <button class="btn chat-bg-photo-btn" type="button" data-chat-bg-photo="1">${tHtml("Use my photo")}</button>
-        <button class="btn" type="button" data-chat-bg-default="1" ${chatBackground.kind === "default" ? "disabled" : ""}>${tHtml("Back to default")}</button>
+        <button class="btn" type="button" data-chat-bg-default="1" ${selected.kind === "default" ? "disabled" : ""}>${tHtml("Back to default")}</button>
       </div>
     </div>`;
 }
@@ -3275,7 +3343,19 @@ async function handleChatBackgroundPhoto(file: File): Promise<void> {
     };
     img.src = url;
   });
-  if (!dataUrl || !setChatBackground({ kind: "photo", dataUrl })) {
+  if (!dataUrl) {
+    setSnapshotNotice(t("That photo could not be saved. Try a smaller photo."));
+    return;
+  }
+  // Stack v0.5.73 tahap 3: inside the Settings modal the photo is a
+  // draft like every other Settings field — it only persists on
+  // Save, and Cancel discards it. The Me panel applies at once.
+  if (modal.kind === "settings") {
+    modal.chatBgDraft = { kind: "photo", dataUrl };
+    render();
+    return;
+  }
+  if (!setChatBackground({ kind: "photo", dataUrl })) {
     setSnapshotNotice(t("That photo could not be saved. Try a smaller photo."));
     return;
   }
@@ -12788,9 +12868,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="setting-field">
             <div class="setting-field-head">
               <span class="modal-desc">${tHtml("Chat background")}</span>
-              <span class="modal-hint">${escapeHtml(chatBackgroundLabel())}</span>
+              <span class="modal-hint">${escapeHtml(chatBackgroundLabel(modal.chatBgDraft))}</span>
             </div>
-            ${renderChatBackgroundPanel()}
+            ${renderChatBackgroundPanel(modal.chatBgDraft)}
           </div>
           <div class="notify-sound-panel">
             <div class="notify-sound-row">
@@ -17080,11 +17160,11 @@ function closeModalWithKnowledgeGuard(): boolean {
 }
 
 /** Stack v0.5.71 tahap 5 (B2): snapshot of only the Save-pending
- * Settings draft fields. Immediate-effect controls (language, chat
- * background, proto-capture, clear cache / delete media) are not
- * draft, so they never mark the modal dirty. The custom-sound
- * dataUrl can be ~2.9M chars, so the snapshot carries length+hash
- * instead of a second full copy. */
+ * Settings draft fields. Immediate-effect controls (language,
+ * proto-capture, clear cache / delete media) are not draft, so they
+ * never mark the modal dirty. Chat background joined the draft in
+ * v0.5.73 tahap 3. The custom-sound dataUrl can be ~2.9M chars, so
+ * the snapshot carries length+hash instead of a second full copy. */
 function settingsDraftSnapshot(m: SettingsModalState): string {
   const dataUrlMark = (v: string | null): string | null => {
     if (!v) return null;
@@ -17112,6 +17192,12 @@ function settingsDraftSnapshot(m: SettingsModalState): string {
       ? null
       : dataUrlMark(m.replySoundCustomDataUrl),
     notifyOnlyWhenBackground: m.notifyOnlyWhenBackground,
+    chatBg:
+      m.chatBgDraft.kind === "preset"
+        ? `preset:${m.chatBgDraft.presetId}`
+        : m.chatBgDraft.kind === "photo"
+          ? `photo:${dataUrlMark(m.chatBgDraft.dataUrl)}`
+          : "default",
   });
 }
 
@@ -24440,6 +24526,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   // Stack v0.5.67: chat background (Me panel + Settings modal share
   // the panel markup; data-attribute binds cover both copies).
+  // Stack v0.5.73 tahap 3: inside Settings the pick is a draft —
+  // Save persists it, Cancel discards it (previously Cancel could
+  // not undo a background change). The Me panel applies at once.
   document.querySelector("#chat-bg-toggle-btn")?.addEventListener("click", () => {
     chatBgPanelOpen = !chatBgPanelOpen;
     render();
@@ -24447,11 +24536,23 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLButtonElement>("[data-chat-bg-preset]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const presetId = btn.dataset.chatBgPreset ?? "";
+      if (modal.kind === "settings") {
+        if (modal.saving) return;
+        modal.chatBgDraft = { kind: "preset", presetId };
+        render();
+        return;
+      }
       if (setChatBackground({ kind: "preset", presetId })) render();
     });
   });
   document.querySelectorAll<HTMLButtonElement>("[data-chat-bg-default]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (modal.kind === "settings") {
+        if (modal.saving) return;
+        modal.chatBgDraft = { kind: "default" };
+        render();
+        return;
+      }
       if (setChatBackground({ kind: "default" })) render();
     });
   });
@@ -24491,6 +24592,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       replySoundCustomDataUrl: state.settings.replySoundCustomDataUrl ?? null,
       clearReplySoundCustom: false,
       notifyOnlyWhenBackground: Boolean(state.settings.notifyOnlyWhenBackground),
+      chatBgDraft: chatBackground,
     };
     settingsModal.baseline = settingsDraftSnapshot(settingsModal);
     await setModal(settingsModal);
@@ -29136,6 +29238,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
       }
       if (saved && modal === currentModal) {
+        // Stack v0.5.73 tahap 3: the chat-background draft persists
+        // only now, with the rest of Settings. A storage failure
+        // (photo too large for localStorage) keeps the old
+        // background and says so instead of failing silently.
+        if (JSON.stringify(currentModal.chatBgDraft) !== JSON.stringify(chatBackground)) {
+          if (!setChatBackground(currentModal.chatBgDraft)) {
+            setSnapshotNotice(t("That photo could not be saved. Try a smaller photo."));
+          }
+        }
         await setModal({ kind: "none" });
       }
     } else if (currentModal.kind === "group") {

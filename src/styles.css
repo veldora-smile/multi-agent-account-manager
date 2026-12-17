@@ -15624,19 +15624,29 @@ button.direct-msg-quote {
   cursor: grab;
 }
 
-/* --- 3. Global chat background (preset/photo, all chats). --- */
-:root[data-chat-bg="preset"] .group-chat-stage,
-:root[data-chat-bg="photo"] .group-chat-stage,
+/* --- 3. Global chat background (preset/photo, all chats). ---
+   Stack v0.5.73 tahap 3: ONE layer only — the outermost stage (or
+   the direct-fullscreen overlay for API/CLI). The message list,
+   header and composer paint transparent/pill surfaces over it;
+   previously stage + messages (+ modal) each painted the layer,
+   so gradients restarted mid-screen and photos tiled twice. The
+   mobile group-settings full view is not a chat and stays plain. */
+:root[data-chat-bg="preset"] .group-chat-stage:not(.wx-mob-settings-full),
+:root[data-chat-bg="photo"] .group-chat-stage:not(.wx-mob-settings-full),
 :root[data-chat-bg="preset"] .cue-direct-stage,
 :root[data-chat-bg="photo"] .cue-direct-stage,
 :root[data-chat-bg="preset"] .cue-direct-modal,
 :root[data-chat-bg="photo"] .cue-direct-modal,
-:root[data-chat-bg="preset"] .group-messages,
-:root[data-chat-bg="photo"] .group-messages {
+:root[data-chat-bg="preset"] .inline-modal.direct-fullscreen-overlay,
+:root[data-chat-bg="photo"] .inline-modal.direct-fullscreen-overlay {
   background: var(--chat-bg-layer);
   background-size: cover;
   background-position: center;
   background-repeat: no-repeat;
+}
+:root[data-chat-bg="preset"] .group-messages,
+:root[data-chat-bg="photo"] .group-messages {
+  background: transparent;
 }
 .chat-bg-panel {
   padding: 10px 14px 14px;
@@ -15666,8 +15676,8 @@ button.direct-msg-quote {
 .chat-bg-swatch span {
   font-size: 11px;
   font-weight: 700;
-  color: #ffffff;
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  /* Stack v0.5.73 tahap 3: label color comes from the preset's
+     pillText (inline style) — white-on-light-preset was ~1.2:1. */
 }
 .chat-bg-swatch.active {
   border-color: var(--primary);
@@ -15727,12 +15737,17 @@ button.direct-msg-quote {
    Like the group chat: the chosen chat background fills the whole
    API shell including behind the pills; pills keep the group pill
    color. */
-.wx-mobile .inline-modal.direct-fullscreen-overlay,
-.wx-mobile .inline-modal.direct-fullscreen-overlay .cue-direct-modal {
+.wx-mobile .inline-modal.direct-fullscreen-overlay {
   background: var(--chat-bg-layer, var(--wx-mob-bg));
   background-size: cover;
   background-position: center;
   background-repeat: no-repeat;
+}
+/* Stack v0.5.73 tahap 3: the overlay is the single background
+   layer; the modal card inside it stays transparent so a photo or
+   gradient is painted once, not twice. */
+.wx-mobile .inline-modal.direct-fullscreen-overlay .cue-direct-modal {
+  background: transparent;
 }
 .wx-mobile .inline-modal.direct-fullscreen-overlay .cue-direct-modal .mobile-chat-back-btn,
 .wx-mobile .inline-modal.direct-fullscreen-overlay .cue-direct-modal .wx-mob-hdr-ops .wx-hdr-btn {
@@ -15901,4 +15916,281 @@ button.direct-msg-quote {
   letter-spacing: 0.04em;
   text-transform: uppercase;
   color: var(--text-sub);
+}
+
+/* ===== Stack v0.5.73 tahap 3: chat background adaptive tone =====
+   The background's tone (data-chat-bg-tone, set from the preset or
+   photo — never from the app theme) re-tokens the whole chat stage
+   locally: name/title/subtitle, composer text + placeholder,
+   divider, banner, Ngobrol bar and pill buttons all read from the
+   tone tokens, so a light preset under the dark theme (or reverse)
+   no longer paints near-white text on a near-white background.
+   Measured worst cases (gradient ends; photo = white photo under
+   the 0.68 overlay, #575a58): light tone text >= 8.45:1, sub/muted
+   >= 4.80:1, accent >= 5.07:1; dark tone text >= 5.02:1 (photo)
+   and >= 8.73:1 (presets), sub >= 5.11:1. The mini preview in the
+   background panel shares these exact tokens via data-tone. */
+:root[data-chat-bg-tone="light"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal),
+.chat-bg-preview[data-tone="light"] {
+  --chat-tone-text: #1d2b1f;
+  --chat-tone-sub: #3f5242;
+  --chat-tone-muted: #3f5242;
+  --chat-tone-accent: #35503c;
+  --chat-tone-surface: #ffffff;
+  --chat-tone-surface-2: #f2f5ee;
+  --chat-tone-chip: #f2f5ee;
+  --chat-tone-divider: rgba(29, 43, 31, 0.16);
+  --chat-tone-bubble-ai: #ffffff;
+  --chat-tone-bubble-ai-border: rgba(61, 82, 66, 0.72);
+  --chat-tone-bubble-user: #47604b;
+  --chat-tone-bubble-user-text: #ffffff;
+  --chat-tone-danger: #b91c1c;
+  --chat-tone-accent-soft: rgba(53, 80, 60, 0.16);
+  --chat-tone-bubble-user-time: rgba(255, 255, 255, 0.82);
+  --chat-tone-shadow: 0 2px 14px rgba(29, 43, 31, 0.14);
+}
+:root[data-chat-bg-tone="dark"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal),
+.chat-bg-preview[data-tone="dark"] {
+  --chat-tone-text: #eef4ec;
+  --chat-tone-sub: #d3e0d2;
+  --chat-tone-muted: #b9ccb8;
+  --chat-tone-accent: #b7d3ba;
+  --chat-tone-surface: #223028;
+  --chat-tone-surface-2: #2a362a;
+  --chat-tone-chip: #223028;
+  --chat-tone-divider: rgba(255, 255, 255, 0.16);
+  --chat-tone-bubble-ai: #33463a;
+  --chat-tone-bubble-ai-border: rgba(233, 240, 233, 0.42);
+  --chat-tone-bubble-user: #9dbfa2;
+  --chat-tone-bubble-user-text: #12200f;
+  --chat-tone-danger: #fca5a5;
+  --chat-tone-accent-soft: rgba(183, 211, 186, 0.2);
+  --chat-tone-bubble-user-time: rgba(18, 32, 15, 0.75);
+  --chat-tone-shadow: 0 2px 14px rgba(0, 0, 0, 0.4);
+}
+/* Map the tone tokens onto every token family the stage reads
+   (generic, mobile --wx-mob-*, desktop --wx-*), so components keep
+   their existing var() references and simply follow the tone. */
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) {
+  --text-main: var(--chat-tone-text);
+  --text-sub: var(--chat-tone-sub);
+  --text-muted: var(--chat-tone-muted);
+  --primary: var(--chat-tone-accent);
+  --primary-soft: var(--chat-tone-accent-soft);
+  --border: var(--chat-tone-divider);
+  --border-strong: var(--chat-tone-divider);
+  --list-bg: var(--chat-tone-surface);
+  --bg-panel: var(--chat-tone-surface);
+  --stage-bg: var(--chat-tone-surface-2);
+  --card-hover: var(--chat-tone-surface-2);
+  --card-active: var(--chat-tone-surface-2);
+  --wx-mob-text: var(--chat-tone-text);
+  --wx-mob-sub: var(--chat-tone-sub);
+  --wx-mob-muted: var(--chat-tone-muted);
+  --wx-mob-accent: var(--chat-tone-bubble-user);
+  --wx-mob-accent-deep: var(--chat-tone-accent);
+  --wx-mob-accent-soft: var(--chat-tone-accent-soft);
+  --wx-mob-accent-text: var(--chat-tone-bubble-user-text);
+  --wx-mob-surface: var(--chat-tone-surface);
+  --wx-mob-hover: var(--chat-tone-surface-2);
+  --wx-mob-active: var(--chat-tone-surface-2);
+  --wx-mob-divider: var(--chat-tone-divider);
+  --wx-mob-search-bg: var(--chat-tone-surface-2);
+  --wx-mob-bubble-user: var(--chat-tone-bubble-user);
+  --wx-mob-bubble-user-text: var(--chat-tone-bubble-user-text);
+  --wx-mob-bubble-ai: var(--chat-tone-bubble-ai);
+  --wx-mob-composer-bg: transparent;
+  --wx-mob-shadow: var(--chat-tone-shadow);
+  --wx-text: var(--chat-tone-text);
+  --wx-text-sub: var(--chat-tone-sub);
+  --wx-text-muted: var(--chat-tone-muted);
+  --wx-border: var(--chat-tone-divider);
+  --wx-card-bg: var(--chat-tone-surface);
+  --wx-input-bg: var(--chat-tone-surface);
+  --wx-header-bg: transparent;
+  --wx-composer-bg: transparent;
+  --wx-stage-bg: transparent;
+  --wx-bubble-user: var(--chat-tone-bubble-user);
+  --wx-bubble-user-text: var(--chat-tone-bubble-user-text);
+  --wx-bubble-ai: var(--chat-tone-bubble-ai);
+  --wx-accent: var(--chat-tone-accent);
+  color: var(--chat-tone-text);
+}
+/* Surfaces that hardcode a theme color instead of a token. */
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.group-chat-header, .cue-direct-header, .group-composer, .cue-direct-composer) {
+  border-color: var(--chat-tone-divider);
+}
+:root[data-chat-bg-tone] .wx-desktop :is(.group-chat-header, .cue-direct-header, .group-composer, .cue-direct-composer) {
+  background: transparent;
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) .btn:not(.primary):not(.danger):not(.danger-outline) {
+  background: var(--chat-tone-surface);
+  color: var(--chat-tone-text);
+  border-color: var(--chat-tone-divider);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.btn.primary, .group-send-btn) {
+  background: var(--chat-tone-bubble-user);
+  border-color: transparent;
+  color: var(--chat-tone-bubble-user-text);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.ghost-icon-btn, .wx-hdr-btn, .mobile-chat-back-btn, .direct-attach-btn) {
+  background: var(--chat-tone-accent-soft);
+  color: var(--chat-tone-accent);
+  border-color: transparent;
+}
+/* Bubbles keep a visible edge against every preset: firm border +
+   shadow on light tone, lighter surface + pale border on dark. */
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) .group-bubble.assistant {
+  background: var(--chat-tone-bubble-ai);
+  color: var(--chat-tone-text);
+  border: 1px solid var(--chat-tone-bubble-ai-border);
+  box-shadow: var(--chat-tone-shadow);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) .group-bubble.user {
+  background: var(--chat-tone-bubble-user);
+  color: var(--chat-tone-bubble-user-text);
+  border: 1px solid transparent;
+  box-shadow: var(--chat-tone-shadow);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) .group-bubble.user .group-msg-time {
+  color: var(--chat-tone-bubble-user-time);
+}
+/* Name / title / subtitle / divider / chips sit directly on the
+   background or the pill — tone sub, never theme muted. */
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.group-msg-name, .group-chat-title, .cue-direct-name, .wx-mob-group-title) {
+  color: var(--chat-tone-text);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.cue-direct-sub, .wx-group-count-txt, .group-chip-provider, .group-composer-hint, .chat-search-count) {
+  color: var(--chat-tone-sub);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.group-provider-tag, .chat-time-divider span, .group-target-chip, .group-member-chip, .group-reply-preview, .direct-attach-chip) {
+  background: var(--chat-tone-chip);
+  color: var(--chat-tone-sub);
+  border: 1px solid var(--chat-tone-divider);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.group-target-chip.active, .group-member-chip:hover) {
+  background: var(--chat-tone-accent-soft);
+  color: var(--chat-tone-accent);
+  border-color: var(--chat-tone-accent);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) .chat-msg-actions .mini-link-btn {
+  color: var(--chat-tone-sub);
+}
+/* Composer text + placeholder on a tone surface. */
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.group-chat-input, .chat-search-input, .wx-mob-group-search-input) {
+  background: var(--chat-tone-surface);
+  color: var(--chat-tone-text);
+  border-color: var(--chat-tone-divider);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.group-chat-input, .chat-search-input, .wx-mob-group-search-input)::placeholder {
+  color: var(--chat-tone-muted);
+  opacity: 1;
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.chat-search-bar, .wx-mob-group-search, .group-mention-menu) {
+  background: var(--chat-tone-surface);
+  color: var(--chat-tone-text);
+  border-color: var(--chat-tone-divider);
+}
+/* Banners + Ngobrol bar: solid tone chip, readable on any preset. */
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.group-ready-banner, .ngobrol-progress-bar) {
+  background: var(--chat-tone-chip);
+  color: var(--chat-tone-text);
+  border: 1px solid var(--chat-tone-divider);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) .ngobrol-stop-btn {
+  background: var(--chat-tone-surface);
+  color: var(--chat-tone-accent);
+  border-color: var(--chat-tone-divider);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) .wx-limit-banner {
+  background: var(--chat-tone-chip);
+  color: var(--chat-tone-danger);
+  border-bottom-color: var(--chat-tone-divider);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) .group-empty-chat {
+  background: var(--chat-tone-surface);
+  border-color: var(--chat-tone-divider);
+  color: var(--chat-tone-text);
+}
+
+/* Mini preview in the background panel (same tone tokens). */
+.chat-bg-preview {
+  border-radius: 16px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--chat-tone-surface-2);
+  box-shadow: inset 0 0 0 1px var(--chat-tone-divider);
+  overflow: hidden;
+}
+.chat-bg-preview-pill {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  border-radius: 999px;
+  padding: 7px 14px;
+  box-shadow: var(--chat-tone-shadow);
+}
+.chat-bg-preview-title {
+  font-size: 13px;
+  font-weight: 750;
+}
+.chat-bg-preview-sub {
+  font-size: 11px;
+  opacity: 0.85;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-bg-preview-bubble {
+  max-width: 78%;
+  border-radius: 14px;
+  padding: 7px 11px;
+  font-size: 12px;
+  line-height: 1.4;
+  box-shadow: var(--chat-tone-shadow);
+}
+.chat-bg-preview-bubble.ai {
+  align-self: flex-start;
+  background: var(--chat-tone-bubble-ai);
+  color: var(--chat-tone-text);
+  border: 1px solid var(--chat-tone-bubble-ai-border);
+  border-bottom-left-radius: 4px;
+}
+.chat-bg-preview-bubble.user {
+  align-self: flex-end;
+  background: var(--chat-tone-bubble-user);
+  color: var(--chat-tone-bubble-user-text);
+  border-bottom-right-radius: 4px;
+}
+.chat-bg-preview-composer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-radius: 999px;
+  padding: 5px 6px 5px 14px;
+  box-shadow: var(--chat-tone-shadow);
+}
+.chat-bg-preview-input {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  opacity: 0.85;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.chat-bg-preview-send {
+  flex: 0 0 auto;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--chat-tone-bubble-user);
+  color: var(--chat-tone-bubble-user-text);
+  font-size: 14px;
+  font-weight: 700;
 }
