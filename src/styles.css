@@ -56,6 +56,13 @@ body,
   background: var(--list-bg);
 }
 
+/* Stack v0.5.70 (keyboard): no overscroll chaining/pull at the root —
+   a drag that no inner scroller consumes must not move the shell. */
+html,
+body {
+  overscroll-behavior: none;
+}
+
 @keyframes maam-spin {
   to {
     transform: rotate(360deg);

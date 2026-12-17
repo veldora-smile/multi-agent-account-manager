@@ -6446,7 +6446,7 @@ function startDirectReply(
   if (!snippet) return;
   directReplyTo[chatKey] = { msgId: msg.id, senderName, snippet, replyToSnippet: selected };
   render();
-  document.querySelector<HTMLTextAreaElement>("#cue-direct-input")?.focus();
+  document.querySelector<HTMLTextAreaElement>("#cue-direct-input")?.focus({ preventScroll: true });
 }
 
 /** Stack v0.5.18 (F6): short type label for a group-message file card —
@@ -8055,7 +8055,7 @@ function startGroupReply(
     replyToSnippet: selected,
   };
   render();
-  document.querySelector<HTMLTextAreaElement>("#group-chat-input")?.focus();
+  document.querySelector<HTMLTextAreaElement>("#group-chat-input")?.focus({ preventScroll: true });
 }
 
 function resolveAccountAvatarUrl(
@@ -17969,7 +17969,8 @@ function render(): void {
     // (height < innerHeight - 80).
     const keyboardClosed =
       isMobile &&
-      accountInputSelection.id === "group-chat-input" &&
+      (accountInputSelection.id === "group-chat-input" ||
+        accountInputSelection.id === "cue-direct-input") &&
       window.visualViewport &&
       window.visualViewport.height >= window.innerHeight - 80;
     if (!keyboardClosed) {
@@ -19336,7 +19337,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#group-reply-cancel-btn")?.addEventListener("click", () => {
     if (state.activeGroupId) delete groupReplyTo[state.activeGroupId];
     render();
-    document.querySelector<HTMLTextAreaElement>("#group-chat-input")?.focus();
+    document.querySelector<HTMLTextAreaElement>("#group-chat-input")?.focus({ preventScroll: true });
   });
 
   // Stack v0.5.6 (item 2): dismiss a verification banner on the Messages
@@ -23694,7 +23695,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector("#direct-reply-cancel-btn")?.addEventListener("click", () => {
       delete directReplyTo[activeDraftKey];
       render();
-      document.querySelector<HTMLTextAreaElement>("#cue-direct-input")?.focus();
+      document.querySelector<HTMLTextAreaElement>("#cue-direct-input")?.focus({ preventScroll: true });
     });
     document.querySelector("#ext-direct-edit-btn")?.addEventListener("click", async () => {
       directHeaderMenuOpen = false;
@@ -28061,10 +28062,24 @@ async function bootstrap(): Promise<void> {
     // while the keyboard animates.
     let kbDiagLastAt = 0;
     let kbDiagWasVisible = false;
+    // Stack v0.5.70 (keyboard): --ios-vv-* is written on iOS only.
+    // Android now shrinks the WebView natively via IME insets padding
+    // in MainActivity, so binding the shell to the visual viewport
+    // there only re-created the finger-drag pan. On Android the vars
+    // are never set and the CSS fallbacks (top 0 / height 100%) are
+    // correct. The [kb-vp] log stays on all mobile for one version as
+    // phone evidence (Android keyboard open should read vvH ~= innerH,
+    // vvTop = 0). Hysteresis on iOS: enter keyboard mode past 80px of
+    // shrink, leave below 40px, so the keyboard/emoji animation does
+    // not flap the vars on and off at a single threshold.
+    const isIos = snapshot.platform === "ios";
+    let iosKeyboardVisible = false;
     const syncIosViewport = () => {
       const vv = window.visualViewport;
       if (!vv) return;
-      const keyboardVisible = vv.height < window.innerHeight - 80;
+      const shrink = window.innerHeight - vv.height;
+      iosKeyboardVisible = iosKeyboardVisible ? shrink >= 40 : shrink > 80;
+      const keyboardVisible = iosKeyboardVisible;
       const nowMs = Date.now();
       if (
         (keyboardVisible !== kbDiagWasVisible || keyboardVisible) &&
@@ -28077,6 +28092,7 @@ async function bootstrap(): Promise<void> {
         );
       }
       kbDiagWasVisible = keyboardVisible;
+      if (!isIos) return;
       if (keyboardVisible) {
         document.documentElement.style.setProperty("--ios-vv-height", `${Math.round(vv.height)}px`);
         document.documentElement.style.setProperty(
@@ -28091,7 +28107,6 @@ async function bootstrap(): Promise<void> {
     const handleRotateOrResize = () => {
       // Stack v0.5.17 (b-3): the CSS max-height can change on rotate/resize.
       cachedGroupComposerMaxHeight = null;
-      window.scrollTo(0, 0);
       syncIosViewport();
     };
     syncIosViewport();
