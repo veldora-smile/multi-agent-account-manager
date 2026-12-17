@@ -615,6 +615,10 @@ let directTopicRenameDraft = "";
 let directTopicDeleteConfirmId: string | null = null;
 let directTopicsError = "";
 let pendingScrollMessageId: string | null = null;
+/** Stack v0.5.75 tahap 5: after the next render, scroll the active
+ * in-chat search mark to center (query commit / list tap / mode
+ * switch). Prev/next are DOM-only and scroll directly. */
+let pendingChatSearchMarkScroll = false;
 let dashboardProviderFilter = "all";
 let dashboardStatusFilter: "all" | "alerts" | "available" = "all";
 let dashboardRefreshingAll = false;
@@ -880,9 +884,23 @@ interface ChatSearchState {
   mode: "navigate" | "list";
   activeMsgId: string | null;
   activeOcc: number;
+  /** Flattened occurrence index (for clamp when the active
+   * message is trimmed/deleted) + the query the active jump was
+   * committed for (a changed query re-jumps to the newest). */
+  activeFlat: number;
+  committedQuery: string;
 }
 function freshChatSearchState(): ChatSearchState {
-  return { open: false, scopeKey: "", query: "", mode: "navigate", activeMsgId: null, activeOcc: 0 };
+  return {
+    open: false,
+    scopeKey: "",
+    query: "",
+    mode: "navigate",
+    activeMsgId: null,
+    activeOcc: 0,
+    activeFlat: 0,
+    committedQuery: "",
+  };
 }
 const groupChatSearch = freshChatSearchState();
 const directChatSearch = freshChatSearchState();
@@ -899,6 +917,8 @@ function clearChatSearchQuery(state: ChatSearchState): void {
   state.mode = "navigate";
   state.activeMsgId = null;
   state.activeOcc = 0;
+  state.activeFlat = 0;
+  state.committedQuery = "";
 }
 /** Stack v0.5.70 (lag/double ngetik): global IME composition tracker.
  * render() rebuilds #app wholesale, destroying the focused input node;
@@ -1560,12 +1580,31 @@ function flushStreamBubblePatches(): void {
     // Tahap 9: identical repaint skip — a terminal flush paints
     // full markdown once; a duplicate chunk/snapshot for the same
     // content must not re-swap innerHTML (layout + selection loss).
-    const paintKey = `${job.terminal ? "md" : "plain"}:${contentHash(job.content)}`;
+    // Tahap 5: the patch carries the active search query (else
+    // highlight flickers off every chunk) and paintKey includes
+    // it (else a query change alone would skip the repaint).
+    const searchQuery = job.gid
+      ? groupChatSearch.open && groupChatSearch.scopeKey === `group:${job.gid}`
+        ? groupChatSearch.query
+        : ""
+      : directChatSearch.open
+        ? directChatSearch.query
+        : "";
+    const paintKey = `${job.terminal ? "md" : "plain"}:${contentHash(job.content)}:${searchQuery}`;
     if (streamPaintedKey.get(el) === paintKey) continue;
     streamPaintedKey.set(el, paintKey);
     el.innerHTML = job.terminal
-      ? renderMessageTextWithMentions(job.content, aliasesFor(job.gid))
-      : renderStreamingPlainText(job.content, aliasesFor(job.gid));
+      ? renderMessageTextWithMentions(job.content, aliasesFor(job.gid), searchQuery)
+      : renderStreamingPlainText(job.content, aliasesFor(job.gid), searchQuery);
+    // Re-apply .is-active if this bubble holds the active match
+    // (the innerHTML swap dropped it; name mark counts in occ).
+    const row = el.closest<HTMLElement>(".group-msg[data-msg-id]");
+    const searchState = job.gid ? groupChatSearch : directChatSearch;
+    if (row && searchState.open && searchState.activeMsgId === row.dataset.msgId) {
+      const marks = [...row.querySelectorAll<HTMLElement>(".search-mark")];
+      marks.forEach((m) => m.classList.remove("is-active"));
+      marks[searchState.activeOcc]?.classList.add("is-active");
+    }
     patched += 1;
     if (job.listEl?.isConnected) listsToScroll.add(job.listEl);
   }
@@ -1648,6 +1687,12 @@ function bindDebouncedSearchInput(
      * Return true when it handled the update; false falls back to
      * the full render. Partial surfaces may flush mid-composition. */
     renderResults?: () => boolean;
+    /** Stack v0.5.75 tahap 5: Enter on an already-committed query
+     * (in-chat search navigate: Enter = next, Shift+Enter = prev)
+     * instead of a redundant flush render. A changed/composing
+     * value still flushes first (IME guard: composing Enter never
+     * navigates, it only commits). */
+    onEnter?: (shiftKey: boolean) => void;
   }
 ): void {
   if (!input) return;
@@ -1718,11 +1763,24 @@ function bindDebouncedSearchInput(
   input.addEventListener("keydown", (ev) => {
     if (ev.key !== "Enter") return;
     ev.preventDefault();
+    if (opts.onEnter && !composingNow() && !ev.isComposing) {
+      const changed = input.value !== lastRenderedValue;
+      if (changed) flushFromEnter();
+      // First Enter after typing commits (render jumps to the
+      // newest match); Shift+Enter then steps one older. Enter
+      // on the committed query just navigates, DOM-only.
+      if (!changed || ev.shiftKey) opts.onEnter(ev.shiftKey);
+      return;
+    }
     flushFromEnter();
   });
   // type=search: some IMEs/browsers report the search key as a
   // "search" event instead of (or besides) an Enter keydown.
   input.addEventListener("search", () => {
+    if (opts.onEnter && !composingNow() && input.value === lastRenderedValue) {
+      opts.onEnter(false);
+      return;
+    }
     flushFromEnter();
   });
   input.addEventListener("compositionstart", () => {
@@ -2081,6 +2139,35 @@ interface GlobalSearchHit {
   createdAtMs: number;
 }
 
+/** Stack v0.5.75 tahap 5: prev/next/list controls for one chat
+ * search scope. Prev/next are DOM-only; list toggles mode. */
+function bindChatSearchControls(scope: "group" | "direct", state: ChatSearchState): void {
+  document.querySelector(`#${scope}-search-prev-btn`)?.addEventListener("click", () => {
+    navigateChatSearch(state, -1);
+  });
+  document.querySelector(`#${scope}-search-next-btn`)?.addEventListener("click", () => {
+    navigateChatSearch(state, 1);
+  });
+  document.querySelector(`#${scope}-search-list-btn`)?.addEventListener("click", () => {
+    state.mode = state.mode === "list" ? "navigate" : "list";
+    if (state.mode === "navigate" && state.activeMsgId) {
+      pendingChatSearchMarkScroll = true;
+    }
+    rerenderPreservingScroll();
+  });
+}
+
+/** Enter handler for chat search: navigate, or leave list mode. */
+function chatSearchEnter(state: ChatSearchState, shiftKey: boolean): void {
+  if (state.mode === "list") {
+    state.mode = "navigate";
+    if (state.activeMsgId) pendingChatSearchMarkScroll = true;
+    rerenderPreservingScroll();
+    return;
+  }
+  navigateChatSearch(state, shiftKey ? -1 : 1);
+}
+
 /** Stack v0.5.73 tahap 5: highlight every occurrence of the search
  * query in a snippet/name, XSS-safe. Matches are located on the
  * RAW text with a regex-escaped literal query (case-insensitive),
@@ -2091,15 +2178,22 @@ interface GlobalSearchHit {
  * match inside "&amp;".) Queries under 2 characters never
  * highlight, matching the content-search minimum. Pure;
  * node-tested verbatim. */
-function highlightSearchText(text: string, rawQuery: string): string {
+function highlightSearchText(
+  text: string,
+  rawQuery: string,
+  minLength = 2,
+  limit = Number.POSITIVE_INFINITY
+): string {
   const q = rawQuery.trim();
-  if (q.length < 2) return escapeHtml(text);
+  if (q.length < minLength) return escapeHtml(text);
   const pattern = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const re = new RegExp(pattern, "gi");
   let out = "";
   let last = 0;
+  let found = 0;
   let m: RegExpExecArray | null;
-  while ((m = re.exec(text)) !== null) {
+  while (found < limit && (m = re.exec(text)) !== null) {
+    found += 1;
     out += escapeHtml(text.slice(last, m.index));
     out += `<mark class="search-mark">${escapeHtml(m[0])}</mark>`;
     last = m.index + m[0].length;
@@ -2116,6 +2210,261 @@ function makeSearchSnippet(content: string, queryLower: string): string {
   const start = Math.max(0, idx - 18);
   const end = Math.min(flat.length, idx + queryLower.length + 46);
   return `${start > 0 ? "…" : ""}${flat.slice(start, end)}${end < flat.length ? "…" : ""}`;
+}
+
+/** Stack v0.5.75 tahap 5: in-chat search matches, per occurrence.
+ * The predicate is the DISPLAYED text: markdown syntax the bubble
+ * never shows (fence markers/lang, link hrefs, emphasis markers,
+ * heading/quote/list/table punctuation) is stripped before
+ * counting, so the "2 dari 57" count tracks the <mark>s the
+ * highlight segmentation actually paints. A query crossing a
+ * syntax boundary (**hel**lo) degrades to no match — accepted in
+ * the plan. Sender name counts as exactly 1 occurrence. */
+function chatSearchVisibleText(content: string): string {
+  let text = stripNgobrolMarkerForDisplay(content).replace(/\r\n/g, "\n");
+  text = text.replace(/```[a-zA-Z0-9_.+-]*[ \t]*\n([\s\S]*?)(?:```|$)/g, "$1");
+  text = text
+    .split("\n")
+    .map((line) => {
+      if (/^\s*(?:-{3,}|_{3,}|\*{3,})\s*$/.test(line)) return "";
+      if (/^\s*\|?[\s:|-]+\|\s*$/.test(line) && line.includes("-")) return "";
+      let out = line
+        .replace(/^\s*#{1,6}\s+/, "")
+        .replace(/^\s*>\s?/, "")
+        .replace(/^\s*[-*+]\s+/, "")
+        .replace(/^\s*\d+\.\s+/, "");
+      if (/^\s*\|.+\|\s*$/.test(out)) {
+        out = out.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").join(" ");
+      }
+      return out;
+    })
+    .join("\n");
+  text = text
+    .replace(/`([^`\n]+)`/g, "$1")
+    .replace(/\[([^\]\n]+)\]\(https?:\/\/[^\s)]+\)/g, "$1")
+    .replace(/\*\*([^*\n]+)\*\*/g, "$1")
+    .replace(/~~([^~\n]+)~~/g, "$1")
+    .replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1$2");
+  return text;
+}
+
+function countSearchOccurrences(text: string, queryLower: string): number {
+  if (!queryLower) return 0;
+  const hay = text.toLowerCase();
+  let count = 0;
+  let at = hay.indexOf(queryLower);
+  while (at >= 0) {
+    count += 1;
+    at = hay.indexOf(queryLower, at + queryLower.length);
+  }
+  return count;
+}
+
+interface ChatSearchMsgMatch {
+  msgId: string;
+  occCount: number;
+  senderName: string;
+  snippet: string;
+  createdAtMs: number;
+}
+
+function computeChatSearchMatches(
+  items: Array<{
+    msgId: string;
+    senderName: string;
+    nameVisible: boolean;
+    text: string;
+    /** Streaming bubbles display raw markdown source, so count
+     * the raw text there instead of the visible-text strip. */
+    rawText?: boolean;
+    createdAtMs: number;
+  }>,
+  rawQuery: string
+): ChatSearchMsgMatch[] {
+  const q = rawQuery.trim().toLowerCase();
+  if (!q) return [];
+  const matches: ChatSearchMsgMatch[] = [];
+  for (const item of items) {
+    const visible = item.rawText ? item.text : chatSearchVisibleText(item.text);
+    const nameOcc =
+      item.nameVisible && item.senderName.toLowerCase().includes(q) ? 1 : 0;
+    const occCount = nameOcc + countSearchOccurrences(visible, q);
+    if (occCount === 0) continue;
+    matches.push({
+      msgId: item.msgId,
+      occCount,
+      senderName: item.senderName,
+      snippet: makeSearchSnippet(visible, q),
+      createdAtMs: item.createdAtMs,
+    });
+  }
+  return matches;
+}
+
+/** Resolve/clamp the active occurrence for this render. A changed
+ * query commits to the NEWEST match and arms the mark scroll; a
+ * vanished active message clamps to the nearest surviving
+ * occurrence; new messages never steal the active spot. */
+function resolveChatSearchActive(
+  state: ChatSearchState,
+  matches: ChatSearchMsgMatch[]
+): { total: number; activeFlat: number } {
+  const total = matches.reduce((n, m) => n + m.occCount, 0);
+  if (!state.query.trim()) {
+    state.committedQuery = "";
+    state.activeMsgId = null;
+    state.activeOcc = 0;
+    state.activeFlat = 0;
+    return { total: 0, activeFlat: 0 };
+  }
+  if (total === 0) {
+    state.committedQuery = state.query;
+    state.activeMsgId = null;
+    state.activeOcc = 0;
+    state.activeFlat = 0;
+    return { total: 0, activeFlat: 0 };
+  }
+  if (state.committedQuery !== state.query) {
+    state.committedQuery = state.query;
+    const last = matches[matches.length - 1];
+    state.activeMsgId = last.msgId;
+    state.activeOcc = last.occCount - 1;
+    state.activeFlat = total - 1;
+    if (state.mode === "navigate") pendingChatSearchMarkScroll = true;
+    return { total, activeFlat: state.activeFlat };
+  }
+  let flat = 0;
+  for (const m of matches) {
+    if (m.msgId === state.activeMsgId) {
+      state.activeOcc = Math.min(Math.max(state.activeOcc, 0), m.occCount - 1);
+      state.activeFlat = flat + state.activeOcc;
+      return { total, activeFlat: state.activeFlat };
+    }
+    flat += m.occCount;
+  }
+  // Active message trimmed/deleted: clamp to nearest occurrence.
+  const target = Math.min(Math.max(state.activeFlat, 0), total - 1);
+  flat = 0;
+  for (const m of matches) {
+    if (target < flat + m.occCount) {
+      state.activeMsgId = m.msgId;
+      state.activeOcc = target - flat;
+      state.activeFlat = target;
+      break;
+    }
+    flat += m.occCount;
+  }
+  return { total, activeFlat: state.activeFlat };
+}
+
+/** Paint .is-active on the nth <mark> of one rendered row. */
+function markActiveSearchOccurrence(html: string, occ: number): string {
+  let i = -1;
+  return html.replace(/<mark class="search-mark">/g, (m) => {
+    i += 1;
+    return i === occ ? '<mark class="search-mark is-active">' : m;
+  });
+}
+
+/** markActiveSearchOccurrence scoped to one row inside a whole
+ * list HTML string (rows are siblings; marks before the row's
+ * data-msg-id belong to earlier rows). */
+function markActiveInRowHtml(html: string, msgId: string, occ: number): string {
+  const marker = `data-msg-id="${escapeHtml(msgId)}"`;
+  const at = html.indexOf(marker);
+  if (at < 0) return html;
+  const nextRow = html.indexOf('data-msg-id="', at + marker.length);
+  const end = nextRow < 0 ? html.length : nextRow;
+  return (
+    html.slice(0, at) +
+    markActiveSearchOccurrence(html.slice(at, end), occ) +
+    html.slice(end)
+  );
+}
+
+/** Prev/next, DOM-only: toggle mark/ring classes, update the
+ * count, scroll the mark to center. No wholesale render, so IME,
+ * scroll anchor, and streaming are untouched. Wraps around. The
+ * DOM marks are the truth here (count re-syncs to them). */
+function navigateChatSearch(state: ChatSearchState, dir: 1 | -1): void {
+  const marks = [
+    ...document.querySelectorAll<HTMLElement>(".group-messages .search-mark"),
+  ];
+  if (marks.length === 0) return;
+  const cur = marks.findIndex((m) => m.classList.contains("is-active"));
+  const next =
+    cur < 0
+      ? dir > 0
+        ? 0
+        : marks.length - 1
+      : (cur + dir + marks.length) % marks.length;
+  marks.forEach((m) => m.classList.remove("is-active"));
+  const mark = marks[next];
+  mark.classList.add("is-active");
+  document
+    .querySelectorAll(".group-messages .group-msg.is-search-hit")
+    .forEach((row) => row.classList.remove("is-search-hit"));
+  const row = mark.closest<HTMLElement>(".group-msg[data-msg-id]");
+  row?.classList.add("is-search-hit");
+  const countEl = document.querySelector<HTMLElement>("[data-chat-search-count]");
+  if (countEl) countEl.textContent = t("{0} of {1}", next + 1, marks.length);
+  state.activeFlat = next;
+  if (row) {
+    state.activeMsgId = row.dataset.msgId ?? null;
+    state.activeOcc = [...row.querySelectorAll(".search-mark")].indexOf(mark);
+  }
+  mark.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
+}
+
+const ICON_SEARCH_LIST = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>`;
+
+/** The shared chat search row (grup + direct/API/CLI identical):
+ * [‹ close][pill field with ×][count][‹ prev][next ›][list]. */
+function renderChatSearchRow(opts: {
+  scope: "group" | "direct";
+  state: ChatSearchState;
+  placeholder: string;
+  total: number;
+  activeFlat: number;
+}): string {
+  const { scope, state } = opts;
+  const q = state.query.trim();
+  const navDisabled = opts.total === 0 || state.mode === "list" ? "disabled" : "";
+  return `<div class="stack-search-row stack-search-row--chat">
+      <button id="${scope}-search-clear-btn" class="stack-search-close" type="button" aria-label="${tHtml("关闭")}" title="${tHtml("关闭")}">${ICON_BACK}</button>
+      ${renderSearchBar({ id: `${scope}-search-input`, value: state.query, placeholder: opts.placeholder, variant: "chat", clearId: `${scope}-search-query-clear-btn` })}
+      ${q ? `<span class="stack-search-count" data-chat-search-count>${escapeHtml(t("{0} of {1}", opts.total === 0 ? 0 : opts.activeFlat + 1, opts.total))}</span>` : ""}
+      <button id="${scope}-search-prev-btn" class="stack-search-nav-btn" type="button" aria-label="${escapeHtml(t("Previous result"))}" title="${escapeHtml(t("Previous result"))}" ${navDisabled}>‹</button>
+      <button id="${scope}-search-next-btn" class="stack-search-nav-btn" type="button" aria-label="${escapeHtml(t("Next result"))}" title="${escapeHtml(t("Next result"))}" ${navDisabled}>›</button>
+      <button id="${scope}-search-list-btn" class="stack-search-nav-btn ${state.mode === "list" ? "active" : ""}" type="button" aria-label="${escapeHtml(t(state.mode === "list" ? "Show as conversation" : "Show as list"))}" title="${escapeHtml(t(state.mode === "list" ? "Show as conversation" : "Show as list"))}" aria-pressed="${state.mode === "list" ? "true" : "false"}">${ICON_SEARCH_LIST}</button>
+    </div>`;
+}
+
+/** Mode list: one deduped row per matching message, badge ×N,
+ * tap jumps back to navigate at that message's first match. */
+function renderChatSearchList(
+  scope: "group" | "direct",
+  state: ChatSearchState,
+  matches: ChatSearchMsgMatch[]
+): string {
+  if (matches.length === 0) {
+    return `<div class="group-empty-chat">
+      <div class="group-empty-title">${tHtml("未找到匹配消息")}</div>
+      <div class="group-empty-desc">${tHtml("关键词「{0}」无命中结果。", escapeHtml(state.query))}</div>
+    </div>`;
+  }
+  return `<div class="chat-search-list">${matches
+    .map(
+      (m) => `<button class="wx-search-hit-row" type="button" data-chat-search-hit="${escapeHtml(m.msgId)}" data-chat-search-scope="${scope}">
+        <div class="wx-search-hit-top">
+          <span class="wx-search-hit-name">${highlightSearchText(m.senderName, state.query, 1, 1)}</span>
+          <span class="wx-search-hit-time">${escapeHtml(formatShortTime(m.createdAtMs > 0 ? m.createdAtMs : Date.now()))}</span>
+          ${m.occCount > 1 ? `<span class="chat-search-hit-badge">×${m.occCount}</span>` : ""}
+        </div>
+        <div class="wx-search-hit-snippet">${highlightSearchText(m.snippet, state.query, 1)}</div>
+      </button>`
+    )
+    .join("")}</div>`;
 }
 
 function searchAllMessages(
@@ -5647,7 +5996,7 @@ function groupChatScrollKey(groupId: string): string {
     groupChatSearch.open &&
     groupChatSearch.query.trim() !== "" &&
     groupChatSearch.scopeKey === `group:${groupId}`;
-  return `group:${groupId}${searching ? ":search" : ""}`;
+  return `group:${groupId}${searching ? (groupChatSearch.mode === "list" ? ":search-list" : ":search") : ""}`;
 }
 
 /** Tahap 7: scroll identity per direct topic (+ search mode).
@@ -5663,7 +6012,7 @@ function directChatScrollKey(providerId: string, uuid: string): string {
     directChatSearch.open &&
     directChatSearch.query.trim() !== "" &&
     directChatSearch.scopeKey === `direct:${providerId}:${uuid}:${topic}`;
-  return `direct:${providerId}:${uuid}:topic:${topic}${searching ? ":search" : ""}`;
+  return `direct:${providerId}:${uuid}:topic:${topic}${searching ? (directChatSearch.mode === "list" ? ":search-list" : ":search") : ""}`;
 }
 
 /** Tahap 7 jump-to-bottom pill: new-message count per scroll key,
@@ -11165,6 +11514,22 @@ function restoreChatMessageScrollPositions(): void {
       // container yet (still switching from the search list)
       // keeps it pending.
       pendingScrollMessageId = null;
+    }
+  }
+  if (pendingChatSearchMarkScroll) {
+    const mark = document.querySelector<HTMLElement>(
+      ".group-messages .search-mark.is-active"
+    );
+    if (mark) {
+      pendingChatSearchMarkScroll = false;
+      mark.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
+      const row = mark.closest<HTMLElement>(".group-msg[data-msg-id]");
+      if (row) {
+        row.classList.add("is-search-hit");
+        window.setTimeout(() => row.classList.remove("is-search-hit"), 2200);
+      }
+    } else if (document.querySelector(".group-messages")) {
+      pendingChatSearchMarkScroll = false;
     }
   }
 }
@@ -16759,13 +17124,28 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
     `direct:${cfg.providerId}:${cfg.uuid}:${directChat?.activeTopicId || "__current__"}`
   );
   const q = directChatSearch.open ? directChatSearch.query.trim().toLowerCase() : "";
-  const messages = q
-    ? allMessages.filter(
-        (m) =>
-          m.content.toLowerCase().includes(q) ||
-          (m.senderName ?? "").toLowerCase().includes(q)
+  // Tahap 5: navigate mode keeps the FULL history (no filter);
+  // matches are computed over displayed text (direct user =
+  // displayText without inline file bodies, name only where the
+  // name actually renders — desktop).
+  const messages = allMessages;
+  const isMobileForSearch = isMobilePlatform(state.platform);
+  const directMatches = q
+    ? computeChatSearchMatches(
+        allMessages.map((m) => ({
+          msgId: m.id,
+          senderName: m.role === "user" ? t("我") : cfg.displayName,
+          nameVisible: m.role !== "user" && !isMobileForSearch,
+          text: directMsgDisplayText(m),
+          rawText: m.status === "streaming",
+          createdAtMs: m.createdAtMs,
+        })),
+        directChatSearch.query
       )
-    : allMessages;
+    : [];
+  const directSearchResolved = resolveChatSearchActive(directChatSearch, directMatches);
+  const directMatchedIds = new Set(directMatches.map((m) => m.msgId));
+  const directSearchQuery = directChatSearch.open ? directChatSearch.query : "";
   const draftKey = `${cfg.providerId}:${cfg.uuid}`;
   const draftVal = cueDirectDrafts[draftKey] ?? "";
   const attached = directAttachedFiles[draftKey] ?? [];
@@ -16796,13 +17176,8 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           <div class="group-empty-desc">${escapeHtml(cfg.emptyDesc)}</div>
         </div>
       `
-      : messages.length === 0
-        ? `
-          <div class="group-empty-chat">
-            <div class="group-empty-title">${tHtml("未找到匹配消息")}</div>
-            <div class="group-empty-desc">${tHtml("关键词「{0}」无命中结果。", escapeHtml(directChatSearch.query))}</div>
-          </div>
-        `
+      : directChatSearch.open && directChatSearch.mode === "list" && q
+        ? renderChatSearchList("direct", directChatSearch, directMatches)
         : messages
             .map((msg) => {
               const isNewDirectMsg = bubbleAnimActive(
@@ -16865,7 +17240,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                         ${userMediaHtml}
                         ${fileCardsHtml}
                         ${renderDirectReplyQuote(msg)}
-                        ${displayText.trim() ? renderFoldableMessageText({ foldKey: `direct:${draftKey}:${msg.id}`, text: displayText, memberAliases: [], eligible: q === "" }) : ""}
+                        ${displayText.trim() ? renderFoldableMessageText({ foldKey: `direct:${draftKey}:${msg.id}`, text: displayText, memberAliases: [], eligible: q === "" || !directMatchedIds.has(msg.id), searchQuery: directSearchQuery }) : ""}
                         ${bubbleTimeHtml(msg)}
                       </div>
                     </div>
@@ -16890,7 +17265,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               const mediaHtml = renderGroupMessageMedia(msg.media ?? [], msg.id);
               const bodyContent =
                 msg.content.trim() || mediaHtml
-                  ? `${msg.content.trim() ? renderFoldableMessageText({ foldKey: `direct:${draftKey}:${msg.id}`, text: msg.content, memberAliases: [], eligible: msg.status === "done" && q === "", extraClass: streamInClass(msg), plainStreaming: msg.status === "streaming" }) : ""}${mediaHtml}`
+                  ? `${msg.content.trim() ? renderFoldableMessageText({ foldKey: `direct:${draftKey}:${msg.id}`, text: msg.content, memberAliases: [], eligible: msg.status === "done" && (q === "" || !directMatchedIds.has(msg.id)), extraClass: streamInClass(msg), plainStreaming: msg.status === "streaming", searchQuery: directSearchQuery }) : ""}${mediaHtml}`
                   : msg.status === "sending"
                     ? `<div class="group-msg-pending">${tHtml("已建立连接，正在思考…")}${thinkingDotsHtml()}</div>`
                     : msg.status === "streaming"
@@ -16936,7 +17311,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               // handler (looks the message up in the active group,
               // so this button was dead in direct chat).
               const metaParts = [
-                !isMobile ? `<span class="group-msg-name">${highlightSearchText(cfg.displayName, directChatSearch.query)}</span>` : "",
+                !isMobile ? `<span class="group-msg-name">${highlightSearchText(cfg.displayName, directSearchQuery, 1, 1)}</span>` : "",
                 statusPill,
                 cancelBtnHtml,
               ]
@@ -16960,6 +17335,10 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
             })
             .join("");
 
+  const msgsHtmlWithActive =
+    directChatSearch.open && directChatSearch.mode === "navigate" && directChatSearch.activeMsgId
+      ? markActiveInRowHtml(msgsHtml, directChatSearch.activeMsgId, directChatSearch.activeOcc)
+      : msgsHtml;
   const wrapTag = cfg.isModal ? "div" : "main";
   const wrapClass = cfg.isModal
     ? "modal-card cue-stage-modal cue-direct-modal"
@@ -17122,11 +17501,13 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
   // mobile replaces the header row ([‹][pill][count]), desktop
   // keeps a bar under the header. × clears the query only; the
   // chevron (old clear-btn id) closes the mode.
-  const directSearchRowHtml = `<div class="stack-search-row stack-search-row--chat">
-      <button id="direct-search-clear-btn" class="stack-search-close" type="button" aria-label="${tHtml("关闭")}" title="${tHtml("关闭")}">${ICON_BACK}</button>
-      ${renderSearchBar({ id: "direct-search-input", value: directChatSearch.query, placeholder: t("搜索当前对话消息内容…"), variant: "chat", clearId: "direct-search-query-clear-btn" })}
-      ${q ? `<span class="stack-search-count">${tHtml("匹配 {0} / {1}", messages.length, allMessages.length)}</span>` : ""}
-    </div>`;
+  const directSearchRowHtml = renderChatSearchRow({
+    scope: "direct",
+    state: directChatSearch,
+    placeholder: t("搜索当前对话消息内容…"),
+    total: directSearchResolved.total,
+    activeFlat: directSearchResolved.activeFlat,
+  });
   const headerHtml =
     isMobile && directChatSearch.open
       ? `
@@ -17192,7 +17573,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       ${directChatSearch.open && !isMobile ? `<div class="stack-search-bar-under">${directSearchRowHtml}</div>` : ""}
       ${cfg.drawerHtml ?? ""}
       ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(cueStageError)}</div>` : ""}
-      <div class="chat-messages-wrap"><div class="group-messages" data-chat-scroll-key="${escapeHtml(directChatScrollKey(cfg.providerId, cfg.uuid))}">${msgsHtml}</div>${renderChatJumpPillHtml(directChatScrollKey(cfg.providerId, cfg.uuid), messages.length)}</div>
+      <div class="chat-messages-wrap"><div class="group-messages" data-chat-scroll-key="${escapeHtml(directChatScrollKey(cfg.providerId, cfg.uuid))}">${msgsHtmlWithActive}</div>${renderChatJumpPillHtml(directChatScrollKey(cfg.providerId, cfg.uuid), directChatSearch.mode === "list" && q ? directMatches.length : messages.length)}</div>
       <div class="group-composer cue-direct-composer">
         ${
           // Stack v0.5.45 (B6-long-press): reply-quote preview above
@@ -18962,25 +19343,33 @@ function extractComposerAtMentions(
   return { hasMention: targets.length > 0, isAll: false, targets, labels };
 }
 
-function renderPlainTextWithMentions(content: string, memberAliases: string[]): string {
+/** Leaf text renderer: mention segmentation + (tahap 5) search
+ * highlight segmentation on the RAW text, never regex over HTML.
+ * Overlap = <mark> inside the mention span. highlightSearchText
+ * escapes each segment, so neither text nor query can inject. */
+function renderPlainTextWithMentions(
+  content: string,
+  memberAliases: string[],
+  searchQuery = ""
+): string {
   const hits = scanTextMentions(
     content,
     memberAliases.map((alias) => ({ alias }))
   );
   if (hits.length === 0) {
-    return escapeHtml(content);
+    return highlightSearchText(content, searchQuery, 1);
   }
   let out = "";
   let cursor = 0;
   for (const hit of hits) {
     if (hit.start > cursor) {
-      out += escapeHtml(content.slice(cursor, hit.start));
+      out += highlightSearchText(content.slice(cursor, hit.start), searchQuery, 1);
     }
-    out += `<span class="group-mention-tag">${escapeHtml(content.slice(hit.start, hit.end))}</span>`;
+    out += `<span class="group-mention-tag">${highlightSearchText(content.slice(hit.start, hit.end), searchQuery, 1)}</span>`;
     cursor = hit.end;
   }
   if (cursor < content.length) {
-    out += escapeHtml(content.slice(cursor));
+    out += highlightSearchText(content.slice(cursor), searchQuery, 1);
   }
   return out;
 }
@@ -19033,19 +19422,19 @@ function bareDomainHref(token: string): { href: string; display: string; tail: s
   return { href: `https://${clean}`, display: clean, tail };
 }
 
-function renderInlineMarkdown(text: string, memberAliases: string[]): string {
+function renderInlineMarkdown(text: string, memberAliases: string[], searchQuery = ""): string {
   const codeSegments = text.split(/(`[^`\n]+`)/g);
   return codeSegments
     .map((seg) => {
       if (seg.startsWith("`") && seg.endsWith("`") && seg.length >= 2) {
-        return `<code class="md-inline-code">${escapeHtml(seg.slice(1, -1))}</code>`;
+        return `<code class="md-inline-code">${highlightSearchText(seg.slice(1, -1), searchQuery, 1)}</code>`;
       }
       const linkSegments = seg.split(/(\[[^\]\n]+\]\(https?:\/\/[^\s)]+\))/g);
       return linkSegments
         .map((part) => {
           const lm = /^\[([^\]\n]+)\]\((https?:\/\/[^\s)]+)\)$/.exec(part);
           if (lm) {
-            return `<a class="md-link" href="${escapeHtml(lm[2])}" target="_blank" rel="noopener noreferrer">${renderPlainTextWithMentions(lm[1], memberAliases)}</a>`;
+            return `<a class="md-link" href="${escapeHtml(lm[2])}" target="_blank" rel="noopener noreferrer">${renderPlainTextWithMentions(lm[1], memberAliases, searchQuery)}</a>`;
           }
           const urlSegments = part.split(/(https?:\/\/[^\s<>\]"']+)/g);
           return urlSegments
@@ -19069,7 +19458,7 @@ function renderInlineMarkdown(text: string, memberAliases: string[]): string {
                   }
                 }
                 if (/^https?:\/\/\S+$/i.test(cleanUrl)) {
-                  return `<a class="md-link" href="${escapeHtml(cleanUrl)}" target="_blank" rel="noopener noreferrer">${escapeHtml(cleanUrl)}</a>${escapeHtml(tail)}`;
+                  return `<a class="md-link" href="${escapeHtml(cleanUrl)}" target="_blank" rel="noopener noreferrer">${highlightSearchText(cleanUrl, searchQuery, 1)}</a>${highlightSearchText(tail, searchQuery, 1)}`;
                 }
               }
               // Stack v0.5.22 (F3 bonus): bare domains in the same
@@ -19080,9 +19469,9 @@ function renderInlineMarkdown(text: string, memberAliases: string[]): string {
                   .map((bSeg) => {
                     const bare = bareDomainHref(bSeg);
                     if (bare) {
-                      return `<a class="md-link" href="${escapeHtml(bare.href)}" target="_blank" rel="noopener noreferrer">${escapeHtml(bare.display)}</a>${escapeHtml(bare.tail)}`;
+                      return `<a class="md-link" href="${escapeHtml(bare.href)}" target="_blank" rel="noopener noreferrer">${highlightSearchText(bare.display, searchQuery, 1)}</a>${highlightSearchText(bare.tail, searchQuery, 1)}`;
                     }
-                    let bHtml = renderPlainTextWithMentions(bSeg, memberAliases);
+                    let bHtml = renderPlainTextWithMentions(bSeg, memberAliases, searchQuery);
                     bHtml = bHtml.replace(/\*\*([^*\\n]+)\*\*/g, "<strong>$1</strong>");
                     bHtml = bHtml.replace(/~~([^~\\n]+)~~/g, "<del>$1</del>");
                     bHtml = bHtml.replace(/(^|[^*])\*([^*\\n]+)\*(?!\*)/g, "$1<em>$2</em>");
@@ -19090,7 +19479,7 @@ function renderInlineMarkdown(text: string, memberAliases: string[]): string {
                   })
                   .join("");
               }
-              let html = renderPlainTextWithMentions(uSeg, memberAliases);
+              let html = renderPlainTextWithMentions(uSeg, memberAliases, searchQuery);
               html = html.replace(/\*\*([^*\n]+)\*\*/g, "<strong>$1</strong>");
               html = html.replace(/~~([^~\n]+)~~/g, "<del>$1</del>");
               html = html.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
@@ -19103,7 +19492,7 @@ function renderInlineMarkdown(text: string, memberAliases: string[]): string {
     .join("");
 }
 
-function renderMarkdownBlocks(segment: string, memberAliases: string[]): string {
+function renderMarkdownBlocks(segment: string, memberAliases: string[], searchQuery = ""): string {
   const lines = segment.split("\n");
   const out: string[] = [];
   let i = 0;
@@ -19124,7 +19513,7 @@ function renderMarkdownBlocks(segment: string, memberAliases: string[]): string 
     const hm = /^\s*(#{1,6})\s+(.+?)\s*$/.exec(line);
     if (hm) {
       const level = hm[1].length;
-      out.push(`<h${level} class="md-h md-h${level}">${renderInlineMarkdown(hm[2], memberAliases)}</h${level}>`);
+      out.push(`<h${level} class="md-h md-h${level}">${renderInlineMarkdown(hm[2], memberAliases, searchQuery)}</h${level}>`);
       i++;
       continue;
     }
@@ -19145,12 +19534,12 @@ function renderMarkdownBlocks(segment: string, memberAliases: string[]): string 
       }
       out.push(
         `<div class="md-table-wrap"><table class="md-table"><thead><tr>${headers
-          .map((h) => `<th>${renderInlineMarkdown(h, memberAliases)}</th>`)
+          .map((h) => `<th>${renderInlineMarkdown(h, memberAliases, searchQuery)}</th>`)
           .join("")}</tr></thead><tbody>${rows
           .map(
             (r) =>
               `<tr>${headers
-                .map((_, idx) => `<td>${renderInlineMarkdown(r[idx] ?? "", memberAliases)}</td>`)
+                .map((_, idx) => `<td>${renderInlineMarkdown(r[idx] ?? "", memberAliases, searchQuery)}</td>`)
                 .join("")}</tr>`
           )
           .join("")}</tbody></table></div>`
@@ -19163,7 +19552,7 @@ function renderMarkdownBlocks(segment: string, memberAliases: string[]): string 
         qLines.push(lines[i].replace(/^\s*>\s?/, ""));
         i++;
       }
-      out.push(`<blockquote class="md-quote">${renderInlineMarkdown(qLines.join("\n"), memberAliases)}</blockquote>`);
+      out.push(`<blockquote class="md-quote">${renderInlineMarkdown(qLines.join("\n"), memberAliases, searchQuery)}</blockquote>`);
       continue;
     }
     if (/^\s*[-*+]\s+/.test(line)) {
@@ -19174,7 +19563,7 @@ function renderMarkdownBlocks(segment: string, memberAliases: string[]): string 
       }
       out.push(
         `<ul class="md-list">${items
-          .map((it) => `<li>${renderInlineMarkdown(it, memberAliases)}</li>`)
+          .map((it) => `<li>${renderInlineMarkdown(it, memberAliases, searchQuery)}</li>`)
           .join("")}</ul>`
       );
       continue;
@@ -19187,7 +19576,7 @@ function renderMarkdownBlocks(segment: string, memberAliases: string[]): string 
       }
       out.push(
         `<ol class="md-list">${items
-          .map((it) => `<li>${renderInlineMarkdown(it, memberAliases)}</li>`)
+          .map((it) => `<li>${renderInlineMarkdown(it, memberAliases, searchQuery)}</li>`)
           .join("")}</ol>`
       );
       continue;
@@ -19202,7 +19591,7 @@ function renderMarkdownBlocks(segment: string, memberAliases: string[]): string 
       pLines.push(lines[i]);
       i++;
     }
-    out.push(`<p class="md-p">${renderInlineMarkdown(pLines.join("\n"), memberAliases)}</p>`);
+    out.push(`<p class="md-p">${renderInlineMarkdown(pLines.join("\n"), memberAliases, searchQuery)}</p>`);
   }
   return out.join("");
 }
@@ -19247,9 +19636,13 @@ const MARKDOWN_RENDER_CACHE_MAX = 300;
  * No markdown parse of the growing bubble and nothing enters the
  * markdown LRU; full markdown paints at done. The Ngobrol marker
  * strip matches the markdown path so it never flashes mid-stream. */
-function renderStreamingPlainText(content: string, memberAliases: string[]): string {
+function renderStreamingPlainText(
+  content: string,
+  memberAliases: string[],
+  searchQuery = ""
+): string {
   const plain = stripNgobrolMarkerForDisplay(content).replace(/\r\n/g, "\n");
-  return `<div class="md-stream-plain">${renderPlainTextWithMentions(plain, memberAliases)}</div>`;
+  return `<div class="md-stream-plain">${renderPlainTextWithMentions(plain, memberAliases, searchQuery)}</div>`;
 }
 
 function renderFoldableMessageText(opts: {
@@ -19260,6 +19653,8 @@ function renderFoldableMessageText(opts: {
   extraClass?: string;
   /** Streaming bubble: plain body instead of markdown (item 3). */
   plainStreaming?: boolean;
+  /** Tahap 5: active in-chat search query for <mark> highlight. */
+  searchQuery?: string;
 }): string {
   const state = decideLongMsgFold(
     opts.text.length,
@@ -19268,8 +19663,8 @@ function renderFoldableMessageText(opts: {
   );
   const foldedClass = state === "folded" ? " is-folded" : "";
   const bodyHtml = opts.plainStreaming
-    ? renderStreamingPlainText(opts.text, opts.memberAliases)
-    : renderMessageTextWithMentions(opts.text, opts.memberAliases);
+    ? renderStreamingPlainText(opts.text, opts.memberAliases, opts.searchQuery ?? "")
+    : renderMessageTextWithMentions(opts.text, opts.memberAliases, opts.searchQuery ?? "");
   const textHtml = `<div class="group-msg-text md-rendered${opts.extraClass ?? ""}${foldedClass}">${bodyHtml}</div>`;
   if (state === "none") return textHtml;
   const label = state === "folded" ? t("展开全文") : t("收起");
@@ -19291,7 +19686,19 @@ function unfoldStreamingBubble(textEl: HTMLElement): void {
     ?.remove();
 }
 
-function renderMessageTextWithMentions(content: string, memberAliases: string[]): string {
+function renderMessageTextWithMentions(
+  content: string,
+  memberAliases: string[],
+  searchQuery = ""
+): string {
+  // Tahap 5: a bubble that actually matches bypasses the markdown
+  // LRU read AND write — the cache key carries no query, so a
+  // highlighted variant would poison later unhighlighted renders
+  // (and a query in the key would churn the 300-entry LRU).
+  const q = searchQuery.trim().toLowerCase();
+  if (q && content.toLowerCase().includes(q)) {
+    return renderMessageTextWithMentionsUncached(content, memberAliases, searchQuery);
+  }
   const cacheKey = `${getLanguage()}\u0000${cheapHash(memberAliases)}\u0000${contentHash(content)}`;
   const cached = markdownRenderCache.get(cacheKey);
   if (cached !== undefined) {
@@ -19309,7 +19716,11 @@ function renderMessageTextWithMentions(content: string, memberAliases: string[])
   return html;
 }
 
-function renderMessageTextWithMentionsUncached(content: string, memberAliases: string[]): string {
+function renderMessageTextWithMentionsUncached(
+  content: string,
+  memberAliases: string[],
+  searchQuery = ""
+): string {
   content = stripNgobrolMarkerForDisplay(content);
   const normalized = content.replace(/\r\n/g, "\n");
   const fenceRegex = /```([a-zA-Z0-9_.+-]*)[ \t]*\n([\s\S]*?)```/g;
@@ -19318,11 +19729,11 @@ function renderMessageTextWithMentionsUncached(content: string, memberAliases: s
   let match: RegExpExecArray | null;
   while ((match = fenceRegex.exec(normalized)) !== null) {
     if (match.index > cursor) {
-      out += renderMarkdownBlocks(normalized.slice(cursor, match.index), memberAliases);
+      out += renderMarkdownBlocks(normalized.slice(cursor, match.index), memberAliases, searchQuery);
     }
     const lang = match[1]?.trim() || "text";
     const code = match[2].replace(/\n$/, "");
-    out += `<div class="md-code-block"><div class="md-code-head"><span class="md-code-lang">${escapeHtml(lang)}</span><button class="md-copy-code-btn" type="button">${tHtml("复制代码")}</button></div><pre class="md-pre"><code>${escapeHtml(code)}</code></pre></div>`;
+    out += `<div class="md-code-block"><div class="md-code-head"><span class="md-code-lang">${escapeHtml(lang)}</span><button class="md-copy-code-btn" type="button">${tHtml("复制代码")}</button></div><pre class="md-pre"><code>${highlightSearchText(code, searchQuery, 1)}</code></pre></div>`;
     cursor = match.index + match[0].length;
   }
   const tail = normalized.slice(cursor);
@@ -19330,15 +19741,15 @@ function renderMessageTextWithMentionsUncached(content: string, memberAliases: s
   if (openMatch) {
     const before = tail.slice(0, openMatch.index);
     if (before) {
-      out += renderMarkdownBlocks(before, memberAliases);
+      out += renderMarkdownBlocks(before, memberAliases, searchQuery);
     }
     const lang = openMatch[1]?.trim() || "text";
     const code = openMatch[2];
-    out += `<div class="md-code-block"><div class="md-code-head"><span class="md-code-lang">${escapeHtml(lang)}</span><button class="md-copy-code-btn" type="button">${tHtml("复制代码")}</button></div><pre class="md-pre"><code>${escapeHtml(code)}</code></pre></div>`;
+    out += `<div class="md-code-block"><div class="md-code-head"><span class="md-code-lang">${escapeHtml(lang)}</span><button class="md-copy-code-btn" type="button">${tHtml("复制代码")}</button></div><pre class="md-pre"><code>${highlightSearchText(code, searchQuery, 1)}</code></pre></div>`;
   } else if (tail) {
-    out += renderMarkdownBlocks(tail, memberAliases);
+    out += renderMarkdownBlocks(tail, memberAliases, searchQuery);
   }
-  return out || renderPlainTextWithMentions(content, memberAliases);
+  return out || renderPlainTextWithMentions(content, memberAliases, searchQuery);
 }
 
 function formatReviewStageChain(labels: string[]): string {
@@ -20009,13 +20420,26 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 
   ensureChatSearchScope(groupChatSearch, `group:${activeGroup.id}`);
   const groupQ = groupChatSearch.open ? groupChatSearch.query.trim().toLowerCase() : "";
-  const visibleGroupMessages = groupQ
-    ? activeGroup.messages.filter(
-        (m) =>
-          m.content.toLowerCase().includes(groupQ) ||
-          (m.senderName ?? "").toLowerCase().includes(groupQ)
+  // Tahap 5: full history stays rendered (navigate, not filter);
+  // matches over displayed text + sender name (1 occurrence).
+  const visibleGroupMessages = activeGroup.messages;
+  const groupMatches = groupQ
+    ? computeChatSearchMatches(
+        activeGroup.messages.map((m) => ({
+          msgId: m.id,
+          senderName:
+            m.role === "user" ? t("我") : resolveGroupMessageSenderName(state, m),
+          nameVisible: m.role !== "user",
+          text: m.content,
+          rawText: m.status === "streaming",
+          createdAtMs: m.createdAtMs,
+        })),
+        groupChatSearch.query
       )
-    : activeGroup.messages;
+    : [];
+  const groupSearchResolved = resolveChatSearchActive(groupChatSearch, groupMatches);
+  const groupMatchedIds = new Set(groupMatches.map((m) => m.msgId));
+  const groupSearchQuery = groupChatSearch.open ? groupChatSearch.query : "";
 
   let prevGroupMsgMs: number | null = null;
   // Stack v0.5.25 (F10): first paint of a group seeds the seen set so
@@ -20113,13 +20537,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             ${workflowMode === "review" && !activeGroup.leader ? `<div class="group-empty-note">${escapeHtml(t("尚未设置 Leader：短消息仅首位成员作答。点成员旁的 👑 可设为 Leader，或开启「短消息全体作答」。"))}</div>` : ""}
           </div>
         `
-      : visibleGroupMessages.length === 0
-        ? `
-          <div class="group-empty-chat">
-            <div class="group-empty-title">${tHtml("未找到匹配消息")}</div>
-            <div class="group-empty-desc">${tHtml("关键词「{0}」无命中结果。", escapeHtml(groupChatSearch.query))}</div>
-          </div>
-        `
+      : groupChatSearch.open && groupChatSearch.mode === "list" && groupQ
+        ? renderChatSearchList("group", groupChatSearch, groupMatches)
         : visibleGroupMessages
             .map((msg: GroupChatMessage, msgIdx: number) => {
             const showTimeDivider = shouldShowChatTimeDivider(prevGroupMsgMs, msg.createdAtMs);
@@ -20160,7 +20579,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                     <div class="group-bubble user">
                       ${targetSummary}
                       ${renderGroupReplyQuote(msg)}
-                      ${renderFoldableMessageText({ foldKey: `group:${activeGroup.id}:${msg.id}`, text: msg.content, memberAliases, eligible: groupQ === "" })}
+                      ${renderFoldableMessageText({ foldKey: `group:${activeGroup.id}:${msg.id}`, text: msg.content, memberAliases, eligible: groupQ === "" || !groupMatchedIds.has(msg.id), searchQuery: groupSearchQuery })}
                       ${bubbleTimeHtml(msg)}
                     </div>
                   </div>
@@ -20205,7 +20624,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               isReviewStageMsg &&
               reviewRoundFinished &&
               !showReviewStages &&
-              groupQ === "" &&
+              !groupMatchedIds.has(msg.id) &&
               !expandedReviewMsgIds.has(msg.id);
             if (reviewStageCollapsed) {
               return `
@@ -20213,7 +20632,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 <div class="group-msg assistant group-msg-collapsed${textSelectMode?.msgId === msg.id ? " text-select-active" : ""}" data-msg-id="${escapeHtml(msg.id)}"${msgIntrinsicStyle(msg.id)}>
                   <button class="group-stage-collapsed-row" data-expand-review-msg="${escapeHtml(msg.id)}" type="button">
                     ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind, meta?.ext?.avatar)}
-                    <span class="group-msg-name">${highlightSearchText(senderDisplayName, groupChatSearch.query)}</span>
+                    <span class="group-msg-name">${highlightSearchText(senderDisplayName, groupSearchQuery, 1, 1)}</span>
                     <span class="group-stage-pill">${escapeHtml(localizeStageLabel(msg.stageLabel ?? ""))}</span>
                     <span class="group-stage-collapsed-preview">${escapeHtml(msg.content.trim().slice(0, 60))}</span>
                     <span class="group-stage-collapsed-hint">${tHtml("点击展开")}</span>
@@ -20225,7 +20644,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               isReviewStageMsg &&
               reviewRoundFinished &&
               !showReviewStages &&
-              groupQ === "" &&
+              !groupMatchedIds.has(msg.id) &&
               expandedReviewMsgIds.has(msg.id)
                 ? `<button class="mini-btn" data-collapse-review-msg="${escapeHtml(msg.id)}" type="button">${tHtml("收起")}</button>`
                 : "";
@@ -20267,7 +20686,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 : t("{0} 正在输入…", senderDisplayName);
             const bodyContent =
               msg.content.trim() || mediaHtml
-                ? `${msg.content.trim() ? renderFoldableMessageText({ foldKey: `group:${activeGroup.id}:${msg.id}`, text: msg.content, memberAliases, eligible: msg.status === "done" && groupQ === "" && !(isReviewStageMsg && reviewRoundFinished && !showReviewStages), extraClass: streamInClass(msg), plainStreaming: msg.status === "streaming" }) : ""}${mediaHtml}`
+                ? `${msg.content.trim() ? renderFoldableMessageText({ foldKey: `group:${activeGroup.id}:${msg.id}`, text: msg.content, memberAliases, eligible: msg.status === "done" && (groupQ === "" || !groupMatchedIds.has(msg.id)) && !(isReviewStageMsg && reviewRoundFinished && !showReviewStages && !groupMatchedIds.has(msg.id)), extraClass: streamInClass(msg), plainStreaming: msg.status === "streaming", searchQuery: groupSearchQuery }) : ""}${mediaHtml}`
                 : msg.status === "queued"
                   ? `<div class="group-msg-pending">${tHtml("正在协调成员次序，稍后接入发言…")}${thinkingDotsHtml()}</div>`
                   : msg.status === "sending"
@@ -20378,7 +20797,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 </button>
                 <div class="group-msg-col">
                   <div class="group-msg-head">
-                    <span class="group-msg-name">${highlightSearchText(senderDisplayName, groupChatSearch.query)}</span>
+                    <span class="group-msg-name">${highlightSearchText(senderDisplayName, groupSearchQuery, 1, 1)}</span>
                     ${meta ? `<span class="group-provider-tag">${escapeHtml(meta.providerShort)}</span>` : ""}
                     ${senderKey && activeGroup.leader && sameAccountKey(senderKey, activeGroup.leader) ? `<span class="group-chip-crown" title="${tHtml("Leader")}">${ICON_CROWN}</span>` : ""}
                     ${msg.autoRoutedChannel ? `<span class="group-auto-pill" title="${tHtml("由渠道按剩余额度自动选号")}">${tHtml("自动选号")}</span>` : ""}
@@ -20598,11 +21017,13 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           </div>
   `;
 
-  const groupSearchRowHtml = `<div class="stack-search-row stack-search-row--chat">
-      <button id="group-search-clear-btn" class="stack-search-close" type="button" aria-label="${tHtml("关闭")}" title="${tHtml("关闭")}">${ICON_BACK}</button>
-      ${renderSearchBar({ id: "group-search-input", value: groupChatSearch.query, placeholder: t("搜索当前群聊消息内容或成员名称…"), variant: "chat", clearId: "group-search-query-clear-btn" })}
-      ${groupQ ? `<span class="stack-search-count">${tHtml("匹配 {0} / {1}", visibleGroupMessages.length, activeGroup.messages.length)}</span>` : ""}
-    </div>`;
+  const groupSearchRowHtml = renderChatSearchRow({
+    scope: "group",
+    state: groupChatSearch,
+    placeholder: t("搜索当前群聊消息内容或成员名称…"),
+    total: groupSearchResolved.total,
+    activeFlat: groupSearchResolved.activeFlat,
+  });
   const mobileHeaderHtml = `
     <div class="group-chat-header wx-mob-group-header${groupChatSearch.open ? " is-searching" : ""}">
       <div class="wx-mob-group-top-row">
@@ -20689,7 +21110,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         mobile — the active mode lives as a pill in the header; tapping it
         opens the mode bottom sheet (modal "group-mode"). */ ""}
       ${groupChatSearch.open && !isMobile ? `<div class="stack-search-bar-under">${groupSearchRowHtml}</div>` : ""}
-      <div class="chat-messages-wrap"><div class="group-messages" data-chat-scroll-key="${escapeHtml(groupChatScrollKey(activeGroup.id))}">${readyBannerHtml}${msgsHtml}</div>${renderChatJumpPillHtml(groupChatScrollKey(activeGroup.id), visibleGroupMessages.length)}</div>
+      <div class="chat-messages-wrap"><div class="group-messages" data-chat-scroll-key="${escapeHtml(groupChatScrollKey(activeGroup.id))}">${readyBannerHtml}${groupChatSearch.open && groupChatSearch.mode === "navigate" && groupChatSearch.activeMsgId ? markActiveInRowHtml(msgsHtml, groupChatSearch.activeMsgId, groupChatSearch.activeOcc) : msgsHtml}</div>${renderChatJumpPillHtml(groupChatScrollKey(activeGroup.id), groupChatSearch.mode === "list" && groupQ ? groupMatches.length : visibleGroupMessages.length)}</div>
       <div class="group-composer ${!isMobile ? "wx-group-composer" : ""}">
         ${
           !isMobile
@@ -22405,6 +22826,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   bindSearchClearButton("desktop-search-clear", "desktop-search-input", () => {
     desktopSearchQuery = "";
+  });
+
+  // Tahap 5 mode list tap: back to navigate at that message's
+  // first occurrence, mark scrolled to center after render.
+  delegateClick("[data-chat-search-hit]", (btn) => {
+    const msgId = btn.dataset.chatSearchHit;
+    if (!msgId) return;
+    const state =
+      btn.dataset.chatSearchScope === "direct" ? directChatSearch : groupChatSearch;
+    state.mode = "navigate";
+    state.activeMsgId = msgId;
+    state.activeOcc = 0;
+    state.committedQuery = state.query;
+    pendingChatSearchMarkScroll = true;
+    rerenderPreservingScroll();
   });
 
   document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev) => {
@@ -24935,8 +25371,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         groupChatSearch.query = value;
       },
       current: () => groupChatSearch.query,
+      onEnter: (shiftKey) => chatSearchEnter(groupChatSearch, shiftKey),
     }
   );
+  bindChatSearchControls("group", groupChatSearch);
 
   // Chevron = close the mode; × inside the field = query only.
   document.querySelector("#group-search-clear-btn")?.addEventListener("click", () => {
@@ -27756,8 +28194,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           directChatSearch.query = value;
         },
         current: () => directChatSearch.query,
+        onEnter: (shiftKey) => chatSearchEnter(directChatSearch, shiftKey),
       }
     );
+    bindChatSearchControls("direct", directChatSearch);
     document.querySelector("#direct-search-clear-btn")?.addEventListener("click", () => {
       cancelDebouncedSearchInput("direct-search-input");
       closeChatSearch(directChatSearch);

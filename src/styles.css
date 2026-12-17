@@ -16442,3 +16442,89 @@ button.direct-msg-quote {
 .wx-mobile .group-msg.user .group-bubble {
   box-shadow: 0 1px 4px rgba(94, 122, 99, 0.18);
 }
+
+/* ===== Stack v0.5.75 tahap 5: search navigate + highlight ===== */
+.search-mark.is-active {
+  background: #8fbf7f;
+  color: #14250f;
+  box-shadow: 0 0 0 1.5px #5e7a63;
+}
+:root[data-theme="dark"] .search-mark.is-active {
+  background: #a8d69a;
+  color: #14250f;
+  box-shadow: 0 0 0 1.5px #8fae94;
+}
+:root[data-chat-bg-tone="light"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) .search-mark.is-active {
+  background: #8fbf7f;
+  color: #14250f;
+}
+:root[data-chat-bg-tone="dark"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) .search-mark.is-active {
+  background: #a8d69a;
+  color: #14250f;
+}
+.stack-search-nav-btn {
+  flex: 0 0 36px;
+  width: 36px;
+  height: 40px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--wx-mob-accent, var(--text-main));
+  font-size: 20px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+.stack-search-nav-btn:active:not(:disabled) {
+  background: var(--wx-mob-accent-soft, var(--card-hover));
+}
+.stack-search-nav-btn.active {
+  background: var(--wx-mob-accent-soft, var(--card-hover));
+}
+.stack-search-nav-btn:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+.wx-desktop .stack-search-nav-btn {
+  flex-basis: 30px;
+  width: 30px;
+  height: 32px;
+}
+.chat-search-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+}
+.chat-search-list .wx-search-hit-row {
+  text-align: left;
+  border: none;
+  background: transparent;
+  cursor: pointer;
+  border-radius: 12px;
+  padding: 8px 10px;
+  width: 100%;
+}
+.chat-search-list .wx-search-hit-row:active {
+  background: var(--wx-mob-accent-soft, var(--card-hover));
+}
+.wx-search-hit-time {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--wx-text-muted, var(--text-sub));
+  font-variant-numeric: tabular-nums;
+}
+.chat-search-hit-badge {
+  flex-shrink: 0;
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--wx-mob-accent, var(--primary));
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 700;
+  text-align: center;
+}
