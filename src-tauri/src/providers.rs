@@ -107,6 +107,45 @@ impl ProviderId {
   }
 }
 
+/// Stack v0.5.73 (kategori akun): four fixed site categories. The
+/// category lives on the custom site (provider), never per account;
+/// builtins and API/CLI are always `agent`. Non-agent sites are a
+/// manual WebView vault only: no group turns, no automation, no
+/// quota/identity probing, no NET_HOOK / protocol capture.
+pub const PROVIDER_CATEGORIES: [&str; 4] = ["agent", "social", "mail", "other"];
+
+pub fn normalize_provider_category(raw: Option<&str>) -> String {
+  match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+    Some("social") => "social".to_string(),
+    Some("mail") => "mail".to_string(),
+    Some("other") => "other".to_string(),
+    // "agent", missing, and any unknown value all land on agent, so a
+    // store written by a newer build never breaks an older category.
+    _ => "agent".to_string(),
+  }
+}
+
+pub fn category_is_agent(category: &str) -> bool {
+  normalize_provider_category(Some(category)) == "agent"
+}
+
+/// Per-account endpoint URLs (temp-mail inbox links carrying a key)
+/// exist only for Mail / Lainnya sites — never Agent/Sosmed, so the
+/// endpoint can never become a hidden automation path.
+pub fn category_allows_endpoint(category: &str) -> bool {
+  matches!(normalize_provider_category(Some(category)).as_str(), "mail" | "other")
+}
+
+pub fn provider_category(id: &ProviderId) -> String {
+  resolve_provider(id)
+    .map(|spec| normalize_provider_category(Some(&spec.info.category)))
+    .unwrap_or_else(|| "agent".to_string())
+}
+
+pub fn is_non_agent_provider(id: &ProviderId) -> bool {
+  !category_is_agent(&provider_category(id))
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderInfo {
@@ -121,6 +160,7 @@ pub struct ProviderInfo {
   pub verified_methods: Vec<String>,
   #[serde(default)]
   pub is_custom: bool,
+  pub category: String,
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +186,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
         ],
         verified_methods: vec!["email".to_string(), "phone".to_string()],
         is_custom: false,
+        category: "agent".to_string(),
       },
       allowed_hosts: vec![
         "muse.ai".to_string(),
@@ -184,6 +225,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
           "apple".to_string(),
         ],
         is_custom: false,
+        category: "agent".to_string(),
       },
       allowed_hosts: vec![
         "app.hark.com".to_string(),
@@ -213,6 +255,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
           "apple".to_string(),
         ],
         is_custom: false,
+        category: "agent".to_string(),
       },
       allowed_hosts: vec![
         "cue.im".to_string(),
@@ -243,6 +286,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
           "cookie".to_string(),
         ],
         is_custom: false,
+        category: "agent".to_string(),
       },
       allowed_hosts: vec![
         "doubao.com".to_string(),
@@ -279,6 +323,7 @@ pub fn builtin_provider_specs() -> Vec<ProviderSpec> {
           "cookie".to_string(),
         ],
         is_custom: false,
+        category: "agent".to_string(),
       },
       allowed_hosts: vec![
         "chatgpt.com".to_string(),
@@ -344,6 +389,7 @@ pub fn sync_custom_providers(records: &[crate::storage::CustomProviderRecord]) {
           callback_origins: vec![origin],
           verified_methods: vec!["email".to_string(), "cookie".to_string()],
           is_custom: true,
+          category: normalize_provider_category(Some(&rec.category)),
         },
         allowed_hosts: allowed,
       })
@@ -499,4 +545,26 @@ pub fn is_verified_callback_origin(spec: &ProviderSpec, url: &Url) -> bool {
     .callback_origins
     .iter()
     .any(|allowed| allowed.eq_ignore_ascii_case(&origin))
+}
+
+#[cfg(test)]
+mod category_tests {
+  use super::*;
+
+  #[test]
+  fn normalize_category_whitelist() {
+    assert_eq!(normalize_provider_category(None), "agent");
+    assert_eq!(normalize_provider_category(Some("")), "agent");
+    assert_eq!(normalize_provider_category(Some("agent")), "agent");
+    assert_eq!(normalize_provider_category(Some(" Social ")), "social");
+    assert_eq!(normalize_provider_category(Some("MAIL")), "mail");
+    assert_eq!(normalize_provider_category(Some("other")), "other");
+    assert_eq!(normalize_provider_category(Some("kerja")), "agent");
+    assert!(category_is_agent("agent"));
+    assert!(!category_is_agent("mail"));
+    assert!(category_allows_endpoint("mail"));
+    assert!(category_allows_endpoint("other"));
+    assert!(!category_allows_endpoint("social"));
+    assert!(!category_allows_endpoint("agent"));
+  }
 }

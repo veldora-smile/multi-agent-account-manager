@@ -71,6 +71,7 @@ const APP_COMMANDS: &[&str] = &[
   "save_prompt_template",
   "delete_prompt_template",
   "add_custom_provider",
+  "update_custom_provider_category",
   "delete_custom_provider",
   "update_webdav_auto_sync",
   "select_group_chat",

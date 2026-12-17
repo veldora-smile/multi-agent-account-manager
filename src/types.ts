@@ -1,4 +1,6 @@
 export type ProviderId = string;
+// Stack v0.5.73 (kategori akun): fixed site categories.
+export type ProviderCategory = "agent" | "social" | "mail" | "other";
 export type AuthState = "unknown" | "authenticated" | "logged_out";
 export type ThemeMode = "system" | "light" | "dark";
 
@@ -18,6 +20,7 @@ export interface ProviderInfo {
   callbackOrigins: string[];
   verifiedMethods: string[];
   isCustom?: boolean;
+  category?: ProviderCategory;
 }
 
 export interface WebDavConfig {
@@ -58,6 +61,7 @@ export interface CustomProviderRecord {
   entryUrl: string;
   allowedHosts: string[];
   createdAtMs: number;
+  category?: ProviderCategory;
 }
 
 export interface NotificationClickTarget {
@@ -195,6 +199,9 @@ export interface AccountRecord {
   lightweightChat?: boolean;
   cueAgents?: CueAgentProfile[];
   activeCueAgentUid?: string | null;
+  // Stack v0.5.73: per-account endpoint (Mail/Lainnya only). May
+  // carry a secret key in the query — mask it, never log/render raw.
+  endpointUrl?: string | null;
 }
 
 export interface ConflictItem {

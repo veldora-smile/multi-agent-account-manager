@@ -27,6 +27,7 @@ private struct OpenSessionArgs: Decodable {
   let alias: String
   let autoAlias: Bool
   let entryUrl: String
+  let category: String?
   let allowedHosts: [String]
   let proxyUrl: String?
   let timezone: String?
@@ -239,6 +240,7 @@ public class AccountSessionPlugin: Plugin {
         alias: args.alias,
         autoAlias: args.autoAlias,
         entryUrl: args.entryUrl,
+        category: args.category ?? "agent",
         allowedHosts: args.allowedHosts,
         proxyUrl: args.proxyUrl,
         timezone: args.timezone,

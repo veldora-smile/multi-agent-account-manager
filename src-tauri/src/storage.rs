@@ -429,6 +429,13 @@ pub struct AccountRecord {
   pub cue_agents: Vec<CueAgentProfile>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub active_cue_agent_uid: Option<String>,
+  /// Stack v0.5.73 (kategori akun): per-account endpoint URL for
+  /// Mail/Lainnya sites (temp-mail inbox link; the query may carry
+  /// an email + secret key). Credential-grade: never logged, never
+  /// in a notice/error/preview, masked in the UI, and stripped from
+  /// every sync payload (the other device re-enters it manually).
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub endpoint_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1761,6 +1768,74 @@ pub struct CustomProviderRecord {
   pub allowed_hosts: Vec<String>,
   #[serde(default)]
   pub created_at_ms: u64,
+  /// Stack v0.5.73 (kategori akun): agent/social/mail/other, default
+  /// agent so every pre-category site keeps its exact old behaviour.
+  #[serde(default = "default_agent_category")]
+  pub category: String,
+}
+
+fn default_agent_category() -> String {
+  "agent".to_string()
+}
+
+/// Stack v0.5.73: validate a per-account endpoint URL. HTTPS only,
+/// host must be the site entry host or one of the site's declared
+/// allowed hosts (the "*" wildcard custom sites carry for navigation
+/// never qualifies), no userinfo, bounded length. The query/fragment
+/// are kept verbatim — that is where a temp-mail email+key lives.
+/// Error strings never echo the URL itself.
+pub fn validate_account_endpoint(
+  raw: &str,
+  entry_url: &str,
+  allowed_hosts: &[String],
+) -> Result<String, String> {
+  let clean = raw.trim();
+  if clean.is_empty() || clean.len() > 4096 {
+    return Err(crate::ui_strings::tr("账号入口地址无效"));
+  }
+  let parsed = url::Url::parse(clean)
+    .map_err(|_| crate::ui_strings::tr("账号入口地址无效"))?;
+  if parsed.scheme() != "https"
+    || !parsed.username().is_empty()
+    || parsed.password().is_some()
+  {
+    return Err(crate::ui_strings::tr("账号入口地址必须使用 HTTPS"));
+  }
+  let host = parsed
+    .host_str()
+    .map(|h| h.trim().to_ascii_lowercase())
+    .filter(|h| !h.is_empty())
+    .ok_or_else(|| crate::ui_strings::tr("账号入口地址无效"))?;
+  let entry_host = url::Url::parse(entry_url.trim())
+    .ok()
+    .and_then(|u| u.host_str().map(|h| h.trim().to_ascii_lowercase()))
+    .unwrap_or_default();
+  let host_ok = host == entry_host
+    || allowed_hosts.iter().any(|allowed| {
+      let clean_allowed = allowed.trim().trim_start_matches('.').to_ascii_lowercase();
+      !clean_allowed.is_empty()
+        && clean_allowed != "*"
+        && crate::providers::host_matches(&host, &clean_allowed)
+    });
+  if !host_ok {
+    return Err(crate::ui_strings::tr(
+      "账号入口地址的主机必须与站点主机或已声明的允许主机一致",
+    ));
+  }
+  Ok(parsed.to_string())
+}
+
+/// Stack v0.5.73: the only form an endpoint may take outside the
+/// store / the account's own WebView navigation — scheme + host,
+/// never path, query, or fragment (the key lives there).
+pub fn redact_endpoint_url(raw: &str) -> String {
+  match url::Url::parse(raw.trim()) {
+    Ok(u) => match u.host_str() {
+      Some(host) if !host.is_empty() => format!("{}://{}/…", u.scheme(), host),
+      _ => "…".to_string(),
+    },
+    Err(_) => "…".to_string(),
+  }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2019,6 +2094,15 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .or_else(|| cp_obj.get("created_at_ms"))
         .and_then(|v| v.as_u64())
         .unwrap_or_else(now_ms);
+      // Stack v0.5.73: category MUST be read here — this loader is
+      // manual field-by-field, so a forgotten field silently resets
+      // every site to agent on each restart.
+      let category = crate::providers::normalize_provider_category(
+        cp_obj
+          .get("category")
+          .or_else(|| cp_obj.get("kategori"))
+          .and_then(|v| v.as_str()),
+      );
       custom_providers.push(CustomProviderRecord {
         id: pid.as_str().to_string(),
         name,
@@ -2026,6 +2110,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         entry_url: parsed_url.to_string(),
         allowed_hosts,
         created_at_ms,
+        category,
       });
     }
   }
@@ -2213,6 +2298,35 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+      // Stack v0.5.73: endpoint MUST be read here (manual loader) or
+      // it vanishes on every restart. It is re-validated against the
+      // site record loaded above; an invalid one is dropped (dirty)
+      // and NEVER logged — the value may carry a secret key. A valid
+      // endpoint is kept even if the site is currently agent/social
+      // (dormant, never opened) so recategorizing back and forth
+      // cannot silently destroy it.
+      let endpoint_url = item_obj
+        .get("endpointUrl")
+        .or_else(|| item_obj.get("endpoint_url"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|raw| {
+          let site = custom_providers
+            .iter()
+            .find(|cp| cp.id == provider_id.as_str())?;
+          match validate_account_endpoint(raw, &site.entry_url, &site.allowed_hosts) {
+            Ok(valid) => Some(valid),
+            Err(_) => {
+              dirty = true;
+              eprintln!(
+                "[store] dropped an invalid account endpoint {}",
+                redact_endpoint_url(raw)
+              );
+              None
+            }
+          }
+        });
 
       accounts.push(AccountRecord {
         provider_id,
@@ -2235,6 +2349,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         lightweight_chat,
         cue_agents,
         active_cue_agent_uid,
+        endpoint_url,
       });
     }
   }
@@ -3933,6 +4048,94 @@ mod tests {
     assert_eq!(store.accounts[1].alias, "gemini1");
     assert!(!store.settings.minimize_to_tray);
     assert_eq!(store.settings.global_shortcut, "Alt+Space");
+  }
+
+  #[test]
+  fn migrate_category_and_endpoint_survive_loader() {
+    // Stack v0.5.73: both manual loaders must read the new fields —
+    // a forgotten field silently resets category/endpoint on restart.
+    let raw = json!({
+      "version": 3,
+      "customProviders": [
+        {
+          "id": "custom-mail1234",
+          "name": "TempMail",
+          "entryUrl": "https://mail.example.com/",
+          "allowedHosts": ["inbox.example.com"],
+          "category": "mail"
+        },
+        {
+          "id": "custom-old12345",
+          "name": "OldSite",
+          "entryUrl": "https://old.example.com/"
+        },
+        {
+          "id": "custom-junk1234",
+          "name": "JunkCat",
+          "entryUrl": "https://junk.example.com/",
+          "kategori": "kerja"
+        }
+      ],
+      "accounts": [
+        {
+          "providerId": "custom-mail1234",
+          "uuid": "00000000-0000-4000-8000-000000000021",
+          "alias": "inbox-a",
+          "endpointUrl": "https://mail.example.com/inbox?email=a%40x.test&key=SECRET-A"
+        },
+        {
+          "providerId": "custom-mail1234",
+          "uuid": "00000000-0000-4000-8000-000000000022",
+          "alias": "inbox-b",
+          "endpoint_url": "https://inbox.example.com/b?key=SECRET-B"
+        },
+        {
+          "providerId": "custom-mail1234",
+          "uuid": "00000000-0000-4000-8000-000000000023",
+          "alias": "evil-host",
+          "endpointUrl": "https://evil.example.net/inbox?key=SECRET-C"
+        },
+        {
+          "providerId": "custom-mail1234",
+          "uuid": "00000000-0000-4000-8000-000000000024",
+          "alias": "plain-http",
+          "endpointUrl": "http://mail.example.com/inbox?key=SECRET-D"
+        }
+      ]
+    });
+    let (store, dirty) = migrate_from_value(raw).expect("category store should migrate");
+    assert!(dirty, "dropped invalid endpoints mark the store dirty");
+    assert_eq!(store.custom_providers[0].category, "mail");
+    assert_eq!(store.custom_providers[1].category, "agent", "old record defaults to agent");
+    assert_eq!(store.custom_providers[2].category, "agent", "unknown category normalizes to agent");
+    assert_eq!(store.accounts.len(), 4);
+    assert!(store.accounts[0].endpoint_url.as_deref().unwrap().contains("SECRET-A"));
+    assert!(store.accounts[1].endpoint_url.as_deref().unwrap().contains("SECRET-B"));
+    assert_eq!(store.accounts[2].endpoint_url, None, "host mismatch dropped");
+    assert_eq!(store.accounts[3].endpoint_url, None, "non-HTTPS dropped");
+  }
+
+  #[test]
+  fn endpoint_validation_and_redaction() {
+    use super::{redact_endpoint_url, validate_account_endpoint};
+    let entry = "https://mail.example.com/";
+    let allowed = vec!["inbox.example.com".to_string(), "*".to_string()];
+    assert!(validate_account_endpoint("https://mail.example.com/i?key=K", entry, &allowed).is_ok());
+    assert!(validate_account_endpoint("https://sub.inbox.example.com/i?key=K", entry, &allowed).is_ok());
+    // The "*" navigation wildcard never qualifies an endpoint host.
+    assert!(validate_account_endpoint("https://elsewhere.example.org/i?key=K", entry, &allowed).is_err());
+    assert!(validate_account_endpoint("http://mail.example.com/i?key=K", entry, &allowed).is_err());
+    assert!(validate_account_endpoint("https://user:pass@mail.example.com/i", entry, &allowed).is_err());
+    assert!(validate_account_endpoint("", entry, &allowed).is_err());
+    // Redaction keeps scheme+host only — never path/query/key.
+    let redacted = redact_endpoint_url("https://mail.example.com/inbox?email=a%40x.test&key=SECRET-A");
+    assert_eq!(redacted, "https://mail.example.com/…");
+    assert!(!redacted.contains("SECRET"));
+    assert_eq!(redact_endpoint_url("not a url"), "…");
+    // Validation errors never echo the endpoint value.
+    let err = validate_account_endpoint("https://evil.example.net/i?key=SECRET-C", entry, &allowed)
+      .unwrap_err();
+    assert!(!err.contains("SECRET"));
   }
 
   #[test]

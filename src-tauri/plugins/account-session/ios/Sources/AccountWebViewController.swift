@@ -11,6 +11,8 @@ struct MobileAccountSessionSpec {
   let alias: String
   let autoAlias: Bool
   let entryUrl: String
+  // Stack v0.5.73 (kategori akun): non-agent = no identity probe.
+  let category: String
   let allowedHosts: [String]
   let proxyUrl: String?
   let timezone: String?
@@ -904,6 +906,8 @@ final class AccountWebViewController: UIViewController, WKNavigationDelegate, WK
 
   private func runProbeTick() {
     let spec = currentSpec
+    // Stack v0.5.73 (kategori akun): non-agent never probed.
+    if spec.category != "agent" { return }
     guard AccountSessionCoordinator.shared.isCurrent(spec.switchSeq, spec.viewInstanceId) else {
       return
     }

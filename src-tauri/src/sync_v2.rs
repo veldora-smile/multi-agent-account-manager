@@ -218,6 +218,9 @@ pub fn payload_from_store(store: &AccountsStoreFile, exported_at_ms: u64) -> Syn
   let mut accounts = store.accounts.clone();
   for a in &mut accounts {
     // Proxy lokal: tidak pernah masuk snapshot sync server.
+    // Stack v0.5.73: endpoint akun (bisa berisi key) juga tidak —
+    // perangkat kedua isi ulang manual.
+    a.endpoint_url = None;
     a.proxy_url = None;
     a.proxy_pool_id = None;
     a.proxy_pool_node_id = None;
@@ -448,6 +451,11 @@ pub fn merge_v2(
     {
       continue;
     }
+    // Stack v0.5.73: category rides the record; unknown values from
+    // a newer/older build normalize to agent, never break the merge.
+    let mut cp = cp.clone();
+    cp.category = crate::providers::normalize_provider_category(Some(&cp.category));
+    let cp = &cp;
     match store.custom_providers.iter_mut().find(|p| p.id == cp.id) {
       Some(existing) => {
         if rs.beats(&ls) && *existing != *cp {
@@ -576,6 +584,8 @@ pub fn merge_v2(
       None => {
         let mut rec: AccountRecord = incoming.clone();
         rec.uuid = uuid;
+        // Stack v0.5.73: endpoint never arrives via sync.
+        rec.endpoint_url = None;
         rec.proxy_url = None;
         rec.proxy_pool_id = None;
         rec.proxy_pool_node_id = None;
@@ -962,6 +972,7 @@ mod tests {
       lightweight_chat: false,
       cue_agents: Vec::new(),
       active_cue_agent_uid: None,
+      endpoint_url: None,
     }
   }
 
@@ -1082,6 +1093,62 @@ mod tests {
     );
     let out = merge_v2(&local, &local_meta, &remote).unwrap();
     assert_eq!(out.cookie_keys.len(), 1);
+  }
+
+  #[test]
+  fn category_syncs_but_endpoint_never_does() {
+    // Stack v0.5.73: category rides the custom-provider record;
+    // the per-account endpoint (may carry a key) is stripped on
+    // export and never applied on merge — a local endpoint survives
+    // a merge untouched.
+    use crate::storage::CustomProviderRecord;
+    let site = CustomProviderRecord {
+      id: "custom-mail1234".to_string(),
+      name: "TempMail".to_string(),
+      short_name: "Mail".to_string(),
+      entry_url: "https://mail.example.com/".to_string(),
+      allowed_hosts: Vec::new(),
+      created_at_ms: 1,
+      category: "mail".to_string(),
+    };
+    let mut acc = account("11111111-1111-4111-8111-111111111111", "inbox-a");
+    acc.provider_id = ProviderId::parse("custom-mail1234").unwrap();
+    acc.endpoint_url = Some("https://mail.example.com/i?key=SECRET-A".to_string());
+
+    let mut local = AccountsStoreFile::default();
+    local.custom_providers = vec![site.clone()];
+    local.accounts = vec![acc.clone()];
+    let exported = payload_from_store(&local, 10);
+    assert_eq!(exported.custom_providers[0].category, "mail");
+    assert_eq!(exported.accounts[0].endpoint_url, None, "endpoint stripped from sync payload");
+
+    // Remote recategorizes the site and (hand-made bundle) tries to
+    // smuggle an endpoint in: category spreads, endpoint does not,
+    // and the local endpoint is preserved.
+    let mut remote_store = local.clone();
+    remote_store.custom_providers[0].category = "social".to_string();
+    let mut remote = payload(&remote_store, meta_all(&remote_store, 20, "dev-b"));
+    remote.bundle.accounts[0].endpoint_url =
+      Some("https://mail.example.com/i?key=SECRET-REMOTE".to_string());
+    let out = merge_v2(&local, &meta_all(&local, 10, "dev-a"), &remote).unwrap();
+    assert_eq!(out.store.custom_providers[0].category, "social");
+    assert_eq!(
+      out.store.accounts[0].endpoint_url.as_deref(),
+      Some("https://mail.example.com/i?key=SECRET-A"),
+      "local endpoint preserved, remote one ignored"
+    );
+
+    // A brand-new account arriving via sync gets no endpoint.
+    let empty_local = AccountsStoreFile::default();
+    let out = merge_v2(
+      &empty_local,
+      &SyncMeta::default(),
+      &remote,
+    )
+    .unwrap();
+    assert_eq!(out.store.accounts.len(), 1);
+    assert_eq!(out.store.accounts[0].endpoint_url, None);
+    assert_eq!(out.store.custom_providers[0].category, "social");
   }
 
   #[test]

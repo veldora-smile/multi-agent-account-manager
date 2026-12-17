@@ -78,6 +78,7 @@ class OpenSessionArgs {
     var alias: String = ""
     var autoAlias: Boolean = false
     var entryUrl: String = ""
+    var category: String? = null
     var allowedHosts: Array<String> = emptyArray()
     var proxyUrl: String? = null
     var timezone: String? = null
@@ -293,6 +294,7 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                         alias = args.alias,
                         autoAlias = args.autoAlias,
                         entryUrl = args.entryUrl,
+                        category = args.category ?: "agent",
                         allowedHosts = args.allowedHosts.toList(),
                         timezone = args.timezone,
                         timezoneInitScript = args.timezoneInitScript,

@@ -78,6 +78,7 @@
     "allow-save-prompt-template",
     "allow-delete-prompt-template",
     "allow-add-custom-provider",
+    "allow-update-custom-provider-category",
     "allow-delete-custom-provider",
     "allow-update-webdav-auto-sync",
     "allow-select-group-chat",

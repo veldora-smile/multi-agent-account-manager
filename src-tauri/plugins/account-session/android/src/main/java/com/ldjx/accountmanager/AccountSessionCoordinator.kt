@@ -13,6 +13,8 @@ data class AndroidAccountSessionSpec(
     val alias: String,
     val autoAlias: Boolean,
     val entryUrl: String,
+    // Stack v0.5.73 (kategori akun): non-agent = no identity probe.
+    val category: String = "agent",
     val allowedHosts: List<String>,
     val timezone: String? = null,
     val timezoneInitScript: String? = null,

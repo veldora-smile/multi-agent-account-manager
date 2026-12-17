@@ -75,6 +75,7 @@ async fn add_account(
   proxy_pool_id: Option<String>,
   proxy_pool_node_id: Option<String>,
   proxy_via_relay: Option<bool>,
+  endpoint_url: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   mgr
     .add_account(
@@ -87,6 +88,7 @@ async fn add_account(
       proxy_pool_id.as_deref(),
       proxy_pool_node_id.as_deref(),
       proxy_via_relay,
+      endpoint_url.as_deref(),
     )
     .await
 }
@@ -104,6 +106,7 @@ async fn rename_account(
   proxy_pool_id: Option<String>,
   proxy_pool_node_id: Option<String>,
   proxy_via_relay: Option<bool>,
+  endpoint_url: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   mgr
     .update_account_settings(
@@ -116,6 +119,7 @@ async fn rename_account(
       proxy_pool_id.as_deref(),
       proxy_pool_node_id.as_deref(),
       proxy_via_relay,
+      endpoint_url.as_deref(),
     )
     .await
 }
@@ -1349,6 +1353,7 @@ async fn add_custom_provider(
   short_name: Option<String>,
   entry_url: String,
   allowed_hosts: Option<Vec<String>>,
+  category: Option<String>,
 ) -> Result<ManagerSnapshot, String> {
   if webview.label() != "manager" {
     return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
@@ -1360,7 +1365,24 @@ async fn add_custom_provider(
       short_name.as_deref(),
       &entry_url,
       allowed_hosts.unwrap_or_default(),
+      category.as_deref(),
     )
+    .await
+}
+
+#[tauri::command]
+async fn update_custom_provider_category(
+  app: AppHandle,
+  mgr: State<'_, Arc<SessionManager>>,
+  webview: tauri::Webview,
+  provider_id: String,
+  category: String,
+) -> Result<ManagerSnapshot, String> {
+  if webview.label() != "manager" {
+    return Err(crate::ui_strings::tr("This action is only available from the account manager page"));
+  }
+  mgr
+    .update_custom_provider_category(&app, &provider_id, &category)
     .await
 }
 
@@ -3132,6 +3154,7 @@ pub fn run() {
       save_prompt_template,
       delete_prompt_template,
       add_custom_provider,
+      update_custom_provider_category,
       delete_custom_provider,
       update_webdav_auto_sync,
       select_group_chat,

@@ -23,6 +23,9 @@ pub struct OpenMobileAccountPayload {
   pub alias: String,
   pub auto_alias: bool,
   pub entry_url: String,
+  /// Stack v0.5.73 (kategori akun): agent/social/mail/other. Native
+  /// shells skip the identity/quota probe for non-agent accounts.
+  pub category: String,
   pub allowed_hosts: Vec<String>,
   pub proxy_url: Option<String>,
   pub timezone: Option<String>,

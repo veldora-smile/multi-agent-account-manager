@@ -6,7 +6,8 @@ use crate::group_transport::ResolvedMemberTransport;
 use base64::Engine as _;
 use crate::platform::{self, current_platform_name, ProxyTestResult};
 use crate::providers::{
-  all_provider_infos, classify_top_level_url, provider_label, resolve_provider,
+  all_provider_infos, category_allows_endpoint, classify_top_level_url, is_non_agent_provider,
+  normalize_provider_category, provider_label, resolve_provider,
   NavigationDecision, ProviderId, ProviderInfo, ProviderSpec,
 };
 #[cfg(desktop)]
@@ -18,7 +19,7 @@ use crate::storage::GroupChatMessage;
 use crate::storage::GroupThreadBinding;
 use crate::storage::{
   detect_conflicts, load_or_migrate_store, normalize_reply_sound_preset, normalize_ui_zoom_percent,
-  normalize_uuid, now_ms, save_store_atomic, AccountKey,
+  normalize_uuid, now_ms, save_store_atomic, validate_account_endpoint, AccountKey,
   AccountRecord, AccountsStoreFile, AppSettings, AuthState, ConflictItem, CueDirectChatRecord,
   CustomProviderRecord, DirectApprovalRequest, DirectChatTopic, ExternalAgentKind,
   ExternalAgentRecord, GroupChatRecord, GroupMediaAttachment, GroupMemberRole, GroupReplyStatus,
@@ -90,6 +91,48 @@ const GROUP_MAX_CONCURRENT_WORKERS: usize = 6;
 const GROUP_IDLE_RECLAIM_MS: u64 = 10 * 60 * 1000;
 #[cfg(desktop)]
 const MAX_CONCURRENT_PREWARMS: usize = 2;
+
+/// Stack v0.5.73 (kategori akun): validate an endpoint supplied on
+/// add/edit. Empty/absent = no endpoint. Only Mail/Lainnya sites may
+/// carry one; the value itself is never echoed in an error or log.
+fn validated_endpoint_input(
+  raw: Option<&str>,
+  spec: &ProviderSpec,
+) -> Result<Option<String>, String> {
+  let Some(clean) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+    return Ok(None);
+  };
+  if !category_allows_endpoint(&spec.info.category) {
+    return Err(crate::ui_strings::tr(
+      "只有邮件或其他分类的站点可以设置账号入口地址",
+    ));
+  }
+  validate_account_endpoint(clean, &spec.info.entry_url, &spec.allowed_hosts).map(Some)
+}
+
+/// Stack v0.5.73: the URL an account opens with. An explicit pending
+/// URL (thread jump) wins, then the per-account endpoint (Mail/
+/// Lainnya only, re-validated so a recategorized or hand-edited
+/// store can never redirect the account), then the site entry.
+fn account_open_url(
+  account: &AccountRecord,
+  spec: &ProviderSpec,
+  pending_url: Option<String>,
+) -> String {
+  if let Some(pending) = pending_url {
+    return pending;
+  }
+  if category_allows_endpoint(&spec.info.category) {
+    if let Some(endpoint) = account.endpoint_url.as_deref() {
+      if let Ok(valid) =
+        validate_account_endpoint(endpoint, &spec.info.entry_url, &spec.allowed_hosts)
+      {
+        return valid;
+      }
+    }
+  }
+  spec.info.entry_url.clone()
+}
 
 #[cfg(desktop)]
 const PROTOCOL_CAPTURE_INIT_JS: &str = r#"(() => {
@@ -5432,6 +5475,7 @@ fn is_forward_send_stage_error(error: Option<&str>) -> bool {
     || e.starts_with("__STACK_ERR_MUSE_SIDECHAT_POLL__")
     || e.starts_with("__STACK_ERR_MOBILE_PROTOCOL_UNSUPPORTED__")
     || e.starts_with("__STACK_ERR_DEEPSEEK_WEB_DISABLED__")
+    || e.starts_with("__STACK_ERR_NON_AGENT_MEMBER__")
     || is_muse_token_error(e)
     || is_muse_chunked_upload_error(e)
   {
@@ -8571,6 +8615,7 @@ impl SessionManager {
     raw_proxy_pool_id: Option<&str>,
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
+    raw_endpoint_url: Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| crate::ui_strings::tr("无效的服务标识"))?;
     let trimmed = raw_alias.trim();
@@ -8607,6 +8652,11 @@ impl SessionManager {
       .map(|s| s.trim())
       .filter(|s| !s.is_empty());
 
+    let endpoint_url = {
+      let spec = resolve_provider(&provider_id)
+        .ok_or_else(|| crate::ui_strings::tr("未找到对应的服务配置"))?;
+      validated_endpoint_input(raw_endpoint_url, &spec)?
+    };
     let (parsed_cookie_specs, cookie_hint, url_opt, spec_enabled_check) = {
       let spec = resolve_provider(&provider_id)
         .ok_or_else(|| crate::ui_strings::tr("未找到对应的服务配置"))?;
@@ -8681,6 +8731,7 @@ impl SessionManager {
         lightweight_chat: provider_id.is_xiaodou() || provider_id.is_dot(),
         cue_agents: Vec::new(),
         active_cue_agent_uid: None,
+        endpoint_url,
       };
       if new_record.proxy_pool_id.is_some() {
         if let Ok(Some(eff)) = Self::resolve_account_effective_proxy(&locked.store, &new_record) {
@@ -8875,6 +8926,7 @@ impl SessionManager {
     raw_proxy_pool_id: Option<&str>,
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
+    raw_endpoint_url: Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| crate::ui_strings::tr("无效的服务标识"))?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| crate::ui_strings::tr("无效的账号 UUID"))?;
@@ -8882,6 +8934,7 @@ impl SessionManager {
     if alias.is_empty()
       && raw_timezone.is_none()
       && raw_proxy_pool_id.is_none()
+      && raw_endpoint_url.is_none()
       && (raw_proxy_url.is_none() || !platform::SUPPORTS_ACCOUNT_PROXY)
     {
       return Err(crate::ui_strings::tr("账号别名不能为空"));
@@ -8952,6 +9005,12 @@ impl SessionManager {
 
     if let Some(tz) = timezone_update {
       updated.timezone = tz;
+    }
+    // Stack v0.5.73: endpoint edit — None = untouched (quick rename/
+    // proxy callers), Some("") = clear back to the site entry,
+    // Some(url) = validated replacement (Mail/Lainnya only).
+    if let Some(raw_endpoint) = raw_endpoint_url {
+      updated.endpoint_url = validated_endpoint_input(Some(raw_endpoint), &spec)?;
     }
     let proxy_changed = updated.proxy_url != locked.store.accounts[index].proxy_url
       || updated.proxy_via_relay != locked.store.accounts[index].proxy_via_relay
@@ -12894,6 +12953,7 @@ impl SessionManager {
         alias: account.alias.clone(),
         auto_alias: account.auto_alias,
         entry_url: sso_url.to_string(),
+        category: "agent".to_string(),
         allowed_hosts: spec.allowed_hosts,
         proxy_url: resolved_mobile_proxy,
         timezone,
@@ -16543,7 +16603,17 @@ impl SessionManager {
     raw_short_name: Option<&str>,
     raw_entry_url: &str,
     raw_allowed_hosts: Vec<String>,
+    raw_category: Option<&str>,
   ) -> Result<ManagerSnapshot, String> {
+    // Stack v0.5.73: an explicit unknown category is an error, never
+    // a silent agent; absent = agent (old callers unchanged).
+    let category = match raw_category.map(str::trim).filter(|s| !s.is_empty()) {
+      Some(raw) if crate::providers::PROVIDER_CATEGORIES.contains(&raw.to_ascii_lowercase().as_str()) => {
+        normalize_provider_category(Some(raw))
+      }
+      Some(_) => return Err(crate::ui_strings::tr("站点分类无效")),
+      None => "agent".to_string(),
+    };
     let name = raw_name.trim().chars().take(40).collect::<String>();
     if name.is_empty() {
       return Err(crate::ui_strings::tr("站点名称不能为空"));
@@ -16591,6 +16661,7 @@ impl SessionManager {
         entry_url: parsed_url.to_string(),
         allowed_hosts,
         created_at_ms: now_ms(),
+        category,
       });
       crate::providers::sync_custom_providers(&locked.store.custom_providers);
       save_store_atomic(&locked.store_path, &locked.store)?;
@@ -16599,6 +16670,54 @@ impl SessionManager {
         locked.selected_provider_id = pid;
       }
       locked.notice = Some(crate::ui_strings::tr_fmt("已添加自定义隔离站点「{name}」", &[&(name).to_string()]));
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+    Ok(snap)
+  }
+
+  /// Stack v0.5.73 (kategori akun): recategorize an existing site in
+  /// place — accounts, group memberships and endpoints are untouched
+  /// (deleting + recreating a site would destroy its accounts). A
+  /// member that becomes non-agent stays in its groups but inactive
+  /// (run_group_member_turn refuses the turn, DeepSeek pattern).
+  pub async fn update_custom_provider_category(
+    &self,
+    app: &AppHandle,
+    raw_provider_id: &str,
+    raw_category: &str,
+  ) -> Result<ManagerSnapshot, String> {
+    let provider_id =
+      ProviderId::parse(raw_provider_id).filter(|p| p.is_custom()).ok_or_else(|| crate::ui_strings::tr("无效的自定义站点标识"))?;
+    let clean = raw_category.trim().to_ascii_lowercase();
+    if !crate::providers::PROVIDER_CATEGORIES.contains(&clean.as_str()) {
+      return Err(crate::ui_strings::tr("站点分类无效"));
+    }
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let Some(pos) = locked
+        .store
+        .custom_providers
+        .iter()
+        .position(|p| p.id == provider_id.as_str())
+      else {
+        return Err(crate::ui_strings::tr("未找到目标自定义站点"));
+      };
+      let previous = locked.store.custom_providers[pos].category.clone();
+      if previous != clean {
+        locked.store.custom_providers[pos].category = clean;
+        if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
+          locked.store.custom_providers[pos].category = previous;
+          return Err(err);
+        }
+        self.mark_store_dirty();
+        crate::providers::sync_custom_providers(&locked.store.custom_providers);
+        let name = locked.store.custom_providers[pos].name.clone();
+        locked.notice = Some(crate::ui_strings::tr_fmt(
+          "已更新站点「{name}」的分类",
+          &[&name],
+        ));
+      }
       Self::snapshot_from_locked(&locked)
     };
     self.emit_snapshot(app, &snap);
@@ -17467,6 +17586,8 @@ impl SessionManager {
             cloned.proxy_url = None;
             cloned.proxy_pool_id = None;
           }
+          // Stack v0.5.73: endpoint = credential, never syncs.
+          cloned.endpoint_url = None;
           cloned
         })
         .collect::<Vec<_>>();
@@ -17670,13 +17791,19 @@ impl SessionManager {
           if parsed.scheme() != "https" || cp.name.trim().is_empty() {
             continue;
           }
-          if !locked
+          let mut cp = cp;
+          cp.category = normalize_provider_category(Some(&cp.category));
+          // Stack v0.5.73: category rides sync; an existing site
+          // adopts the imported category (nothing else is touched,
+          // endpoints never travel).
+          if let Some(existing) = locked
             .store
             .custom_providers
-            .iter()
-            .any(|existing| existing.id == pid.as_str())
-            && locked.store.custom_providers.len() < 30
+            .iter_mut()
+            .find(|existing| existing.id == pid.as_str())
           {
+            existing.category = cp.category.clone();
+          } else if locked.store.custom_providers.len() < 30 {
             locked.store.custom_providers.push(cp);
           }
         }
@@ -17725,6 +17852,10 @@ impl SessionManager {
           .timezone
           .as_deref()
           .and_then(|t| platform::parse_account_timezone(t).ok().flatten());
+        // Stack v0.5.73: an endpoint never arrives via sync either
+        // (old/hand-made bundles included); a local one is preserved
+        // by the update branch below.
+        incoming.endpoint_url = None;
 
         if let Some(existing) = locked.store.accounts.iter_mut().find(|a| {
           a.provider_id == incoming.provider_id && a.uuid == incoming.uuid
@@ -19943,6 +20074,9 @@ impl SessionManager {
         locked
           .warm_pool
           .iter()
+          // Stack v0.5.73: non-agent accounts are never probed —
+          // no identity/quota eval, no verify-session poke.
+          .filter(|(k, _)| !is_non_agent_provider(&k.provider_id))
           .filter(|(k, _)| force || !isolate_same_proxy || active_key.as_ref() == Some(*k))
           .map(|(k, v)| (k.clone(), v.webview_label.clone(), v.view_instance_id))
           .collect::<Vec<_>>()
@@ -20406,7 +20540,8 @@ impl SessionManager {
                 if let Some(main_win) = app.get_window("main") {
                   let _ = main_win.set_title(&title);
                 }
-                let need_watcher = !watcher_running;
+                // Stack v0.5.73: non-agent = no identity probe watcher.
+                let need_watcher = !watcher_running && !is_non_agent_provider(&key.provider_id);
                 if let Some(entry) = locked.warm_pool.get_mut(&key) {
                   entry.last_used_ms = now_ms();
                   if need_watcher {
@@ -20941,9 +21076,18 @@ impl SessionManager {
       }
     ))
     .initialization_script(LOGIN_CAPTURE_INIT_JS)
-    .initialization_script(BACKGROUND_RAF_INIT_JS)
-    .initialization_script(crate::site_adapters::NET_HOOK_INIT_JS)
-    .initialization_script(PROTOCOL_CAPTURE_INIT_JS);
+    .initialization_script(BACKGROUND_RAF_INIT_JS);
+    // Stack v0.5.73 (kategori akun): non-agent sites skip NET_HOOK +
+    // protocol capture entirely (no benefit on mail/social, extra
+    // detection surface). Login capture + background rAF stay, and
+    // agent sites keep the exact old script set. This changes only
+    // which init scripts a non-agent WebView receives — the
+    // auto-approve flag above and the media pipeline are untouched.
+    if !is_non_agent_provider(&key_for_load.provider_id) {
+      builder = builder
+        .initialization_script(crate::site_adapters::NET_HOOK_INIT_JS)
+        .initialization_script(PROTOCOL_CAPTURE_INIT_JS);
+    }
 
     if key_for_load.provider_id.is_hark() {
       let hark_theme_init = Self::build_hark_theme_override_js(effective_dark);
@@ -21422,7 +21566,8 @@ impl SessionManager {
       let timezone = account.timezone.clone();
       let uuid = Uuid::parse_str(&key.uuid).map_err(|err| crate::ui_strings::tr_fmt("非法 UUID: {err}", &[&(err).to_string()]))?;
       let profile_dir = locked.app_data_dir.join("profiles").join(&key.uuid);
-      (proxy_url, timezone, uuid, profile_dir, pending_url.unwrap_or(spec.info.entry_url))
+      let open_url = account_open_url(account, &spec, pending_url);
+      (proxy_url, timezone, uuid, profile_dir, open_url)
     };
     let uses_proxy = proxy_url.is_some();
 
@@ -21865,7 +22010,8 @@ impl SessionManager {
           entry.staged_painted = true;
         }
         entry.last_url = Some(loaded_url);
-        if !entry.watcher_running {
+        // Stack v0.5.73: non-agent = no identity probe watcher.
+        if !entry.watcher_running && !is_non_agent_provider(&key.provider_id) {
           entry.watcher_running = true;
           need_watcher = true;
         }
@@ -22081,6 +22227,11 @@ impl SessionManager {
             HashSet::new()
           };
           let is_eligible_cold = |a: &&AccountRecord| {
+            // Stack v0.5.73: never prewarm (background-open) a
+            // non-agent account — manual open only.
+            if is_non_agent_provider(&a.provider_id) {
+              return false;
+            }
             if a.provider_id.is_cue() || a.provider_id.is_xiaodou() || a.provider_id.is_dot() || a.lightweight_chat {
               return false;
             }
@@ -22255,10 +22406,8 @@ impl SessionManager {
       }
       let spec = resolve_provider(&account.provider_id)
         .ok_or_else(|| crate::ui_strings::tr("未找到对应的服务配置"))?;
-      let target_entry_url = locked
-        .pending_open_urls
-        .remove(&key)
-        .unwrap_or_else(|| spec.info.entry_url.clone());
+      let pending_url = locked.pending_open_urls.remove(&key);
+      let target_entry_url = account_open_url(&account, &spec, pending_url);
       locked.active_slot = Some(ActiveSessionSlot {
         account_key: key,
         view_instance_id,
@@ -22287,6 +22436,7 @@ impl SessionManager {
       alias: account.alias.clone(),
       auto_alias: account.auto_alias,
       entry_url: target_entry_url,
+      category: normalize_provider_category(Some(&spec.info.category)),
       allowed_hosts: spec.allowed_hosts,
       proxy_url: resolved_mobile_proxy,
       timezone: account.timezone.clone(),
@@ -36939,6 +37089,23 @@ impl SessionManager {
     // year, so the protocol path is gone and group turns never run for
     // these members. The bubble shows a localized explanation (sentinel
     // mapped by the frontend); 1-on-1 webview login is untouched.
+    // Stack v0.5.73 (kategori akun): same pattern for a non-agent
+    // member (Sosmed/Mail/Lainnya, possibly recategorized after
+    // joining) — stays in the group, inactive, never automated.
+    if is_non_agent_provider(&member_key.provider_id) {
+      self
+        .update_group_message_state(
+          app,
+          group_id,
+          msg_id,
+          GroupReplyStatus::Error,
+          None,
+          Some(Some("__STACK_ERR_NON_AGENT_MEMBER__".to_string())),
+          true,
+        )
+        .await;
+      return None;
+    }
     if crate::providers::is_deepseek_web_provider(&member_key.provider_id) {
       self
         .update_group_message_state(
@@ -38342,6 +38509,8 @@ impl SessionManager {
       || e.starts_with("__STACK_ERR_XIAODOU_PROTOCOL_START__")
     {
       "protocol-start"
+    } else if e.starts_with("__STACK_ERR_NON_AGENT_MEMBER__") {
+      "non-agent-member"
     } else if e.starts_with("__STACK_ERR_DEEPSEEK_WEB_DISABLED__") {
       "deepseek-disabled"
     } else if e.starts_with("__STACK_ERR_MOBILE_PROTOCOL_UNSUPPORTED__") {
@@ -43047,7 +43216,93 @@ mod tests {
       lightweight_chat: false,
       cue_agents: Vec::new(),
       active_cue_agent_uid: None,
+      endpoint_url: None,
     }
+  }
+
+  fn make_test_spec(category: &str) -> ProviderSpec {
+    ProviderSpec {
+      info: ProviderInfo {
+        id: ProviderId::parse("custom-mail1234").unwrap(),
+        name: "TempMail".to_string(),
+        short_name: "Mail".to_string(),
+        enabled: true,
+        status_text: "Custom site".to_string(),
+        entry_url: "https://mail.example.com/".to_string(),
+        homepage_url: "https://mail.example.com".to_string(),
+        callback_origins: vec!["https://mail.example.com".to_string()],
+        verified_methods: vec!["email".to_string()],
+        is_custom: true,
+        category: category.to_string(),
+      },
+      allowed_hosts: vec![
+        "mail.example.com".to_string(),
+        "inbox.example.com".to_string(),
+        "*".to_string(),
+      ],
+    }
+  }
+
+  #[test]
+  fn endpoint_input_only_for_mail_and_other() {
+    let url = "https://mail.example.com/i?key=SECRET-A";
+    assert_eq!(
+      validated_endpoint_input(Some(url), &make_test_spec("mail")).unwrap().as_deref(),
+      Some(url)
+    );
+    assert!(validated_endpoint_input(Some(url), &make_test_spec("other")).is_ok());
+    for cat in ["agent", "social"] {
+      let err = validated_endpoint_input(Some(url), &make_test_spec(cat)).unwrap_err();
+      assert!(!err.contains("SECRET"), "error must never echo the endpoint");
+    }
+    assert_eq!(validated_endpoint_input(None, &make_test_spec("mail")).unwrap(), None);
+    assert_eq!(validated_endpoint_input(Some("  "), &make_test_spec("mail")).unwrap(), None);
+    // Host mismatch is rejected even for mail.
+    assert!(validated_endpoint_input(
+      Some("https://evil.example.net/i?key=SECRET-C"),
+      &make_test_spec("mail")
+    )
+    .is_err());
+  }
+
+  #[test]
+  fn account_open_url_prefers_pending_then_endpoint_then_entry() {
+    let mut acc = make_test_account(
+      ProviderId::parse("custom-mail1234").unwrap(),
+      "00000000-0000-4000-8000-000000000021",
+      "inbox-a",
+    );
+    acc.endpoint_url = Some("https://mail.example.com/i?key=SECRET-A".to_string());
+    let mail = make_test_spec("mail");
+    assert_eq!(
+      account_open_url(&acc, &mail, Some("https://mail.example.com/thread".to_string())),
+      "https://mail.example.com/thread"
+    );
+    assert_eq!(
+      account_open_url(&acc, &mail, None),
+      "https://mail.example.com/i?key=SECRET-A"
+    );
+    // Recategorized to agent/social: endpoint is dormant, entry wins.
+    for cat in ["agent", "social"] {
+      assert_eq!(
+        account_open_url(&acc, &make_test_spec(cat), None),
+        "https://mail.example.com/"
+      );
+    }
+    // No endpoint: entry, exactly as before.
+    acc.endpoint_url = None;
+    assert_eq!(account_open_url(&acc, &mail, None), "https://mail.example.com/");
+  }
+
+  #[test]
+  fn non_agent_sentinel_is_terminal_not_retried() {
+    assert_eq!(
+      SessionManager::relay_failure_kind(Some("__STACK_ERR_NON_AGENT_MEMBER__")),
+      "non-agent-member"
+    );
+    assert!(!is_forward_send_stage_error(Some(
+      "__STACK_ERR_NON_AGENT_MEMBER__"
+    )));
   }
 
   #[tokio::test]

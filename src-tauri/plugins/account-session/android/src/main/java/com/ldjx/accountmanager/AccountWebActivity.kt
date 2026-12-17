@@ -1926,6 +1926,10 @@ class AccountWebActivity : AppCompatActivity() {
 
     private fun startIdentityProbeLoop(spec: AndroidAccountSessionSpec) {
         stopIdentityProbeLoop()
+        // Stack v0.5.73 (kategori akun): non-agent accounts (Sosmed/
+        // Mail/Lainnya) are never probed — no identity/quota script
+        // runs in their WebView at all.
+        if (spec.category != "agent") return
         val probeScript = buildProbeScript(spec)
         // Stack v0.5.7 (item 3): the DeepSeek userToken probe was removed.
         // Reading localStorage userToken fed automated requests that got

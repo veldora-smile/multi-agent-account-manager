@@ -1614,6 +1614,7 @@ mod tests {
         lightweight_chat: false,
         cue_agents: Vec::new(),
         active_cue_agent_uid: None,
+        endpoint_url: None,
       }],
       account_cookies: cookies,
       group_chats: Vec::new(),
