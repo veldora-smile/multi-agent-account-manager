@@ -15815,3 +15815,90 @@ button.direct-msg-quote {
     animation: none;
   }
 }
+
+/* Stack v0.5.73 (kategori akun): category chips/headers, endpoint row. */
+.custom-site-cat-label {
+  font-size: 12.5px;
+  color: var(--text-sub);
+  margin-bottom: 6px;
+}
+.custom-site-cat-chips {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.custom-site-cat-chip {
+  flex: 0 0 auto;
+  padding: 0 12px;
+  cursor: pointer;
+}
+.custom-site-cat-chip.active {
+  background: var(--primary, #07c160);
+  border-color: var(--primary, #07c160);
+  color: #ffffff;
+}
+.custom-site-cat-badge {
+  font-size: 10.5px;
+  line-height: 1;
+  padding: 3px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--wx-border, #e5e5e5);
+  color: var(--text-sub);
+  white-space: nowrap;
+}
+.custom-site-cat-select {
+  max-width: 104px;
+  font-size: 12px;
+  padding: 4px 6px;
+  border-radius: 6px;
+  border: 1px solid var(--wx-border, #e5e5e5);
+  background: transparent;
+  color: inherit;
+}
+.endpoint-input-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+.endpoint-input-row .modal-input,
+.endpoint-input-row .text-input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.wx-category-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 12px 10px 4px;
+  cursor: pointer;
+  user-select: none;
+}
+.wx-category-head:hover {
+  background: var(--wx-list-hover);
+}
+.wx-category-title {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--wx-text-sub, var(--text-sub));
+}
+.qq-category-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 16px 16px 4px;
+  cursor: pointer;
+  user-select: none;
+}
+.qq-category-head:active {
+  background: var(--card-hover);
+}
+.qq-category-title {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--text-sub);
+}

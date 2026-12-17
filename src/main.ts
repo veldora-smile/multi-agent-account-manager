@@ -64,6 +64,7 @@ import type {
   MediaPreviewResult,
   NotificationClickTarget,
   PromptTemplate,
+  ProviderCategory,
   ProviderId,
   ProviderInfo,
   ProxyPool,
@@ -106,7 +107,97 @@ type AccountDraft = {
   proxyTestResult?: ProxyTestResult | null;
   confirmClear?: boolean;
   lightweightChat?: boolean;
+  // Stack v0.5.73 (kategori akun): per-account endpoint draft
+  // (Mail/Lainnya only). May carry a secret key — password-style
+  // input only, never rendered anywhere else.
+  endpointDraft?: string;
+  endpointVisible?: boolean;
 };
+
+/* Stack v0.5.73 (kategori akun): fixed site categories. The category
+ * lives on the site (custom provider); builtins and old sites are
+ * "agent". Non-agent accounts are manual isolated web sessions only:
+ * no group membership, no automation, no quota/identity probing. */
+const PROVIDER_CATEGORIES: ProviderCategory[] = ["agent", "social", "mail", "other"];
+
+function normalizeCategory(raw: string | null | undefined): ProviderCategory {
+  const clean = (raw ?? "").trim().toLowerCase();
+  return (PROVIDER_CATEGORIES as string[]).includes(clean)
+    ? (clean as ProviderCategory)
+    : "agent";
+}
+
+function providerCategoryOf(state: ManagerSnapshot, providerId: string): ProviderCategory {
+  const info = state.providers.find((p) => p.id === providerId);
+  if (info?.category) return normalizeCategory(info.category);
+  const site = (state.customProviders ?? []).find((cp) => cp.id === providerId);
+  if (site) return normalizeCategory(site.category);
+  return "agent";
+}
+
+function isNonAgentProvider(state: ManagerSnapshot, providerId: string): boolean {
+  return providerCategoryOf(state, providerId) !== "agent";
+}
+
+function isNonAgentAccount(state: ManagerSnapshot, acc: AccountRecord): boolean {
+  return isNonAgentProvider(state, acc.providerId);
+}
+
+function categoryAllowsEndpoint(cat: ProviderCategory): boolean {
+  return cat === "mail" || cat === "other";
+}
+
+function categoryLabel(cat: ProviderCategory): string {
+  switch (cat) {
+    case "social":
+      return t("社交");
+    case "mail":
+      return t("邮箱");
+    case "other":
+      return t("其他");
+    default:
+      return t("智能体");
+  }
+}
+
+/** Host part of an account endpoint — the only part ever displayed. */
+function endpointHostOf(acc: AccountRecord): string | null {
+  if (!acc.endpointUrl) return null;
+  try {
+    return new URL(acc.endpointUrl).host || null;
+  } catch {
+    return null;
+  }
+}
+
+/** Preview line for a non-agent account: web session + site/host. */
+function webSessionPreview(state: ManagerSnapshot, acc: AccountRecord): string {
+  const host = endpointHostOf(acc);
+  if (host && categoryAllowsEndpoint(providerCategoryOf(state, acc.providerId))) {
+    return t("网页会话 · {0}", host);
+  }
+  const info = state.providers.find((p) => p.id === acc.providerId);
+  return t("网页会话 · {0}", info?.shortName ?? info?.name ?? acc.providerId);
+}
+
+/** Chat-list filter match: provider pill (agent only) or cat:<x>. */
+function matchesAccountChatFilter(
+  state: ManagerSnapshot,
+  acc: AccountRecord,
+  filter: string
+): boolean {
+  if (filter === "all") return true;
+  if (filter.startsWith("cat:")) {
+    return providerCategoryOf(state, acc.providerId) === filter.slice(4);
+  }
+  return filter === acc.providerId;
+}
+
+function categoryFilterOf(filter: string): ProviderCategory | null {
+  if (!filter.startsWith("cat:")) return null;
+  const cat = normalizeCategory(filter.slice(4));
+  return cat === "agent" ? null : cat;
+}
 
 const TIMEZONE_PRESETS: Array<{ label: string; value: string }> = [
   { label: "跟随系统", value: "" },
@@ -463,6 +554,8 @@ type ModalMode =
       step: 1 | 2 | 3;
       choice: string | null;
       aliasDraft: string;
+      endpointDraft?: string;
+      endpointVisible?: boolean;
       busy: boolean;
       error?: string;
       addedProviderId: string | null;
@@ -482,6 +575,7 @@ type ModalMode =
     }
   | {
       kind: "custom-provider";
+      categoryDraft?: ProviderCategory;
       nameDraft: string;
       shortNameDraft: string;
       entryUrlDraft: string;
@@ -1703,6 +1797,7 @@ function findBestAvailableAccount(
   providerId: string,
   excludeUuid?: string
 ): AccountRecord | null {
+  if (isNonAgentProvider(state, providerId)) return null;
   const candidates = state.accounts.filter((a) => {
     if (a.providerId !== providerId) return false;
     if (excludeUuid && a.uuid === excludeUuid) return false;
@@ -1891,6 +1986,7 @@ function collectDashboardAlertItems(state: ManagerSnapshot): Array<{
   for (const acc of state.accounts) {
     const prov = enabledProviders.get(acc.providerId);
     if (!prov) continue;
+    if (isNonAgentAccount(state, acc)) continue;
     const pageError = findAccountPageError(state, acc);
     const presence = resolveAccountPresence(state, acc);
     const cookieInfo = formatCookieExpiry(acc);
@@ -4556,6 +4652,7 @@ function collectMeReminders(state: ManagerSnapshot): MeReminderItem[] {
   const today = reminderTodayKey();
   const week = reminderWeekKey();
   for (const acc of state.accounts) {
+    if (isNonAgentAccount(state, acc)) continue;
     if (acc.authState === "logged_out") {
       const key = `stack_reminder_session_${acc.uuid}`;
       if (!reminderShown(key, today)) {
@@ -5781,6 +5878,15 @@ function resolveAccountPresence(
   label: string;
   resetText: string;
 } {
+  // Stack v0.5.73: non-agent accounts are never probed, so they
+  // never show offline/limited/low — just a neutral web session.
+  if (isNonAgentAccount(state, acc)) {
+    return {
+      state: "unknown",
+      label: t("网页会话 · {0}", categoryLabel(providerCategoryOf(state, acc.providerId))),
+      resetText: "",
+    };
+  }
   const pageError = findAccountPageError(state, acc);
   if (acc.authState === "logged_out" || Boolean(pageError)) {
     return {
@@ -5861,9 +5967,12 @@ function formatCompactSidebarReset(raw: string | null): string {
 function buildSidebarQuotaSummary(
   acc: AccountRecord,
   presence: { state: AccountPresenceState; label: string; resetText: string },
-  quotaState: { status: QuotaStatus; label: string; extraDepleted: boolean }
+  quotaState: { status: QuotaStatus; label: string; extraDepleted: boolean },
+  state?: ManagerSnapshot
 ): SidebarQuotaSummary | null {
   if (presence.state === "offline") return null;
+  // Stack v0.5.73: no quota strip for non-agent web sessions.
+  if (state && isNonAgentAccount(state, acc)) return null;
   const d = acc.quotaDetail;
   const hasAnyQuota = Boolean(
     d || (acc.quotaText && acc.quotaText.trim()) || typeof acc.quotaPercent === "number"
@@ -6183,6 +6292,7 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
   const needsAuthCount = state.accounts.filter(
     (a) =>
       enabledProviders.has(a.providerId) &&
+      !isNonAgentAccount(state, a) &&
       (a.authState === "logged_out" || Boolean(findAccountPageError(state, a)))
   ).length;
   const unreadTotal = totalUnreadCount();
@@ -6256,7 +6366,9 @@ function renderDesktopPaneToggleGroup(): string {
 
 function renderDesktopQuickMenu(state: ManagerSnapshot): string {
   if (!desktopQuickMenuOpen) return "";
-  const enabledProviders = state.providers.filter((p) => p.enabled);
+  const enabledProviders = state.providers.filter(
+    (p) => p.enabled && normalizeCategory(p.category) === "agent"
+  );
   return `
     <div id="desktop-quick-backdrop" class="wx-plus-backdrop"></div>
     <div class="wx-plus-menu" role="menu">
@@ -6278,7 +6390,7 @@ function renderDesktopQuickMenu(state: ManagerSnapshot): string {
       <div class="wx-plus-divider"></div>
       <button class="wx-plus-item" data-desktop-quick-action="custom-provider" type="button">
         <span class="wx-plus-icon">${ICON_PLUS}</span>
-        <span>${tHtml("添加自定义 AI 站点")}</span>
+        <span>${tHtml("添加站点")}</span>
       </button>
       <button class="wx-plus-item" data-desktop-quick-action="external" type="button">
         <span class="wx-plus-icon">${ICON_CONTACTS}</span>
@@ -6321,6 +6433,9 @@ function buildChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill[] 
   }
   for (const prov of state.providers) {
     if (!prov.enabled) continue;
+    // Stack v0.5.73: provider pills are agent-only; non-agent sites
+    // merge into one pill per category below.
+    if (normalizeCategory(prov.category) !== "agent") continue;
     const accs = byProvider.get(prov.id) ?? [];
     if (prov.isCustom && accs.length === 0) continue;
     pills.push({
@@ -6331,6 +6446,21 @@ function buildChatPlatformFilterPills(state: ManagerSnapshot): ChatFilterPill[] 
         const p = resolveAccountPresence(state, a);
         return p.state === "offline" || p.state === "limited";
       }),
+    });
+  }
+  for (const cat of ["social", "mail", "other"] as ProviderCategory[]) {
+    const accs = state.accounts.filter(
+      (a) => providerCategoryOf(state, a.providerId) === cat
+    );
+    if (accs.length === 0) continue;
+    pills.push({
+      id: `cat:${cat}`,
+      label: categoryLabel(cat),
+      hasUnread: accs.some(
+        (a) => getUnreadCount(unreadKeyForAccount(a.providerId, a.uuid)) > 0
+      ),
+      // Never probed: no quota/auth alert dot for non-agent.
+      hasAlert: false,
     });
   }
   const exts = state.externalAgents ?? [];
@@ -6351,11 +6481,22 @@ function resolveEffectiveChatFilter(pills: ChatFilterPill[]): string {
   return pills.some((p) => p.id === chatPlatformFilter) ? chatPlatformFilter : "all";
 }
 
-function matchesChatFilterForHit(hit: GlobalSearchHit, filter: string): boolean {
+function matchesChatFilterForHit(
+  state: ManagerSnapshot,
+  hit: GlobalSearchHit,
+  filter: string
+): boolean {
   if (filter === "all") return true;
   if (filter === "group") return hit.kind === "group";
   if (filter === "external") {
     return hit.kind !== "group" && (hit.providerId === "api" || hit.providerId === "cli");
+  }
+  if (filter.startsWith("cat:")) {
+    return (
+      hit.kind !== "group" &&
+      hit.providerId !== undefined &&
+      providerCategoryOf(state, hit.providerId) === filter.slice(4)
+    );
   }
   return hit.kind !== "group" && hit.providerId === filter;
 }
@@ -6461,7 +6602,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
   }
 
   for (const acc of state.accounts) {
-    if (effectiveFilter !== "all" && effectiveFilter !== acc.providerId) continue;
+    if (!matchesAccountChatFilter(state, acc, effectiveFilter)) continue;
     const prov = providerMap.get(acc.providerId);
     if (!prov || !prov.enabled) continue;
     const directChat = directChatMap.get(`${acc.providerId}:${acc.uuid}`);
@@ -6481,7 +6622,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     const switching = isSameKey(effectiveSwitchingKey(state), acc);
     const lightweight = usesNativeDirectStage(acc);
     const presence = resolveAccountPresence(state, acc);
-    const sidebarQuota = buildSidebarQuotaSummary(acc, presence, quotaState);
+    const sidebarQuota = buildSidebarQuotaSummary(acc, presence, quotaState, state);
     const id = `acc:${acc.providerId}:${acc.uuid}`;
     const pinned = desktopPinnedIds.has(id);
     const isAlertSub = presence.state === "offline" || presence.state === "limited";
@@ -6498,6 +6639,9 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       preview = acc.quotaText;
     } else if (sidebarQuota) {
       preview = lightweight ? t("点击开始对话") : t("点击打开会话");
+    }
+    if (isNonAgentAccount(state, acc)) {
+      preview = webSessionPreview(state, acc);
     }
     const timeMs = lastDirect?.createdAtMs ?? acc.createdAtMs;
     const timeText = lastDirect ? formatShortTime(lastDirect.createdAtMs) : "";
@@ -6622,7 +6766,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
         // archived hits only inside the archive view, normal hits
         // only outside it (was: leaking both ways).
         (h) =>
-          matchesChatFilterForHit(h, effectiveFilter) &&
+          matchesChatFilterForHit(state, h, effectiveFilter) &&
           archivedChatIds.has(h.chatRowId) === showArchived
       )
     : [];
@@ -6656,10 +6800,12 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
   if (visibleEntries.length === 0 && searchHits.length === 0 && totalArchived === 0) {
     if (effectiveFilter !== "all") {
       const filterProv = providerMap.get(effectiveFilter);
+      const filterCat = categoryFilterOf(effectiveFilter);
       return `
         <div class="wx-empty-col">
-          <div class="wx-empty-text">${tHtml("当前分类下暂无匹配会话")}</div>
+          <div class="wx-empty-text">${filterCat ? escapeHtml(t("暂无{0}账号", categoryLabel(filterCat))) : tHtml("当前分类下暂无匹配会话")}</div>
           <div class="wx-empty-actions">
+            ${filterCat ? `<button class="wx-pill-btn primary" data-open-custom-provider-cat="${filterCat}" type="button">${escapeHtml(t("添加{0}站点", categoryLabel(filterCat)))}</button>` : ""}
             ${filterProv && filterProv.enabled ? `<button class="wx-pill-btn primary" data-desktop-quick-add="${escapeHtml(filterProv.id)}" type="button">${tHtml("新增 {0} 账号", escapeHtml(t(filterProv.shortName)))}</button>` : ""}
             <button class="wx-pill-btn ${filterProv && filterProv.enabled ? "" : "primary"}" data-chat-filter="all" type="button">${tHtml("查看全部会话")}</button>
           </div>
@@ -6690,8 +6836,13 @@ function renderDesktopContactsTab(
   const canReorder =
     modal.kind === "none" && state.conflicts.length === 0 && !busy;
 
-  const sectionsHtml = enabledProviders
-    .map((p, pIdx) => {
+  const providerSections = enabledProviders
+    .map((p) => {
+      const cat = normalizeCategory(p.category);
+      const catProviders = enabledProviders.filter(
+        (x) => normalizeCategory(x.category) === cat
+      );
+      const pIdx = catProviders.findIndex((x) => x.id === p.id);
       const pAccounts = state.accounts.filter((a) => a.providerId === p.id);
       const filtered = q
         ? pAccounts.filter(
@@ -6703,20 +6854,23 @@ function renderDesktopContactsTab(
           )
         : pAccounts;
       if (q && filtered.length === 0 && !p.name.toLowerCase().includes(q)) {
-        return "";
+        return { cat, count: 0, html: "" };
       }
       const groupKey = `provider:${p.id}`;
       const collapsed = !q && desktopCollapsedGroups.has(groupKey);
       const isSelectedProv = p.id === provider.id;
 
-      return `
+      return {
+        cat,
+        count: filtered.length,
+        html: `
         <div class="wx-contact-section ${isSelectedProv ? "current-prov" : ""}">
           <div class="wx-group-head" data-toggle-desktop-group="${escapeHtml(groupKey)}">
             <span class="wx-chevron">${collapsed ? ICON_CHEVRON_RIGHT : ICON_CHEVRON_DOWN}</span>
             <span class="wx-group-logo-wrap">${renderProviderLogo(p, "wx-group-logo")}</span>
             <span class="wx-group-title">${escapeHtml(p.name)}</span>
             <span class="wx-group-count">${filtered.length}</span>
-            ${reorderButtonsHtml("provider", p.id, pIdx, enabledProviders.length, Boolean(q))}
+            ${reorderButtonsHtml("provider", p.id, pIdx, catProviders.length, Boolean(q))}
             ${p.isCustom ? `<button class="wx-group-add-btn danger" data-delete-custom-provider="${escapeHtml(p.id)}" title="${tHtml("删除自定义站点「{0}」", escapeHtml(p.name))}" type="button">${ICON_TRASH}</button>` : ""}
             <button class="wx-group-add-btn" data-desktop-add-provider="${escapeHtml(p.id)}" title="${tHtml("新增 {0} 账号", escapeHtml(t(p.shortName)))}" type="button">${ICON_PLUS}</button>
           </div>
@@ -6734,7 +6888,7 @@ function renderDesktopContactsTab(
                             const quotaState = resolveQuotaState(acc);
                             const pageError = findAccountPageError(state, acc);
                             const presence = resolveAccountPresence(state, acc);
-                            const sidebarQuota = buildSidebarQuotaSummary(acc, presence, quotaState);
+                            const sidebarQuota = buildSidebarQuotaSummary(acc, presence, quotaState, state);
                             const isAlertSub = presence.state === "offline" || presence.state === "limited";
                             const poolSummary = resolveAccountPoolSummary(state, acc);
                             const poolRouteText = poolSummary
@@ -6745,7 +6899,9 @@ function renderDesktopContactsTab(
                                 ? t("独立代理")
                                 : "";
                             const statusSub =
-                              presence.state === "offline"
+                              isNonAgentAccount(state, acc)
+                                ? webSessionPreview(state, acc)
+                                : presence.state === "offline"
                                 ? pageError || t("需重登")
                                 : !sidebarQuota
                                   ? presence.state === "limited"
@@ -6785,9 +6941,9 @@ function renderDesktopContactsTab(
                 </div>`
           }
         </div>
-      `;
-    })
-    .join("");
+      `,
+      };
+    });
 
   const extAgents = (state.externalAgents ?? []).filter(
     (e) =>
@@ -6888,19 +7044,41 @@ function renderDesktopContactsTab(
     </div>
   `;
 
+  // Stack v0.5.73: category headers (Agent incl. API/CLI + groups,
+  // then Sosmed/Mail/Lainnya). Empty categories are not rendered;
+  // search expands everything.
+  const categoryBlockHtml = (cat: ProviderCategory, extraHtml: string): string => {
+    const secs = providerSections.filter((x) => x.cat === cat && x.html);
+    if (secs.length === 0 && !extraHtml) return "";
+    const collapsed = !q && desktopCollapsedGroups.has(`cat:${cat}`);
+    const count = secs.reduce((n, x) => n + x.count, 0);
+    return `
+      <div class="wx-category-head" data-toggle-desktop-group="cat:${cat}">
+        <span class="wx-chevron">${collapsed ? ICON_CHEVRON_RIGHT : ICON_CHEVRON_DOWN}</span>
+        <span class="wx-category-title">${escapeHtml(categoryLabel(cat))}</span>
+        <span class="wx-group-count">${count}</span>
+      </div>
+      ${collapsed ? "" : secs.map((x) => x.html).join("") + extraHtml}
+    `;
+  };
+  const contactsBodyHtml =
+    categoryBlockHtml("agent", extSectionHtml + groupsSectionHtml) +
+    categoryBlockHtml("social", "") +
+    categoryBlockHtml("mail", "") +
+    categoryBlockHtml("other", "");
+
   const alertCount = collectDashboardAlertItems(state).length;
   return `
     <div class="wx-contacts-toolbar">
+      ${isNonAgentProvider(state, provider.id) ? "" : `
       <button id="smart-switch-btn" class="wx-tool-chip" title="${tHtml("智能切到 {0} 最高额度账号", escapeHtml(t(provider.shortName)))}" type="button">${ICON_BOLT}<span>${tHtml("智能切号")}</span></button>
       <button id="sort-quota-btn" class="wx-tool-chip" title="${tHtml("按剩余额度降序排列 {0}", escapeHtml(t(provider.shortName)))}" type="button">${ICON_SORT}<span>${tHtml("额度排序")}</span></button>
       <button id="sync-all-btn" class="wx-tool-chip" title="${tHtml("刷新全平台可用额度")}" type="button">${ICON_REFRESH}<span>${tHtml("刷额度")}</span></button>
-      <button id="open-dashboard-btn" class="wx-tool-chip ${alertCount > 0 ? "has-alert" : ""}" title="${tHtml("额度与登录态总览看板")}" type="button"><span>${tHtml("总览")}</span>${alertCount > 0 ? `<span class="wx-tool-alert-dot">${alertCount > 99 ? "99+" : alertCount}</span>` : ""}</button>
-      <button class="wx-tool-chip" data-desktop-quick-action="custom-provider" title="${tHtml("添加自定义隔离网页站点")}" type="button">${ICON_PLUS}<span>${tHtml("自定义站点")}</span></button>
+      <button id="open-dashboard-btn" class="wx-tool-chip ${alertCount > 0 ? "has-alert" : ""}" title="${tHtml("额度与登录态总览看板")}" type="button"><span>${tHtml("总览")}</span>${alertCount > 0 ? `<span class="wx-tool-alert-dot">${alertCount > 99 ? "99+" : alertCount}</span>` : ""}</button>`}
+      <button class="wx-tool-chip" data-desktop-quick-action="custom-provider" title="${tHtml("添加站点")}" type="button">${ICON_PLUS}<span>${tHtml("添加站点")}</span></button>
     </div>
     <div class="wx-contacts-scroll-body">
-      ${sectionsHtml}
-      ${extSectionHtml}
-      ${groupsSectionHtml}
+      ${contactsBodyHtml}
     </div>
   `;
 }
@@ -7221,7 +7399,7 @@ function renderDesktopDetailDrawer(
   if (!acc) return "";
   const prov = state.providers.find((p) => p.id === acc.providerId);
   const quotaState = resolveQuotaState(acc);
-  const cookieExp = formatCookieExpiry(acc);
+  const cookieExp = isNonAgentAccount(state, acc) ? null : formatCookieExpiry(acc);
   const poolSummary = resolveAccountPoolSummary(state, acc);
   const drawerHealth = proxyHealthMap.get(proxyHealthKey(acc.providerId, acc.uuid));
   const drawerProxyText = poolSummary
@@ -7253,7 +7431,9 @@ function renderDesktopDetailDrawer(
         </div>
 
         ${
-          acc.quotaDetail
+          isNonAgentAccount(state, acc)
+            ? ""
+            : acc.quotaDetail
             ? `<div class="wx-drawer-section-title">${tHtml("额度与套餐")}</div>
                <div class="wx-drawer-card">${renderQuotaDetailPanel(acc.quotaDetail, quotaState.status, quotaState.extraDepleted)}</div>`
             : acc.quotaText
@@ -7376,7 +7556,7 @@ function renderDesktopStageArea(
             ${
               presence.state === "limited"
                 ? `<button class="wx-limit-switch-btn" data-smart-switch-provider="${escapeHtml(activeAcc.providerId)}" type="button" title="${tHtml("当前账号已达限额，点击智能切到有余量的账号")}">${tHtml("已限额{0} · 智能切号", presence.resetText ? ` · ${escapeHtml(presence.resetText)}` : "")}</button>`
-                : activeAcc.quotaText
+                : activeAcc.quotaText && !isNonAgentAccount(state, activeAcc)
                   ? `<span class="wx-stage-quota-pill ${quotaState.status}">${escapeHtml(activeAcc.quotaText)}</span>`
                   : ""
             }
@@ -7454,6 +7634,8 @@ function findAccountPageError(
 function isAccountGroupEligible(state: ManagerSnapshot, acc: AccountRecord): boolean {
   const provider = state.providers.find((p) => p.id === acc.providerId);
   if (!provider || !provider.enabled) return false;
+  // Stack v0.5.73: non-agent accounts never join groups.
+  if (isNonAgentAccount(state, acc)) return false;
   if (acc.authState !== "authenticated") return false;
   if (typeof acc.cookieExpiresAtMs === "number" && acc.cookieExpiresAtMs <= Date.now()) {
     return false;
@@ -7530,6 +7712,7 @@ function resolveMemberMeta(
   pageError: string | null;
   warm: boolean;
   isDeepSeekWeb: boolean;
+  isNonAgent: boolean;
 } {
   if (isExternalProviderId(key.providerId)) {
     const ext = findExternalAgent(state, key);
@@ -7543,6 +7726,7 @@ function resolveMemberMeta(
       pageError: null,
       warm: Boolean(ext),
       isDeepSeekWeb: false,
+      isNonAgent: false,
     };
   }
   const acc = findAccountRecord(state, key);
@@ -7558,6 +7742,7 @@ function resolveMemberMeta(
     pageError: loggedOut ? null : findAccountPageError(state, key),
     warm: state.warmAccounts.some((w) => sameAccountKey(w, key)),
     isDeepSeekWeb: isDeepSeekWebMember(state, key),
+    isNonAgent: isNonAgentProvider(state, key.providerId),
   };
 }
 
@@ -9665,6 +9850,12 @@ function compareAccountAvailability(
   b: AccountRecord,
   state?: ManagerSnapshot | null
 ): number {
+  if (state) {
+    const na = isNonAgentAccount(state, a);
+    const nb = isNonAgentAccount(state, b);
+    if (na !== nb) return na ? 1 : -1;
+    if (na && nb) return 0;
+  }
   const sa = scoreAccountAvailability(a, state ? findAccountPageError(state, a) : null);
   const sb = scoreAccountAvailability(b, state ? findAccountPageError(state, b) : null);
   if (sb.tier !== sa.tier) return sb.tier - sa.tier;
@@ -10626,7 +10817,10 @@ function wizardChoices(state: ManagerSnapshot): WizardChoice[] {
       id: p.id,
       kind: "web" as WizardChoiceKind,
       name: p.name,
-      desc: t("通过 {0} 官网页面登录。", p.name),
+      desc:
+        normalizeCategory(p.category) === "agent"
+          ? t("通过 {0} 官网页面登录。", p.name)
+          : `${categoryLabel(normalizeCategory(p.category))} · ${t("通过 {0} 官网页面登录。", p.name)}`,
     }));
   // Stack v0.5.7: the DeepSeek web option was removed — automated access
   // to chat.deepseek.com got the user's account suspended for a year.
@@ -10640,8 +10834,8 @@ function wizardChoices(state: ManagerSnapshot): WizardChoice[] {
   list.push({
     id: "custom",
     kind: "custom",
-    name: t("其他网站"),
-    desc: t("列表中没有的其他 AI 网站。"),
+    name: t("添加站点"),
+    desc: t("智能体、社交、邮箱或其他网站"),
   });
   return list;
 }
@@ -10692,7 +10886,7 @@ function renderWizardModal(state: ManagerSnapshot): string {
         ? t("将创建 {0} 账号，之后请在 {0} 官网页面登录。别名可以留空。", choice.name)
           : choice.kind === "api"
             ? t("请在以下表单中填写 API key 或 CLI 命令。")
-            : t("请填写要添加的 AI 网站地址。");
+            : t("智能体、社交、邮箱或其他网站");
     const actionLabel =
       choice.kind === "web"
         ? t("创建账号并继续")
@@ -10718,6 +10912,14 @@ function renderWizardModal(state: ManagerSnapshot): string {
       ${choice.kind === "web" ? `
         <label class="field-label" for="wizard-alias">${tHtml("别名（可选）")}</label>
         <input id="wizard-alias" class="text-input" type="text" value="${escapeHtml(wiz.aliasDraft)}" placeholder="${escapeHtml(t("例如：工作用 Muse"))}" />
+        ${categoryAllowsEndpoint(providerCategoryOf(state, choice.id)) ? `
+        <label class="field-label" for="wizard-endpoint">${tHtml("专属链接（可选）")}</label>
+        <div class="endpoint-input-row">
+          <input id="wizard-endpoint" class="text-input" type="${wiz.endpointVisible ? "text" : "password"}" autocomplete="off" autocapitalize="off" spellcheck="false" value="${escapeHtml(wiz.endpointDraft ?? "")}" placeholder="https://…" />
+          <button id="wizard-endpoint-toggle" class="mini-btn" type="button">${wiz.endpointVisible ? tHtml("隐藏") : tHtml("显示")}</button>
+        </div>
+        <div class="modal-hint">${tHtml("每个账号自己的入口链接，可包含密钥；请勿分享。不会随同步发送。")} ${tHtml("链接域名必须与站点一致（HTTPS）。")}</div>
+        ` : ""}
       ` : ""}
       ${extFormHtml}
       ${wiz.error && choice.kind !== "api" ? `<div class="field-error">${escapeHtml(wiz.error)}</div>` : ""}
@@ -10785,7 +10987,9 @@ function renderSharePickModal(state: ManagerSnapshot): string {
   if (modal.kind !== "share-pick") return "";
   const preview = modal.text.length > 500 ? `${modal.text.slice(0, 500)}…` : modal.text;
   const groups = state.groupChats;
-  const accounts = state.accounts.filter((a) => a.authState !== "logged_out");
+  const accounts = state.accounts.filter(
+    (a) => a.authState !== "logged_out" && !isNonAgentAccount(state, a)
+  );
   const groupRows = groups
     .map(
       (g) => `
@@ -12076,7 +12280,7 @@ function renderGroupMemberPickerContent(
         if (isAccountGroupEligible(state, a)) return true;
         return Boolean(
           editing &&
-            a.authState !== "logged_out" &&
+            (isNonAgentAccount(state, a) || a.authState !== "logged_out") &&
             gModal.selectedMembers.some((m) => m.providerId === a.providerId && m.uuid === a.uuid)
         );
       });
@@ -12090,7 +12294,8 @@ function renderGroupMemberPickerContent(
                 const checked = gModal.selectedMembers.some(
                   (m) => m.providerId === acc.providerId && m.uuid === acc.uuid
                 );
-                const cookieHint = formatCookieExpiry(acc);
+                const nonAgent = isNonAgentAccount(state, acc);
+                const cookieHint = nonAgent ? null : formatCookieExpiry(acc);
                 const shortName = shortMemberDisplayName(acc.alias);
                 const fullName = displayAccountAlias(acc.alias);
                 return `
@@ -12100,13 +12305,14 @@ function renderGroupMemberPickerContent(
                     data-member-provider="${escapeHtml(acc.providerId)}"
                     data-member-uuid="${escapeHtml(acc.uuid)}"
                     type="button"
-                    ${saving ? "disabled" : ""}
+                    ${saving || (nonAgent && !checked) ? "disabled" : ""}
                   >
                     <span class="group-check-box">${checked ? "✓" : ""}</span>
                     ${renderMemberAvatarNode(state, acc, fullName, "mini")}
                     <span class="group-option-meta">
                       <span class="group-option-name">${escapeHtml(shortName)}</span>
                       ${shortName !== fullName ? `<span class="group-option-sub">${escapeHtml(fullName)}</span>` : ""}
+                      ${nonAgent ? `<span class="group-option-sub ds-disabled-tag">${escapeHtml(t("{0} · 已停用", categoryLabel(providerCategoryOf(state, acc.providerId))))}</span>` : ""}
                       ${isDeepSeekWebMember(state, { providerId: acc.providerId, uuid: acc.uuid }) ? `<span class="group-option-sub ds-disabled-tag">${escapeHtml(t("已停用"))}</span>` : ""}
                       ${cookieHint ? `<span class="group-option-sub">${escapeHtml(cookieHint.shortText)}</span>` : ""}
                     </span>
@@ -12806,7 +13012,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           (a) => a.providerId === renameAcc.providerId && a.uuid === renameAcc.uuid
         ) ?? renameAcc)
       : null;
-    const cookieInfo = currentAcc ? formatCookieExpiry(currentAcc) : null;
+    const cookieInfo =
+      currentAcc && !isNonAgentAccount(state, currentAcc)
+        ? formatCookieExpiry(currentAcc)
+        : null;
+    const accountCategory = providerCategoryOf(
+      state,
+      creating ? targetProvider.id : (currentAcc?.providerId ?? targetProvider.id)
+    );
     const accountModal = modal;
     const pools = state.proxyPools ?? [];
     const selectedPool = accountModal.proxyPoolIdDraft
@@ -12835,6 +13048,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
         <div class="modal-card">
           <div class="modal-title">${title}</div>
           <input id="modal-alias-input" class="modal-input" maxlength="60" placeholder="${aliasPlaceholder}" aria-label="${tHtml("备注名称")}" value="${escapeHtml(modal.draft)}" ${saving ? "disabled" : ""} />
+          ${categoryAllowsEndpoint(accountCategory) ? `
+            <label class="modal-desc" for="modal-endpoint-input">${tHtml("专属链接（可选）")}</label>
+            <div class="endpoint-input-row">
+              <input id="modal-endpoint-input" class="modal-input" maxlength="4096" type="${modal.endpointVisible ? "text" : "password"}" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…" value="${escapeHtml(modal.endpointDraft ?? "")}" ${saving ? "disabled" : ""} />
+              <button id="modal-endpoint-toggle" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${modal.endpointVisible ? tHtml("隐藏") : tHtml("显示")}</button>
+            </div>
+            <div class="modal-hint">${tHtml("每个账号自己的入口链接，可包含密钥；请勿分享。不会随同步发送。")} ${tHtml("链接域名必须与站点一致（HTTPS）。")}${creating ? "" : ` ${tHtml("清空则回到站点入口。")}`}</div>
+          ` : ""}
           ${supportsProxy ? `
             ${pools.length > 0 ? `
               <label class="modal-desc" for="modal-proxy-pool-select">${tHtml("代理方式（绑定代理池或使用独立代理）")}</label>
@@ -13608,9 +13829,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card group-knowledge-modal-card">
           <div class="modal-title">${tHtml("自定义隔离网页站点")}</div>
-          <div class="modal-desc">${tHtml("添加任意 AI 网站（需 HTTPS），享受多号 Cookie 隔离与独立代理路由。")}</div>
+          <div class="modal-desc">${tHtml("添加任意网站（需 HTTPS），享受多号 Cookie 隔离与独立代理路由。")}</div>
           <div class="update-error-box custom-site-warning">⚠️ ${tHtml("警告：通过应用内 WebView 登录不是普通浏览器访问。服务商可能检测到这种访问并标记或封停您的账号——就像 DeepSeek 那样。请确认您接受这一风险后再继续。")}</div>
+          ${normalizeCategory(cpModal.categoryDraft) !== "agent" ? `<div class="update-error-box custom-site-warning">${tHtml("社交和邮箱站点只在隔离网页中手动打开，不会自动操作。")} ${tHtml("在网页中登录社交或邮箱可能触发平台的安全检查（如验证码或账号限制），请自行承担风险。")} ${tHtml("非智能体账号不参与群聊，旧成员将保持停用状态。")}</div>` : ""}
           <div class="skill-editor-box">
+            <div class="custom-site-cat-label">${tHtml("站点类别")}</div>
+            <div class="custom-site-cat-chips" role="radiogroup" aria-label="${tHtml("站点类别")}">
+              ${PROVIDER_CATEGORIES.map((cat) => `<button class="wx-tool-chip custom-site-cat-chip ${normalizeCategory(cpModal.categoryDraft) === cat ? "active" : ""}" data-custom-site-cat="${cat}" type="button" role="radio" aria-checked="${normalizeCategory(cpModal.categoryDraft) === cat}" ${saving ? "disabled" : ""}>${escapeHtml(categoryLabel(cat))}</button>`).join("")}
+            </div>
             <div class="sync-inline-row">
               <input id="custom-site-name" class="modal-input" maxlength="32" placeholder="${tHtml("站点名称")}" value="${escapeHtml(cpModal.nameDraft)}" ${saving ? "disabled" : ""} />
               <input id="custom-site-short" class="modal-input" maxlength="12" placeholder="${tHtml("简称")}" value="${escapeHtml(cpModal.shortNameDraft)}" ${saving ? "disabled" : ""} />
@@ -13633,9 +13859,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         <div class="ext-agent-title">
                           <span>${escapeHtml(cp.name)}</span>
                           <span class="group-provider-tag" style="background:${customProviderBadgeColor(cp.id)};color:#fff">${escapeHtml(cp.shortName)}</span>
+                          <span class="custom-site-cat-badge">${escapeHtml(categoryLabel(normalizeCategory(cp.category)))}</span>
                         </div>
                         <div class="ext-agent-sub">${escapeHtml(cp.entryUrl)}</div>
                       </div>
+                      <select class="custom-site-cat-select" data-custom-provider-cat="${escapeHtml(cp.id)}" title="${tHtml("更改类别")}" aria-label="${tHtml("更改类别")}" ${saving ? "disabled" : ""}>
+                        ${PROVIDER_CATEGORIES.map((cat) => `<option value="${cat}" ${normalizeCategory(cp.category) === cat ? "selected" : ""}>${escapeHtml(categoryLabel(cat))}</option>`).join("")}
+                      </select>
                       <button class="mini-btn danger" data-delete-custom-provider="${escapeHtml(cp.id)}" type="button" ${saving ? "disabled" : ""}>${tHtml("删除")}</button>
                     </div>
                   `
@@ -13712,7 +13942,9 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
     const dModal = modal;
     /** Stack v0.5.5: on phones the quota table becomes per-account cards. */
     const isMobileDash = isMobilePlatform(state.platform);
-    const enabledProvs = state.providers.filter((p) => p.enabled);
+    const enabledProvs = state.providers.filter(
+      (p) => p.enabled && normalizeCategory(p.category) === "agent"
+    );
     const enabledSet = new Set(enabledProvs.map((p) => p.id));
     const provMap = new Map(enabledProvs.map((p) => [p.id, p]));
     const allAccs = state.accounts.filter((a) => enabledSet.has(a.providerId));
@@ -14110,14 +14342,17 @@ function renderAccountRowHtml(
   const switching = isSameKey(switchingKey, acc);
   const active = !switching && isSameKey(state.activeAccount, acc);
   const avatarText = computeAvatarText(acc);
-  const isLoggedOut = acc.authState === "logged_out";
-  const pageError = isLoggedOut ? null : findAccountPageError(state, acc);
+  // Stack v0.5.73: non-agent rows show a plain web-session line —
+  // no logged-out/quota/cookie probing artefacts.
+  const nonAgent = isNonAgentAccount(state, acc);
+  const isLoggedOut = !nonAgent && acc.authState === "logged_out";
+  const pageError = nonAgent || isLoggedOut ? null : findAccountPageError(state, acc);
   const hasPageError = Boolean(pageError);
-  const hasDetail = !isLoggedOut && !hasPageError && Boolean(acc.quotaDetail);
-  const cookieInfo = isLoggedOut || hasPageError ? null : formatCookieExpiry(acc);
+  const hasDetail = !nonAgent && !isLoggedOut && !hasPageError && Boolean(acc.quotaDetail);
+  const cookieInfo = nonAgent || isLoggedOut || hasPageError ? null : formatCookieExpiry(acc);
 
   const quotaState =
-    isLoggedOut || hasPageError
+    nonAgent || isLoggedOut || hasPageError
       ? { status: "normal" as QuotaStatus, label: "", extraDepleted: false }
       : resolveQuotaState(acc);
   const {
@@ -14169,7 +14404,9 @@ function renderAccountRowHtml(
           : "";
 
   let compactSubHtml = "";
-  if (switching && !hasDetail && !hasPageError) {
+  if (nonAgent && !switching) {
+    compactSubHtml = `<div class="account-sub"><span class="quota-label-text">${escapeHtml(webSessionPreview(state, acc))}</span></div>`;
+  } else if (switching && !hasDetail && !hasPageError) {
     compactSubHtml = `<div class="account-sub loading-text"><span class="quota-label-text">${tHtml("正在加载…")}</span></div>`;
   } else if (isLoggedOut) {
     const loginHint = active
@@ -14228,6 +14465,7 @@ function renderAccountRowHtml(
     : `<div class="${avatarClass}">${escapeHtml(avatarText)}</div>`;
 
   const showManualAliasHint =
+    !nonAgent &&
     !isLoggedOut &&
     !hasPageError &&
     acc.authState === "authenticated" &&
@@ -14277,7 +14515,7 @@ function renderAccountRowHtml(
           <button class="action-icon-btn danger" data-provider-id="${escapeHtml(acc.providerId)}" data-remove-uuid="${escapeHtml(acc.uuid)}" title="${tHtml("从本机移除")}" type="button">${ICON_TRASH}</button>
         </div>
       </div>
-      ${!isLoggedOut && !hasPageError && acc.quotaDetail ? renderQuotaDetailPanel(acc.quotaDetail, alertStatus, extraDepleted) : ""}
+      ${!nonAgent && !isLoggedOut && !hasPageError && acc.quotaDetail ? renderQuotaDetailPanel(acc.quotaDetail, alertStatus, extraDepleted) : ""}
       ${hasDetail && cookieInfo ? `<div class="cookie-expiry-line ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.shortText)}</span></div>` : ""}
     </div>
   `;
@@ -14305,7 +14543,9 @@ function renderConflictsHtml(state: ManagerSnapshot): string {
 
 function renderMobileQuickMenu(state: ManagerSnapshot): string {
   if (!mobileQuickMenuOpen) return "";
-  const enabledProviders = state.providers.filter((p) => p.enabled);
+  const enabledProviders = state.providers.filter(
+    (p) => p.enabled && normalizeCategory(p.category) === "agent"
+  );
   return `
     <div id="mobile-quick-backdrop" class="mobile-quick-backdrop${surfaceMotionClass("quick-menu")}"></div>
     <div class="mobile-quick-menu${surfaceMotionClass("quick-menu")}" role="menu">
@@ -14317,6 +14557,7 @@ function renderMobileQuickMenu(state: ManagerSnapshot): string {
         )
         .join("")}
       <button class="mobile-quick-item" data-quick-action="wizard" type="button">${ICON_USER_PLUS}<span>${tHtml("添加账号")}</span></button>
+      <button class="mobile-quick-item" data-quick-action="custom-provider" type="button">${ICON_PLUS}<span>${tHtml("添加站点")}</span></button>
       <button class="mobile-quick-item" data-quick-action="external" type="button">${ICON_USER_PLUS}<span>${tHtml("API / CLI 成员")}</span></button>
       <button class="mobile-quick-item" data-quick-action="sync" type="button">${ICON_SYNC}<span>${tHtml("多端加密同步")}</span></button>
     </div>
@@ -14329,7 +14570,10 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
   // the silent cold-start check found dead. Tapping opens the account
   // (same jump as member avatars); × dismisses it for this session.
   const verifyAccounts = state.accounts.filter(
-    (a) => a.authState === "logged_out" && !dismissedVerifyBannerUuids.has(a.uuid)
+    (a) =>
+      a.authState === "logged_out" &&
+      !isNonAgentAccount(state, a) &&
+      !dismissedVerifyBannerUuids.has(a.uuid)
   );
   const verifyBannerHtml =
     verifyAccounts.length === 0
@@ -14440,7 +14684,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
   }
 
   for (const acc of state.accounts) {
-    if (effectiveFilter !== "all" && effectiveFilter !== acc.providerId) continue;
+    if (!matchesAccountChatFilter(state, acc, effectiveFilter)) continue;
     const prov = providerMap.get(acc.providerId);
     if (!prov || !prov.enabled) continue;
     if (
@@ -14448,7 +14692,8 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       !acc.alias.toLowerCase().includes(q) &&
       !prov.name.toLowerCase().includes(q) &&
       !prov.shortName.toLowerCase().includes(q) &&
-      !(acc.quotaText ?? "").toLowerCase().includes(q)
+      (isNonAgentAccount(state, acc) ||
+        !(acc.quotaText ?? "").toLowerCase().includes(q))
     ) {
       continue;
     }
@@ -14461,7 +14706,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     const quotaState = resolveQuotaState(acc);
     const pageError = findAccountPageError(state, acc);
     const isAlertSub = presence.state === "offline" || presence.state === "limited";
-    const sidebarQuota = buildSidebarQuotaSummary(acc, presence, quotaState);
+    const sidebarQuota = buildSidebarQuotaSummary(acc, presence, quotaState, state);
     let preview = lightweight ? t("⚡ 轻量原生对话") : t("网页隔离会话");
     if (presence.state === "offline") {
       preview = pageError || t("登录态失效，请重登");
@@ -14481,6 +14726,9 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       preview = acc.quotaText;
     } else if (sidebarQuota) {
       preview = lightweight ? t("点击开始对话") : t("点击打开会话");
+    }
+    if (isNonAgentAccount(state, acc)) {
+      preview = webSessionPreview(state, acc);
     }
 
     const timeText = lastMsg ? formatShortTime(lastMsg.createdAtMs) : "";
@@ -14600,7 +14848,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
         24,
         // Stack v0.5.70 (arsip): same archive-mode gate as desktop.
         (h) =>
-          matchesChatFilterForHit(h, effectiveFilter) &&
+          matchesChatFilterForHit(state, h, effectiveFilter) &&
           archivedChatIds.has(h.chatRowId) === showArchived
       )
     : [];
@@ -14636,12 +14884,14 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       ? effectiveFilter !== "all"
         ? (() => {
             const filterProv = providerMap.get(effectiveFilter);
+            const filterCat = categoryFilterOf(effectiveFilter);
             return `
         <div class="empty-list">
           <div class="empty-icon-circle">${ICON_GROUP}</div>
-          <div>${tHtml("当前分类下暂无匹配会话")}</div>
+          <div>${filterCat ? escapeHtml(t("暂无{0}账号", categoryLabel(filterCat))) : tHtml("当前分类下暂无匹配会话")}</div>
           <div>${q ? t("尝试切换为全部或更换关键词") : t("点击下方按钮切回全部会话")}</div>
           <div class="im-empty-actions">
+            ${filterCat ? `<button class="btn primary" data-open-custom-provider-cat="${filterCat}" type="button">${escapeHtml(t("添加{0}站点", categoryLabel(filterCat)))}</button>` : ""}
             ${filterProv && filterProv.enabled ? `<button class="btn primary" data-quick-add-provider="${escapeHtml(filterProv.id)}" type="button">${tHtml("新增 {0} 账号", escapeHtml(t(filterProv.shortName)))}</button>` : ""}
             <button class="btn ${filterProv && filterProv.enabled ? "" : "primary"}" data-chat-filter="all" type="button">${tHtml("查看全部会话")}</button>
           </div>
@@ -14765,30 +15015,42 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
     </div>
   `;
 
-  const providerSectionsHtml = enabledProviders
-    .map((p, pIdx) => {
+  const providerSections = enabledProviders
+    .map((p) => {
+      const cat = normalizeCategory(p.category);
+      const catProviders = enabledProviders.filter(
+        (x) => normalizeCategory(x.category) === cat
+      );
+      const pIdx = catProviders.findIndex((x) => x.id === p.id);
       const groupKey = `provider:${p.id}`;
       const allProviderAccs = state.accounts.filter((a) => a.providerId === p.id);
       const filteredAccs = query
         ? allProviderAccs.filter(
             (a) =>
               a.alias.toLowerCase().includes(query) ||
-              (a.quotaText ?? "").toLowerCase().includes(query)
+              (cat === "agent" && (a.quotaText ?? "").toLowerCase().includes(query))
           )
         : allProviderAccs;
-      if (query && filteredAccs.length === 0) return "";
+      if (query && filteredAccs.length === 0) return { cat, count: 0, html: "" };
       const collapsed = !forceExpand && mobileCollapsedGroups.has(groupKey);
       const authedCount = allProviderAccs.filter((a) => a.authState === "authenticated").length;
       const countText =
-        allProviderAccs.length > 0 ? `${authedCount}/${allProviderAccs.length}` : "0";
-      return `
+        cat !== "agent"
+          ? `${allProviderAccs.length}`
+          : allProviderAccs.length > 0
+            ? `${authedCount}/${allProviderAccs.length}`
+            : "0";
+      return {
+        cat,
+        count: filteredAccs.length,
+        html: `
         <div class="qq-section">
           <div class="qq-section-head" data-toggle-qq-group="${escapeHtml(groupKey)}">
             <span class="qq-chevron ${collapsed ? "collapsed" : ""}">▾</span>
             <span class="qq-section-logo">${renderProviderLogo(p, "qq-logo-img")}</span>
             <span class="qq-section-title">${escapeHtml(p.name)}</span>
             <span class="qq-section-count">${countText}</span>
-            ${reorderButtonsHtml("provider", p.id, pIdx, enabledProviders.length, Boolean(query))}
+            ${reorderButtonsHtml("provider", p.id, pIdx, catProviders.length, Boolean(query))}
             ${p.isCustom ? `<button class="qq-head-add-btn" data-delete-custom-provider="${escapeHtml(p.id)}" type="button" title="${tHtml("删除自定义站点")}">${ICON_TRASH}</button>` : ""}
             <button class="qq-head-add-btn" data-quick-add-provider="${escapeHtml(p.id)}" type="button" title="${tHtml("新增 {0} 账号", escapeHtml(t(p.shortName)))}" aria-label="${tHtml("新增账号")}">${ICON_PLUS}</button>
           </div>
@@ -14817,9 +15079,9 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                 </div>`
           }
         </div>
-      `;
-    })
-    .join("");
+      `,
+      };
+    });
 
   const extAgents = state.externalAgents ?? [];
   const filteredExts = query
@@ -14871,6 +15133,26 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
         </div>
       `;
 
+  const categoryBlockHtml = (cat: ProviderCategory, extraHtml: string): string => {
+    const secs = providerSections.filter((x) => x.cat === cat && x.html);
+    if (secs.length === 0 && !extraHtml) return "";
+    const collapsed = !forceExpand && mobileCollapsedGroups.has(`cat:${cat}`);
+    const count = secs.reduce((n, x) => n + x.count, 0);
+    return `
+      <div class="qq-category-head" data-toggle-qq-group="cat:${cat}">
+        <span class="qq-chevron ${collapsed ? "collapsed" : ""}">▾</span>
+        <span class="qq-category-title">${escapeHtml(categoryLabel(cat))}</span>
+        <span class="qq-section-count">${count}</span>
+      </div>
+      ${collapsed ? "" : secs.map((x) => x.html).join("") + extraHtml}
+    `;
+  };
+  const contactsBodyHtml =
+    categoryBlockHtml("agent", groupsHtml + extSectionHtml) +
+    categoryBlockHtml("social", "") +
+    categoryBlockHtml("mail", "") +
+    categoryBlockHtml("other", "");
+
   return `
     <div class="mobile-im-header wx-mob-header">
       <div class="mobile-im-title">${tHtml("联系人")}</div>
@@ -14888,9 +15170,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
     ${conflictsHtml}
     <div class="mobile-im-scroll">
       <div class="qq-group-list">
-        ${groupsHtml}
-        ${providerSectionsHtml}
-        ${extSectionHtml}
+        ${contactsBodyHtml}
       </div>
     </div>
   `;
@@ -14947,7 +15227,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-icon">${ICON_PLUS}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("自定义隔离网页站点")}</span>
-              <span class="me-cell-sub">${tHtml("手动添加任意 AI 网站（需 HTTPS）")}</span>
+              <span class="me-cell-sub">${tHtml("手动添加任意网站（需 HTTPS）")}</span>
             </span>
             <span class="me-cell-val">${(state.customProviders ?? []).length}</span>
             <span class="me-cell-arrow">›</span>
@@ -18108,6 +18388,9 @@ function localizeGroupError(err: string): string {
   if (e === "__STACK_ERR_DEEPSEEK_WAF__") {
     return t("__STACK_ERR_DEEPSEEK_WAF__");
   }
+  if (e === "__STACK_ERR_NON_AGENT_MEMBER__") {
+    return t("该成员的站点已改为非智能体类别，已停用。");
+  }
   if (e === "__STACK_ERR_DEEPSEEK_WEB_DISABLED__") {
     return t("DeepSeek 网页版群聊已停用：自动访问有封号风险，请改用 API DeepSeek 成员。");
   }
@@ -18477,6 +18760,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       loggedOut: meta.loggedOut,
       warm: meta.warm,
       isDeepSeekWeb: meta.isDeepSeekWeb,
+      isNonAgent: meta.isNonAgent,
       isNeedsAuth,
       isBusy,
       hasBinding,
@@ -19051,16 +19335,16 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                         return `
                           <div class="group-settings-member-row">
                           <button
-                            class="group-settings-member-main ${m.isDeepSeekWeb ? "ds-disabled" : m.isNeedsAuth ? "warn" : m.isBusy ? "busy" : m.loggedOut ? "offline" : m.warm ? "warm" : ""}"
+                            class="group-settings-member-main ${m.isDeepSeekWeb || m.isNonAgent ? "ds-disabled" : m.isNeedsAuth ? "warn" : m.isBusy ? "busy" : m.loggedOut ? "offline" : m.warm ? "warm" : ""}"
                             ${chipAttrs}
-                            title="${m.isDeepSeekWeb ? escapeHtml(t("DeepSeek 网页版群聊已停用：自动访问有封号风险，请改用 API DeepSeek 成员。")) : chipTitle}"
+                            title="${m.isNonAgent ? escapeHtml(t("该成员的站点已改为非智能体类别，已停用。")) : m.isDeepSeekWeb ? escapeHtml(t("DeepSeek 网页版群聊已停用：自动访问有封号风险，请改用 API DeepSeek 成员。")) : chipTitle}"
                             type="button"
                           >
                             ${renderMemberAvatarNode(state, m.acc, m.alias, "group-chip-avatar", m.ext?.kind, m.ext?.avatar)}
                             <span class="group-settings-member-name" title="${escapeHtml(m.alias)}">${escapeHtml(m.alias)}</span>
                             ${m.isMuted ? `<span class="group-chip-mute" title="${tHtml("已静音该成员")}">${ICON_MUTE}</span>` : ""}
                             ${m.isLeader ? `<span class="group-chip-crown" title="${tHtml("Leader")}">${ICON_CROWN}</span>` : ""}
-                            ${m.isDeepSeekWeb ? `<span class="group-chip-provider ds-disabled-tag">${tHtml("已停用")}</span>` : ""}
+                            ${m.isDeepSeekWeb || m.isNonAgent ? `<span class="group-chip-provider ds-disabled-tag">${tHtml("已停用")}</span>` : ""}
                           </button>
                           <button class="wx-drawer-grid-mute-btn wx-mob-chip-mute-btn ${m.isMuted ? "muted" : ""}" data-mute-member-provider="${escapeHtml(m.key.providerId)}" data-mute-member-uuid="${escapeHtml(m.key.uuid)}" data-mute-member-muted="${m.isMuted ? "1" : "0"}" title="${escapeHtml(m.isMuted ? t("取消静音该成员") : t("静音该成员"))}" type="button">${ICON_MUTE}</button>
                           <button class="wx-drawer-grid-leader-btn wx-mob-chip-leader-btn ${m.isLeader ? "active" : ""}" data-set-leader-btn="1" data-leader-group-id="${escapeHtml(activeGroup.id)}" data-leader-provider="${escapeHtml(m.key.providerId)}" data-leader-uuid="${escapeHtml(m.key.uuid)}" data-leader-active="${m.isLeader ? "1" : "0"}" title="${escapeHtml(m.isLeader ? t("取消 leader") : t("设为 leader"))}" type="button">${ICON_CROWN}</button>
@@ -19643,6 +19927,7 @@ function render(): void {
   const focusedInput = document.activeElement;
   const preservedInputIds = new Set([
     "modal-alias-input",
+    "modal-endpoint-input",
     "modal-proxy-input",
     "modal-timezone-input",
     "modal-shortcut-input",
@@ -19941,6 +20226,7 @@ root.querySelectorAll<HTMLButtonElement>("[data-toggle-group-member]").forEach((
       modal.selectedMembers.splice(idx, 1);
       nowChecked = false;
     } else {
+      if (isNonAgentProvider(state, pid)) return;
       if (modal.selectedMembers.length >= 30) {
         modal.error = t("单个群聊最多支持 30 个成员");
         rerenderPreservingScroll();
@@ -20100,6 +20386,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       proxyPoolNodeIdDraft: "",
       timezoneDraft: "",
       cookieDraft: "",
+      endpointDraft: "",
+      endpointVisible: false,
     });
   };
 
@@ -20386,6 +20674,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       mobileQuickMenuOpen = false;
       if (action === "create-group") {
         await openCreateGroupModal(state);
+      } else if (action === "custom-provider") {
+        await setModal({
+          kind: "custom-provider",
+          categoryDraft: "agent",
+          nameDraft: "",
+          shortNameDraft: "",
+          entryUrlDraft: "",
+          allowedHostsDraft: "",
+        });
       } else if (action === "wizard") {
         await setModal({
           kind: "wizard",
@@ -20569,6 +20866,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       } else if (action === "custom-provider") {
         await setModal({
           kind: "custom-provider",
+          categoryDraft: "agent",
           nameDraft: "",
           shortNameDraft: "",
           entryUrlDraft: "",
@@ -25646,7 +25944,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   const openAddModal = async () => {
-    await setModal({ kind: "add", providerId: provider.id, draft: "", proxyDraft: "", proxyViaRelayDraft: false, proxyPoolIdDraft: "", proxyPoolNodeIdDraft: "", timezoneDraft: "", cookieDraft: "" });
+    await setModal({ kind: "add", providerId: provider.id, draft: "", proxyDraft: "", proxyViaRelayDraft: false, proxyPoolIdDraft: "", proxyPoolNodeIdDraft: "", timezoneDraft: "", cookieDraft: "", endpointDraft: "", endpointVisible: false });
   };
   document.querySelector("#add-account-btn")?.addEventListener("click", openAddModal);
   document.querySelector("#stage-add-btn")?.addEventListener("click", openAddModal);
@@ -26989,6 +27287,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (modal.kind !== "wizard") return;
     modal.aliasDraft = (ev.currentTarget as HTMLInputElement).value;
   });
+  document.querySelector<HTMLInputElement>("#wizard-endpoint")?.addEventListener("input", (ev) => {
+    if (modal.kind !== "wizard") return;
+    modal.endpointDraft = (ev.currentTarget as HTMLInputElement).value;
+  });
+  document.querySelector("#wizard-endpoint-toggle")?.addEventListener("click", () => {
+    if (modal.kind !== "wizard") return;
+    modal.endpointVisible = !modal.endpointVisible;
+    render();
+  });
   document.querySelector("#wizard-back-btn")?.addEventListener("click", () => {
     if (modal.kind !== "wizard" || modal.busy) return;
     const wiz = modal;
@@ -27081,6 +27388,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (choice.kind === "custom") {
       await setModal({
         kind: "custom-provider",
+        categoryDraft: "agent",
         nameDraft: "",
         shortNameDraft: "",
         entryUrlDraft: "",
@@ -27098,6 +27406,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         alias: modal.aliasDraft.trim(),
         proxyUrl: "",
         timezone: "",
+        endpointUrl: categoryAllowsEndpoint(providerCategoryOf(state, choice.id))
+          ? (modal.endpointDraft ?? "").trim() || undefined
+          : undefined,
       });
       syncViewModeFromSnapshot(snap);
       const added = snap.accounts.find((a) => a.providerId === choice.id && !before.has(a.uuid));
@@ -27213,6 +27524,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           proxyPoolNodeIdDraft: acc.proxyPoolNodeId ?? "",
           timezoneDraft: acc.timezone ?? "",
           cookieDraft: "",
+          endpointDraft: acc.endpointUrl ?? "",
+          endpointVisible: false,
           lightweightChat: Boolean(acc.lightweightChat),
         });
       }
@@ -27306,8 +27619,22 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!pid || (dir !== "up" && dir !== "down")) return;
       const ordered = state.providers.filter((p) => p.enabled).map((p) => p.id);
       const idx = ordered.indexOf(pid);
-      const targetIdx = dir === "up" ? idx - 1 : idx + 1;
-      if (idx === -1 || targetIdx < 0 || targetIdx >= ordered.length) return;
+      if (idx === -1) return;
+      // Stack v0.5.73: reorder swaps with the nearest provider of
+      // the same category, so the move is always visible.
+      const cat = providerCategoryOf(state, pid);
+      let targetIdx = -1;
+      for (
+        let i = dir === "up" ? idx - 1 : idx + 1;
+        i >= 0 && i < ordered.length;
+        i += dir === "up" ? -1 : 1
+      ) {
+        if (providerCategoryOf(state, ordered[i]) === cat) {
+          targetIdx = i;
+          break;
+        }
+      }
+      if (targetIdx === -1) return;
       [ordered[idx], ordered[targetIdx]] = [ordered[targetIdx], ordered[idx]];
       const flipBefore = captureReorderFlip("data-move-provider-id");
       await callCommand("reorder_providers", { orderedIds: ordered });
@@ -27746,6 +28073,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         document.querySelector("#modal-error-box")?.remove();
       }
     }
+  });
+
+  document.querySelector("#modal-endpoint-toggle")?.addEventListener("click", () => {
+    if (modal.kind !== "add" && modal.kind !== "rename") return;
+    modal.endpointVisible = !modal.endpointVisible;
+    render();
   });
 
   document.querySelector("#modal-import-cookie-btn")?.addEventListener("click", async () => {
@@ -28500,12 +28833,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document
     .querySelectorAll<HTMLInputElement>(
-      "#modal-alias-input, #modal-proxy-input, #modal-timezone-input, #modal-shortcut-input, #modal-group-name-input"
+      "#modal-alias-input, #modal-endpoint-input, #modal-proxy-input, #modal-timezone-input, #modal-shortcut-input, #modal-group-name-input"
     )
     .forEach((input) => {
       input.addEventListener("input", () => {
         if (modal.kind === "add" || modal.kind === "rename") {
-          if (input.id === "modal-proxy-input") {
+          if (input.id === "modal-endpoint-input") {
+            modal.endpointDraft = input.value;
+          } else if (input.id === "modal-proxy-input") {
             modal.proxyDraft = input.value;
             modal.proxyTestResult = null;
             document.querySelector("#proxy-test-result")?.remove();
@@ -28703,6 +29038,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const proxyUrl =
         supportsProxy && !proxyPoolId ? currentModal.proxyDraft.trim() : undefined;
       const timezone = currentModal.timezoneDraft.trim();
+      const endpointCategory = providerCategoryOf(
+        state,
+        currentModal.kind === "add"
+          ? currentModal.providerId
+          : currentModal.account.providerId
+      );
+      const endpointUrl = categoryAllowsEndpoint(endpointCategory)
+        ? (currentModal.endpointDraft ?? "").trim()
+        : undefined;
       currentModal.error = undefined;
       currentModal.saving = true;
       render();
@@ -28717,6 +29061,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             proxyUrl: proxyUrl ?? "",
             timezone,
             rawCookies: rawCookies || undefined,
+            endpointUrl: endpointUrl || undefined,
             proxyPoolId: proxyPoolId || undefined,
             proxyPoolNodeId: proxyPoolNodeId || undefined,
             proxyViaRelay,
@@ -28727,6 +29072,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             alias,
             proxyUrl: proxyUrl ?? "",
             timezone,
+            endpointUrl,
             proxyPoolId: supportsProxy ? proxyPoolId ?? "" : undefined,
             proxyPoolNodeId: supportsProxy ? proxyPoolNodeId ?? "" : undefined,
             proxyViaRelay,
@@ -28979,10 +29325,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   };
 
-  const openCustomProviderModal = async () => {
+  const openCustomProviderModal = async (cat: ProviderCategory = "agent") => {
     if (modal.kind !== "none") return;
     await setModal({
       kind: "custom-provider",
+      categoryDraft: cat,
       nameDraft: "",
       shortNameDraft: "",
       entryUrlDraft: "",
@@ -29018,6 +29365,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector("#open-custom-provider-btn")?.addEventListener("click", () => {
     void openCustomProviderModal();
   });
+  document.querySelectorAll<HTMLElement>("[data-open-custom-provider-cat]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      void openCustomProviderModal(normalizeCategory(btn.dataset.openCustomProviderCat));
+    });
+  });
   document.querySelector("#open-prompt-templates-btn")?.addEventListener("click", () => {
     void openPromptTemplatesModal();
   });
@@ -29028,6 +29380,36 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void openPromptTemplatesModal();
   });
 
+  document.querySelectorAll<HTMLElement>("[data-custom-site-cat]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "custom-provider" || modal.saving) return;
+      modal.categoryDraft = normalizeCategory(btn.dataset.customSiteCat);
+      render();
+    });
+  });
+  document.querySelectorAll<HTMLSelectElement>("[data-custom-provider-cat]").forEach((sel) => {
+    sel.addEventListener("change", async () => {
+      const providerId = sel.dataset.customProviderCat;
+      if (!providerId || modal.kind !== "custom-provider" || modal.saving) return;
+      modal.saving = true;
+      modal.error = undefined;
+      render();
+      try {
+        snapshot = await invoke<ManagerSnapshot>("update_custom_provider_category", {
+          providerId,
+          category: normalizeCategory(sel.value),
+        });
+        syncViewModeFromSnapshot(snapshot);
+      } catch (err) {
+        if (modal.kind === "custom-provider") modal.error = String(err);
+      } finally {
+        if (modal.kind === "custom-provider") {
+          modal.saving = false;
+          render();
+        }
+      }
+    });
+  });
   document.querySelectorAll<HTMLElement>("[data-delete-custom-provider]").forEach((btn) => {
     btn.addEventListener("click", async (ev) => {
       ev.stopPropagation();
@@ -29089,6 +29471,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         shortName: cur.shortNameDraft.trim(),
         entryUrl: cur.entryUrlDraft.trim(),
         allowedHosts: hosts,
+        category: normalizeCategory(cur.categoryDraft),
       });
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
@@ -29096,6 +29479,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         cur.shortNameDraft = "";
         cur.entryUrlDraft = "";
         cur.allowedHostsDraft = "";
+        cur.categoryDraft = "agent";
         cur.riskAck = false;
       }
     } catch (err) {
