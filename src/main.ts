@@ -1001,11 +1001,11 @@ function armAsyncRenderTimer(delayMs = 150): void {
   }, delayMs);
 }
 
-function flushAsyncRender(): void {
-  if (!asyncRenderPending && asyncRenderQueue.length === 0) return;
+function flushAsyncRender(): boolean {
+  if (!asyncRenderPending && asyncRenderQueue.length === 0) return false;
   if (isAnyInputComposing()) {
     armAsyncRenderTimer();
-    return;
+    return false;
   }
   const actions = asyncRenderQueue.splice(0, asyncRenderQueue.length);
   const needPlainRender = asyncRenderPending;
@@ -1028,10 +1028,12 @@ function flushAsyncRender(): void {
       asyncRenderPending = true;
       logSheetGateDefer("async-flush");
       armAsyncRenderTimer(250);
-      return;
+      return actions.length > 0;
     }
     rerenderPreservingScroll();
+    return true;
   }
+  return actions.length > 0;
 }
 
 function flushAsyncRenderOnCompositionEnd(): void {
@@ -2762,6 +2764,28 @@ function logSheetGateDefer(where: string): void {
     `[sheet-gate] defer non-critical render where=${where} sheet=${groupActionSheet ? "group" : "direct"}`
   );
 }
+/** Stack v0.5.76 tahap 1: deferred paints flush IMMEDIATELY when a
+ * long-press sheet closes, instead of landing on the next 250 ms
+ * gate poll as a blink right after the exit animation. The async
+ * queue flushes through flushAsyncRender (composition still wins);
+ * the bootstrap deferred-snapshot timer registers its half here
+ * (its state lives in the bootstrap closure). renderedAlready=true
+ * means the async flush just painted the latest snapshot, so the
+ * snapshot half only cancels its pending timer instead of painting
+ * the same state twice. */
+let flushDeferredSnapshotPaintHook: ((renderedAlready: boolean) => void) | null =
+  null;
+let sheetCloseFlushInFlight = false;
+function flushDeferredPaintsOnSheetClose(): void {
+  if (actionSheetOpen() || sheetCloseFlushInFlight) return;
+  sheetCloseFlushInFlight = true;
+  try {
+    const rendered = flushAsyncRender();
+    flushDeferredSnapshotPaintHook?.(rendered);
+  } finally {
+    sheetCloseFlushInFlight = false;
+  }
+}
 /** Stack v0.5.45 (B6-long-press): direct text-select mode, separate
  * from the group textSelectMode{groupId} for the same reason. */
 let directTextSelectMode: {
@@ -2921,6 +2945,7 @@ function closeDirectActionSheet(): void {
   directMenuFallbackPoint = null;
   directMenuFinalPlacement = null;
   directSpotlightAppliedGeom = null;
+  flushDeferredPaintsOnSheetClose();
 }
 
 function dismissDirectActionSheetAnimated(): void {
@@ -3080,6 +3105,7 @@ function closeGroupActionSheet(): void {
   heldSpotlightLoggedGeom = null;
   heldMenuFinalPlacement = null;
   heldSpotlightAppliedGeom = null;
+  flushDeferredPaintsOnSheetClose();
 }
 
 /** Stack v0.5.38: dismiss with the exit animation (tap-outside /
@@ -4819,6 +4845,89 @@ function animWindowActive(startedAt: number): boolean {
   return animPhaseDelayMs(startedAt, Date.now()) !== null;
 }
 
+/** Stack v0.5.76 tahap 1: animation zero AFTER the new DOM exists.
+ * Entrance/exit timestamps used to be stamped before render()
+ * built the HTML (sheet open, nav tap, syncSurfaceMotion at the
+ * top of render, bubble first-seen mid-build), so building a
+ * 120-message list ate the first phase of the animation and the
+ * surface appeared mid-flight / popped to final. Setters now mark
+ * the animation pending-zero; render() rebases every pending
+ * timestamp to its own tail (innerHTML installed, nothing painted
+ * yet — render is synchronous), so the first painted frame is
+ * phase zero and applyAnimationPhaseDelays stamps ~0. A rebuild
+ * INSIDE the window does not re-mark, so it still resumes at phase
+ * via the negative delay. Pure rebase decision, Node-tested: only
+ * a timestamp still inside its window moves (a stale pending mark
+ * whose class already expired must not resurrect the animation). */
+function animZeroRebaseMs(
+  startedAt: number | undefined,
+  nowMs: number
+): number | null {
+  if (!startedAt) return null;
+  const elapsed = nowMs - startedAt;
+  if (elapsed < 0 || elapsed >= ANIM_PHASE_WINDOW_MS) return null;
+  return nowMs;
+}
+const pendingAnimZeroKeys = new Set<string>();
+function markAnimZeroPending(key: string): void {
+  pendingAnimZeroKeys.add(key);
+}
+/** >0 while render() is on the stack (nested renders included) —
+ * composer menus restored during bindEvents mark pending-zero,
+ * menus shown from an input handler (already painted) do not. */
+let renderInFlight = 0;
+function rebasePendingAnimZeros(): void {
+  if (pendingAnimZeroKeys.size === 0) return;
+  const now = Date.now();
+  const rebase = (
+    startedAt: number | undefined,
+    apply: (next: number) => void
+  ) => {
+    const next = animZeroRebaseMs(startedAt, now);
+    if (next !== null) apply(next);
+  };
+  for (const key of pendingAnimZeroKeys) {
+    if (key === "held-sheet") {
+      rebase(heldMenuAnimStartedAt, (v) => (heldMenuAnimStartedAt = v));
+    } else if (key === "direct-sheet") {
+      rebase(directMenuAnimStartedAt, (v) => (directMenuAnimStartedAt = v));
+    } else if (key === "chat-row") {
+      rebase(chatRowMenuAnimStartedAt, (v) => (chatRowMenuAnimStartedAt = v));
+    } else if (key === "chat-select") {
+      rebase(chatSelectAnimStartedAt, (v) => (chatSelectAnimStartedAt = v));
+    } else if (key === "chat-checked") {
+      rebase(lastCheckedChatAt, (v) => (lastCheckedChatAt = v));
+    } else if (key === "nav-pill") {
+      if (navPillAnim) {
+        rebase(navPillAnim.startedAt, (v) => {
+          if (navPillAnim) navPillAnim.startedAt = v;
+        });
+      }
+    } else if (key === "detail-drawer") {
+      rebase(detailDrawerAnimStartedAt, (v) => (detailDrawerAnimStartedAt = v));
+    } else if (key === "cue-drawer") {
+      rebase(cueDrawerAnimStartedAt, (v) => (cueDrawerAnimStartedAt = v));
+    } else if (key.startsWith("surface:")) {
+      const k = key.slice("surface:".length);
+      rebase(surfaceAnimStartedAt.get(k), (v) => surfaceAnimStartedAt.set(k, v));
+    } else if (key.startsWith("close:")) {
+      const k = key.slice("close:".length);
+      rebase(surfaceCloseStartedAt.get(k), (v) =>
+        surfaceCloseStartedAt.set(k, v)
+      );
+    } else if (key.startsWith("bubble:")) {
+      const k = key.slice("bubble:".length);
+      rebase(newBubbleAnimStartedAt.get(k), (v) =>
+        newBubbleAnimStartedAt.set(k, v)
+      );
+    } else if (key.startsWith("composer:")) {
+      const st = composerMenuOpenState.get(key.slice("composer:".length));
+      if (st) rebase(st.animStartedAt, (v) => (st.animStartedAt = v));
+    }
+  }
+  pendingAnimZeroKeys.clear();
+}
+
 /** Stamp phase delays on every animated node the last wholesale
  * render rebuilt. Runs synchronously at the end of render(), before
  * paint, so the delay applies from the node's first frame. */
@@ -4845,12 +4954,19 @@ function applyAnimationPhaseDelays(): void {
   stamp(".mobile-quick-menu.is-closing", closing("quick-menu"));
   stamp(".direct-header-menu.animate-in", open("direct-menu"));
   stamp(".direct-header-menu.is-closing", closing("direct-menu"));
+  // Stack v0.5.76 tahap 1: the direct header scrim stamps with the
+  // DIRECT menu phase — it used to fall under the group-menu scrim
+  // selector below (shared .header-menu-scrim class) and restart
+  // its fade on every rebuild in the exit window. Both scrims are
+  // addressed by id now so neither can take the other's phase.
+  stamp("#direct-header-menu-scrim.animate-in", open("direct-menu"));
+  stamp("#direct-header-menu-scrim.is-closing", closing("direct-menu"));
   stamp(
-    ".header-menu-scrim.animate-in, .wx-mob-header-menu.animate-in",
+    "#group-header-menu-scrim.animate-in, .wx-mob-header-menu.animate-in",
     open("group-menu")
   );
   stamp(
-    ".header-menu-scrim.is-closing, .wx-mob-header-menu.is-closing",
+    "#group-header-menu-scrim.is-closing, .wx-mob-header-menu.is-closing",
     closing("group-menu")
   );
   stamp(
@@ -4883,8 +4999,11 @@ function applyAnimationPhaseDelays(): void {
     ".group-action-sheet-overlay.animate-in, .group-action-menu.animate-in",
     heldMenuAnimStartedAt
   );
+  // Stack v0.5.76 tahap 1: the spotlight clone's held-out exit
+  // stamps too — unstamped, a rebuild in the exit window restarted
+  // the clone at full opacity while menu/scrim were mid-fade.
   stamp(
-    ".group-action-sheet-overlay.group-action-sheet-closing, .group-action-menu.group-action-sheet-closing",
+    ".group-action-sheet-overlay.group-action-sheet-closing, .group-action-menu.group-action-sheet-closing, .group-action-sheet-overlay.group-action-sheet-closing .group-action-sheet-spotlight",
     closing("group-sheet")
   );
   stamp(
@@ -4892,7 +5011,7 @@ function applyAnimationPhaseDelays(): void {
     directMenuAnimStartedAt
   );
   stamp(
-    ".direct-action-sheet-overlay.direct-action-sheet-closing, .direct-action-menu.direct-action-sheet-closing",
+    ".direct-action-sheet-overlay.direct-action-sheet-closing, .direct-action-menu.direct-action-sheet-closing, .direct-action-sheet-overlay.direct-action-sheet-closing .direct-action-sheet-spotlight",
     closing("direct-sheet")
   );
   stamp(
@@ -5045,6 +5164,7 @@ function surfaceCloseDecision(isClosing: boolean): string {
 }
 
 function cancelSurfaceClose(key: SurfaceMotionKey): void {
+  pendingAnimZeroKeys.delete(`close:${key}`);
   const timer = surfaceCloseTimers.get(key);
   if (timer !== undefined) window.clearTimeout(timer);
   surfaceCloseTimers.delete(key);
@@ -5074,6 +5194,7 @@ function beginSurfaceClose(key: SurfaceMotionKey, applyClose: () => void): void 
   }
   surfaceClosingKeys.add(key);
   surfaceCloseStartedAt.set(key, Date.now());
+  markAnimZeroPending(`close:${key}`);
   surfaceClosingIdentity.set(key, surfacePrevIdentity.get(key) ?? "open");
   surfaceCloseApply.set(key, applyClose);
   render();
@@ -5129,6 +5250,7 @@ function showComposerMenu(el: HTMLElement): void {
   // it, and stamp the start on a genuinely fresh open.
   if (wasHidden && !st?.restore) {
     if (st) st.animStartedAt = Date.now();
+    if (st && renderInFlight > 0) markAnimZeroPending(`composer:${el.id}`);
     el.classList.add("animate-in");
     el.style.animationDelay = "";
   } else if (wasHidden && st?.animStartedAt) {
@@ -5163,6 +5285,9 @@ function syncSurfaceMotion(next: Record<string, string | null>): void {
     if (!surfaceClosingKeys.has(key)) {
       surfaceAnimateInKeys.add(key);
       surfaceAnimStartedAt.set(key, now);
+      // Tahap 1: zero is rebased at render()'s tail, after the
+      // HTML this surface rides in on has been built + installed.
+      markAnimZeroPending(`surface:${key}`);
     }
   }
   for (const key of Object.keys(next)) {
@@ -5262,6 +5387,7 @@ const newBubbleAnimStartedAt = new Map<string, number>();
 function bubbleAnimActive(msgId: string, firstSeenNew: boolean): boolean {
   if (firstSeenNew && !newBubbleAnimStartedAt.has(msgId)) {
     newBubbleAnimStartedAt.set(msgId, Date.now());
+    markAnimZeroPending(`bubble:${msgId}`);
     if (newBubbleAnimStartedAt.size > 300) {
       const now = Date.now();
       newBubbleAnimStartedAt.forEach((startedAt, id) => {
@@ -5293,6 +5419,7 @@ function streamInClass(msg: {
   if (pendingBubbleMsgIds.has(msg.id)) {
     pendingBubbleMsgIds.delete(msg.id);
     newBubbleAnimStartedAt.set(`stream:${msg.id}`, Date.now());
+    markAnimZeroPending(`bubble:stream:${msg.id}`);
     return " is-stream-in";
   }
   // Tahap 6: keep the class for the whole window so a rebuild
@@ -7028,8 +7155,10 @@ async function runChatRowAction(action: string): Promise<void> {
     selectedChatIds.clear();
     selectedChatIds.add(id);
     chatSelectAnimStartedAt = Date.now();
+    markAnimZeroPending("chat-select");
     lastCheckedChatId = id;
     lastCheckedChatAt = Date.now();
+    markAnimZeroPending("chat-checked");
     rerenderPreservingScroll();
   } else if (action === "delete") {
     if (id.startsWith("group:")) {
@@ -7088,6 +7217,7 @@ function bindChatRowMenuOnce(): void {
       cloneHtml: clone.outerHTML.replace(/\sid="[^"]*"/g, "").replace(/\sid='[^']*'/g, ""),
     };
     chatRowMenuAnimStartedAt = Date.now();
+    markAnimZeroPending("chat-row");
     chatRowMenuSuppressClickUntil = Date.now() + 700;
     if (navigator.vibrate) navigator.vibrate(10);
     rerenderPreservingScroll();
@@ -7140,6 +7270,7 @@ function bindChatRowMenuOnce(): void {
             selectedChatIds.add(rid);
             lastCheckedChatId = rid;
             lastCheckedChatAt = Date.now();
+            markAnimZeroPending("chat-checked");
           }
           rerenderPreservingScroll();
           return;
@@ -21756,6 +21887,7 @@ function tryUpdateStreamingBubblesInPlace(
 function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
+  renderInFlight += 1;
   // Stack v0.5.72 tahap 3 (item 1): wholesale duration for [perf].
   const perfRenderStartedAt = performance.now();
   // The rebuild below paints the latest snapshot content (chunk
@@ -21976,6 +22108,7 @@ function render(): void {
   const detailDrawerEl = document.querySelector(".wx-detail-drawer");
   if (detailDrawerEl && !detailDrawerWasOpen) {
     detailDrawerAnimStartedAt = Date.now();
+    markAnimZeroPending("detail-drawer");
   }
   if (detailDrawerEl && animWindowActive(detailDrawerAnimStartedAt)) {
     detailDrawerEl.classList.add("animate-in");
@@ -21983,6 +22116,7 @@ function render(): void {
   const cueDrawerEl = document.querySelector(".cue-direct-drawer");
   if (cueDrawerEl && !cueDrawerWasOpen) {
     cueDrawerAnimStartedAt = Date.now();
+    markAnimZeroPending("cue-drawer");
   }
   if (cueDrawerEl && animWindowActive(cueDrawerAnimStartedAt)) {
     cueDrawerEl.classList.add("animate-in");
@@ -22048,6 +22182,11 @@ function render(): void {
   // inside it resumes at phase via negative animation-delay
   // (applyAnimationPhaseDelays). syncSurfaceMotion prunes surface
   // flags after the window; the timestamp flags expire by window.
+  // Stack v0.5.76 tahap 1: pending animation zeros rebase HERE —
+  // innerHTML is installed and render is synchronous, so nothing
+  // has painted yet and the first frame is phase zero instead of
+  // however long building the HTML took.
+  rebasePendingAnimZeros();
   applyAnimationPhaseDelays();
   applyNavPillAnimation();
   if (
@@ -22073,6 +22212,7 @@ function render(): void {
     hideQuotaHoverPopover();
   }
   perfNoteRender(performance.now() - perfRenderStartedAt);
+  renderInFlight -= 1;
 }
 
 /** Stack v0.5.64: tap-outside / Escape closes the model dropdown
@@ -22438,6 +22578,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       to: mobileTabIndex(next),
       startedAt: Date.now(),
     };
+    markAnimZeroPending("nav-pill");
     // Stack v0.5.70 (arsip): leaving the list drops any multi-
     // select — invisible picks must not ride along into a bulk
     // action (delete included) on the next list.
@@ -23999,6 +24140,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       // + spotlight animate in here, and render() clears the flag so
       // later re-renders do not replay the animation.
       heldMenuAnimStartedAt = Date.now();
+      markAnimZeroPending("held-sheet");
       rerenderPreservingScroll();
       // Stack v0.5.37 (U4a): re-capture the rect from the node the
       // rebuild just created — the pre-render rect is only as good as
@@ -24205,6 +24347,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         );
       }
       directMenuAnimStartedAt = Date.now();
+      markAnimZeroPending("direct-sheet");
       logDiag(`[direct-sheet] open msgId=${msgId} t=${Date.now()}`);
       rerenderPreservingScroll();
       refreshDirectSpotlight();
@@ -32234,6 +32377,34 @@ async function bootstrap(): Promise<void> {
       lastFullRenderAt = Date.now();
       render();
     }, delay);
+  };
+  // Stack v0.5.76 tahap 1: sheet close flushes this deferred paint
+  // immediately (see flushDeferredPaintsOnSheetClose) instead of
+  // the 250 ms gate poll landing it as a post-exit blink. Other
+  // gates keep their say: composing / scroll / gesture / typing
+  // still defer through the normal timer. renderedAlready means
+  // the async flush just painted the latest snapshot — cancel the
+  // pending timer rather than paint the same state again.
+  flushDeferredSnapshotPaintHook = (renderedAlready: boolean) => {
+    if (pendingFullRenderTimer === null) return;
+    if (
+      isAnyInputComposing() ||
+      snapshotRenderDelayMs(Date.now(),
+        chatScrollActiveUntil,
+        gestureRenderHoldUntilMs, chatScrollDeferStartedAt
+      ) > 0 ||
+      typingWholesaleDelayMs(Date.now(), chatScrollDeferStartedAt) > 0
+    ) {
+      return;
+    }
+    window.clearTimeout(pendingFullRenderTimer);
+    pendingFullRenderTimer = null;
+    chatScrollDeferStartedAt = 0;
+    deferredSnapshotCritical = false;
+    if (!renderedAlready) {
+      lastFullRenderAt = Date.now();
+      render();
+    }
   };
 
   // Stack v0.5.66 (perf tahap 2): light streaming chunks. Rust no
