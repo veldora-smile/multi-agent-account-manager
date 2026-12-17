@@ -789,6 +789,10 @@ document.addEventListener(
   "compositionend",
   (ev) => {
     if (ev.target) composingElements.delete(ev.target);
+    // Stack v0.5.71 tahap 6: deferred async renders flush as soon as
+    // the last composition ends (0 ms defer so the final input event
+    // of the commit lands before the wholesale rebuild).
+    flushAsyncRenderOnCompositionEnd();
   },
   true
 );
@@ -797,6 +801,82 @@ function isAnyInputComposing(): boolean {
     if (el instanceof Element && !el.isConnected) composingElements.delete(el);
   }
   return composingElements.size > 0;
+}
+
+/** Stack v0.5.71 tahap 6 (item 2 fix 4): one scheduler for every
+ * async, non-user render trigger. The snapshot listener already
+ * deferred wholesale renders while an IME composition was active,
+ * but these paths bypassed it and could destroy the composing
+ * input node mid-word (keyboard closes / Gboard re-commits):
+ * stream-chunk fallback render, ai-reply-notify unread rerender,
+ * download-event toast, toast/notice auto-dismiss, snapshot
+ * notice show, and the window focus / visibilitychange unread
+ * clear. They now funnel through scheduleAsyncRender(): immediate
+ * when nothing is composing (unchanged behaviour), deferred while
+ * isAnyInputComposing() — plain renders coalesce into one, queued
+ * actions (dismissals, whose state change must not happen early)
+ * run in order at flush. Flush happens on compositionend, with a
+ * 150 ms recheck timer as backstop for a composition whose end
+ * event never arrives (node destroyed by a user-tap render — the
+ * tracker prunes disconnected elements, so the recheck then
+ * flushes). Like the snapshot path there is deliberately no
+ * starvation cap: a held Gboard word can legitimately last
+ * seconds, and the render always lands with the latest state once
+ * composition ends. Renders caused by a user tap never come
+ * through here and stay immediate. */
+let asyncRenderPending = false;
+const asyncRenderQueue: Array<() => void> = [];
+let asyncRenderTimer: number | undefined;
+
+function armAsyncRenderTimer(delayMs = 150): void {
+  // Keep the earliest recheck: repeated async triggers while
+  // composing must not push the flush out forever. Only the
+  // compositionend flush (delay 0) replaces a pending recheck.
+  if (asyncRenderTimer !== undefined && delayMs > 0) return;
+  if (asyncRenderTimer !== undefined) {
+    window.clearTimeout(asyncRenderTimer);
+  }
+  asyncRenderTimer = window.setTimeout(() => {
+    asyncRenderTimer = undefined;
+    flushAsyncRender();
+  }, delayMs);
+}
+
+function flushAsyncRender(): void {
+  if (!asyncRenderPending && asyncRenderQueue.length === 0) return;
+  if (isAnyInputComposing()) {
+    armAsyncRenderTimer();
+    return;
+  }
+  const actions = asyncRenderQueue.splice(0, asyncRenderQueue.length);
+  const needPlainRender = asyncRenderPending;
+  asyncRenderPending = false;
+  for (const action of actions) action();
+  // Actions render as part of their work (surface-close / dismiss),
+  // but a queued plain render still runs after them: an action that
+  // turned into a no-op meanwhile (notice already dismissed by tap)
+  // must not swallow state another trigger queued a paint for.
+  if (needPlainRender) rerenderPreservingScroll();
+}
+
+function flushAsyncRenderOnCompositionEnd(): void {
+  if (!asyncRenderPending && asyncRenderQueue.length === 0) return;
+  if (isAnyInputComposing()) return;
+  armAsyncRenderTimer(0);
+}
+
+/** Request a wholesale render from an async/non-user trigger, or
+ * queue `action` (state change + its render) instead of a plain
+ * render. Runs synchronously when no composition is active. */
+function scheduleAsyncRender(action?: () => void): void {
+  if (!isAnyInputComposing()) {
+    if (action) action();
+    else rerenderPreservingScroll();
+    return;
+  }
+  if (action) asyncRenderQueue.push(action);
+  else asyncRenderPending = true;
+  armAsyncRenderTimer();
 }
 
 /** Stack v0.5.71 tahap 3 (keyboard nutup saat balasan masuk):
@@ -3488,11 +3568,28 @@ function beginSurfaceClose(key: SurfaceMotionKey, applyClose: () => void): void 
   render();
   const timer = window.setTimeout(() => {
     surfaceCloseTimers.delete(key);
-    surfaceClosingKeys.delete(key);
-    surfaceClosingIdentity.delete(key);
-    surfaceCloseApply.delete(key);
-    applyClose();
-    render();
+    const finishExit = () => {
+      // Cancelled or already finished while queued behind a
+      // composition (newer toast identity, second tap): the
+      // registered apply is gone/replaced — never run a stale
+      // applyClose against the newer surface.
+      if (surfaceCloseApply.get(key) !== applyClose) return;
+      surfaceClosingKeys.delete(key);
+      surfaceClosingIdentity.delete(key);
+      surfaceCloseApply.delete(key);
+      applyClose();
+      render();
+    };
+    // Tahap 6: the exit-finish render of an auto-dismissed toast
+    // is itself an async trigger — if the user started composing
+    // inside the 120 ms exit window, finishing waits for
+    // compositionend (the toast stays .is-closing meanwhile).
+    // User-tap surfaces (menus, sheets, lightbox) finish at once.
+    if (key === "notice-toast" || key === "download-toast") {
+      scheduleAsyncRender(finishExit);
+    } else {
+      finishExit();
+    }
   }, SURFACE_EXIT_MS);
   surfaceCloseTimers.set(key, timer);
 }
@@ -3779,6 +3876,218 @@ function modalOverlayClass(): string {
   return `inline-modal${surfaceMotionClass("modal")}`;
 }
 const groupDrafts: Record<string, string> = {};
+
+/** Stack v0.5.71 tahap 6 (item 2 fix 3): composer drafts persist in
+ * localStorage, WA/Telegram-style — before this they lived only in
+ * the groupDrafts / cueDirectDrafts maps, so an app kill or WebView
+ * reload lost every unsent draft. One key per chat,
+ * `maam_composer_draft_v1:<stamp>` with the same stamp the composer
+ * node carries (group:<gid> / direct:<provider>:<uuid>), value
+ * JSON { t: text, at: updatedAtMs }. Writes debounce ~300 ms per
+ * chat (typing must not hit localStorage per keystroke) and flush
+ * immediately when the app hides (visibilitychange / pagehide) so
+ * the debounce window cannot eat the last words before a kill.
+ * Clearing is immediate, never debounced: send success, new topic
+ * and chat deletion remove the key at once so sent/discarded text
+ * can never resurrect on the next cold start.
+ *
+ * Size bounds: a single draft over COMPOSER_DRAFT_MAX_CHARS is not
+ * persisted at all (and any older persisted copy is removed, so a
+ * restart shows empty rather than a stale shorter version — the
+ * in-memory draft is untouched); at most COMPOSER_DRAFT_MAX_ENTRIES
+ * chats / COMPOSER_DRAFT_MAX_TOTAL_CHARS total are kept, evicting
+ * oldest-updated first. Drafts are device-local only, restored
+ * into the maps at module load below (before bootstrap's first
+ * render), and every write site goes through setGroupDraft /
+ * setDirectDraft / clearComposerDraft so no path can update the
+ * map without the persisted copy following. */
+const COMPOSER_DRAFT_STORAGE_PREFIX = "maam_composer_draft_v1:";
+const COMPOSER_DRAFT_DEBOUNCE_MS = 300;
+const COMPOSER_DRAFT_MAX_CHARS = 60000;
+const COMPOSER_DRAFT_MAX_ENTRIES = 50;
+const COMPOSER_DRAFT_MAX_TOTAL_CHARS = 400000;
+/** stamp -> persisted size/age, for cap eviction. Mirrors storage. */
+const persistedComposerDraftIndex = new Map<
+  string,
+  { chars: number; updatedAt: number }
+>();
+const composerDraftPersistTimers = new Map<string, number>();
+
+function composerDraftTextForStamp(stamp: string): string {
+  if (stamp.startsWith("group:")) {
+    return groupDrafts[stamp.slice("group:".length)] ?? "";
+  }
+  if (stamp.startsWith("direct:")) {
+    return cueDirectDrafts[stamp.slice("direct:".length)] ?? "";
+  }
+  return "";
+}
+
+function removePersistedComposerDraft(stamp: string): void {
+  const timer = composerDraftPersistTimers.get(stamp);
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    composerDraftPersistTimers.delete(stamp);
+  }
+  persistedComposerDraftIndex.delete(stamp);
+  try {
+    localStorage.removeItem(COMPOSER_DRAFT_STORAGE_PREFIX + stamp);
+  } catch {
+    // Storage unavailable — the in-memory draft still works.
+  }
+}
+
+/** Evict oldest-updated persisted drafts (never `keepStamp`) until
+ * the entry/total caps hold. Evicted chats keep their in-memory
+ * draft for this session; only the restart copy goes. */
+function enforceComposerDraftCaps(keepStamp: string): void {
+  let totalChars = 0;
+  for (const entry of persistedComposerDraftIndex.values()) {
+    totalChars += entry.chars;
+  }
+  if (
+    persistedComposerDraftIndex.size <= COMPOSER_DRAFT_MAX_ENTRIES &&
+    totalChars <= COMPOSER_DRAFT_MAX_TOTAL_CHARS
+  ) {
+    return;
+  }
+  const oldestFirst = [...persistedComposerDraftIndex.entries()]
+    .filter(([stamp]) => stamp !== keepStamp)
+    .sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+  for (const [stamp, entry] of oldestFirst) {
+    if (
+      persistedComposerDraftIndex.size <= COMPOSER_DRAFT_MAX_ENTRIES &&
+      totalChars <= COMPOSER_DRAFT_MAX_TOTAL_CHARS
+    ) {
+      break;
+    }
+    totalChars -= entry.chars;
+    removePersistedComposerDraft(stamp);
+  }
+}
+
+function writePersistedComposerDraft(stamp: string): void {
+  const text = composerDraftTextForStamp(stamp);
+  if (!text || text.length > COMPOSER_DRAFT_MAX_CHARS) {
+    removePersistedComposerDraft(stamp);
+    return;
+  }
+  const updatedAt = Date.now();
+  const payload = JSON.stringify({ t: text, at: updatedAt });
+  try {
+    localStorage.setItem(COMPOSER_DRAFT_STORAGE_PREFIX + stamp, payload);
+  } catch {
+    // Quota (chat-background photo / custom sound share the same
+    // localStorage): drop the oldest other drafts and retry once.
+    // Still failing = give up quietly; the in-memory draft is safe.
+    const oldestFirst = [...persistedComposerDraftIndex.entries()]
+      .filter(([other]) => other !== stamp)
+      .sort((a, b) => a[1].updatedAt - b[1].updatedAt);
+    for (const [other] of oldestFirst.slice(0, 10)) {
+      removePersistedComposerDraft(other);
+    }
+    try {
+      localStorage.setItem(COMPOSER_DRAFT_STORAGE_PREFIX + stamp, payload);
+    } catch {
+      return;
+    }
+  }
+  persistedComposerDraftIndex.set(stamp, { chars: text.length, updatedAt });
+  enforceComposerDraftCaps(stamp);
+}
+
+function scheduleComposerDraftPersist(stamp: string): void {
+  const existing = composerDraftPersistTimers.get(stamp);
+  if (existing !== undefined) window.clearTimeout(existing);
+  composerDraftPersistTimers.set(
+    stamp,
+    window.setTimeout(() => {
+      composerDraftPersistTimers.delete(stamp);
+      writePersistedComposerDraft(stamp);
+    }, COMPOSER_DRAFT_DEBOUNCE_MS)
+  );
+}
+
+function flushPendingComposerDraftPersists(): void {
+  for (const [stamp, timer] of [...composerDraftPersistTimers.entries()]) {
+    window.clearTimeout(timer);
+    composerDraftPersistTimers.delete(stamp);
+    writePersistedComposerDraft(stamp);
+  }
+}
+
+/** The only ways draft text changes: assign + schedule persist.
+ * Empty text removes the persisted copy immediately (a cleared
+ * composer must stay cleared across a kill inside the debounce
+ * window). */
+function setGroupDraft(gid: string, value: string): void {
+  groupDrafts[gid] = value;
+  if (value) scheduleComposerDraftPersist(`group:${gid}`);
+  else removePersistedComposerDraft(`group:${gid}`);
+}
+
+function setDirectDraft(draftKey: string, value: string): void {
+  cueDirectDrafts[draftKey] = value;
+  if (value) scheduleComposerDraftPersist(`direct:${draftKey}`);
+  else removePersistedComposerDraft(`direct:${draftKey}`);
+}
+
+/** Restore persisted drafts into the maps. Runs once at module
+ * load — before bootstrap's first render — so group and direct
+ * composers alike render with their draft already in place.
+ * Corrupt/oversize entries are dropped, caps enforced oldest-first. */
+function restorePersistedComposerDrafts(): void {
+  let keys: string[] = [];
+  try {
+    for (let i = 0; i < localStorage.length; i += 1) {
+      const key = localStorage.key(i);
+      if (key?.startsWith(COMPOSER_DRAFT_STORAGE_PREFIX)) keys.push(key);
+    }
+  } catch {
+    return;
+  }
+  for (const key of keys) {
+    const stamp = key.slice(COMPOSER_DRAFT_STORAGE_PREFIX.length);
+    let text = "";
+    let updatedAt = 0;
+    try {
+      const parsed = JSON.parse(localStorage.getItem(key) ?? "") as {
+        t?: unknown;
+        at?: unknown;
+      };
+      if (typeof parsed?.t === "string") text = parsed.t;
+      if (typeof parsed?.at === "number" && Number.isFinite(parsed.at)) {
+        updatedAt = parsed.at;
+      }
+    } catch {
+      text = "";
+    }
+    if (!text || text.length > COMPOSER_DRAFT_MAX_CHARS) {
+      removePersistedComposerDraft(stamp);
+      continue;
+    }
+    if (stamp.startsWith("group:")) {
+      groupDrafts[stamp.slice("group:".length)] = text;
+    } else if (stamp.startsWith("direct:")) {
+      cueDirectDrafts[stamp.slice("direct:".length)] = text;
+    } else {
+      removePersistedComposerDraft(stamp);
+      continue;
+    }
+    persistedComposerDraftIndex.set(stamp, { chars: text.length, updatedAt });
+  }
+  enforceComposerDraftCaps("");
+}
+restorePersistedComposerDrafts();
+// Last words before a kill/backgrounding must not die inside the
+// 300 ms debounce window.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden") {
+    flushPendingComposerDraftPersists();
+  }
+});
+window.addEventListener("pagehide", flushPendingComposerDraftPersists);
+
 const groupTargets: Record<string, AccountKey[]> = {};
 const groupAutoChannels: Record<string, string[]> = {};
 /** Stack v0.5.6 (item 6): swipe-to-reply target per group — the member
@@ -3999,7 +4308,7 @@ async function applyPendingQuickTask(
   if (!task) return;
   pendingQuickTask = null;
   if (!(groupDrafts[gid] ?? "").trim()) {
-    groupDrafts[gid] = t(task.template);
+    setGroupDraft(gid, t(task.template));
   }
   // Stack v0.5.55: pass BOTH limits — a quick task must never write
   // the Relay hop value into the Ngobrol reply limit or vice versa.
@@ -4440,7 +4749,7 @@ async function uploadGroupFileToGofile(gid: string, file: File): Promise<void> {
     }
     const line = t("文件：{0} —— 请先下载这个文件，再开始处理。", link);
     const cur = groupDrafts[gid] ?? "";
-    groupDrafts[gid] = cur ? `${cur}\n${line}` : line;
+    setGroupDraft(gid, cur ? `${cur}\n${line}` : line);
   } catch {
     if (snapshot) {
       snapshot = {
@@ -4546,7 +4855,17 @@ function scheduleDesktopNoticeDismiss(text: string): void {
     desktopNoticeTimer = undefined;
     if (desktopNoticeHovering) return;
     if (snapshot?.notice?.trim() === text) {
-      dismissNoticeToastAnimated();
+      // Tahap 6: auto-dismiss is an async render trigger — while
+      // the user is composing it queues behind compositionend
+      // instead of rebuilding #app mid-word. Identity rechecked
+      // at flush: a newer notice must not be dismissed by this
+      // timer. The × tap handler calls dismiss directly (user
+      // tap renders immediately).
+      scheduleAsyncRender(() => {
+        if (snapshot?.notice?.trim() === text) {
+          dismissNoticeToastAnimated();
+        }
+      });
     }
   }, delayMs);
 }
@@ -4589,8 +4908,14 @@ function clearDownloadToastTimer(): void {
 function scheduleDownloadToastDismiss(): void {
   clearDownloadToastTimer();
   if (!downloadToast || downloadToast.status === "started") return;
+  const toastId = downloadToast.id;
   downloadToastTimer = window.setTimeout(() => {
-    closeDownloadToastAnimated();
+    // Tahap 6: same async-dismiss deferral as the notice toast;
+    // id rechecked at flush so a newer download toast that
+    // replaced this one mid-composition is not closed early.
+    scheduleAsyncRender(() => {
+      if (downloadToast?.id === toastId) closeDownloadToastAnimated();
+    });
   }, 12000);
 }
 
@@ -4711,6 +5036,18 @@ function toggleArchivedChat(id: string): void {
 // confirms; never pruned per render (a partial snapshot could drop
 // a live chat's archive/pin/mute).
 function forgetChatRowLocalState(id: string): void {
+  // Tahap 6: a deleted chat/group/account takes its composer draft
+  // with it — in-memory and persisted — instead of leaving unsent
+  // text in localStorage for a chat that no longer exists.
+  if (id.startsWith("group:")) {
+    clearComposerDraft(id);
+  } else if (id.startsWith("acc:")) {
+    clearComposerDraft(`direct:${id.slice("acc:".length)}`);
+  } else if (id.startsWith("ext:")) {
+    // The ext draft key carries the api/cli provider; clear both.
+    clearComposerDraft(`direct:api:${id.slice("ext:".length)}`);
+    clearComposerDraft(`direct:cli:${id.slice("ext:".length)}`);
+  }
   archivedChatIds.delete(id);
   desktopPinnedIds.delete(id);
   mutedChatIds.delete(id);
@@ -4848,7 +5185,9 @@ async function runChatSelectAction(action: string): Promise<void> {
       archivedChatIds.delete(id);
       mutedChatIds.delete(id);
       if (id.startsWith("group:")) {
-        await callCommand("delete_group_chat", { groupId: id.slice(6) });
+        if (await callCommand("delete_group_chat", { groupId: id.slice(6) })) {
+          clearComposerDraft(id);
+        }
       } else {
         let pid = "";
         let uuid = "";
@@ -4862,7 +5201,13 @@ async function runChatSelectAction(action: string): Promise<void> {
           const ext = (snapshot?.externalAgents ?? []).find((e) => e.id === uuid);
           pid = ext?.kind === "openai_api" ? "api" : "cli";
         }
-        if (pid && uuid) await callCommand("clear_direct_chat", { providerId: pid, uuid });
+        if (
+          pid &&
+          uuid &&
+          (await callCommand("clear_direct_chat", { providerId: pid, uuid }))
+        ) {
+          clearComposerDraft(`direct:${pid}:${uuid}`);
+        }
       }
     }
     saveStringSetStorage(DESKTOP_PINNED_IDS_KEY, desktopPinnedIds);
@@ -4965,7 +5310,9 @@ async function runChatRowAction(action: string): Promise<void> {
       }
       if (pid && uuid) {
         clearUnreadForTarget(chatRowUnreadKey(id));
-        await callCommand("clear_direct_chat", { providerId: pid, uuid });
+        if (await callCommand("clear_direct_chat", { providerId: pid, uuid })) {
+          clearComposerDraft(`direct:${pid}:${uuid}`);
+        }
       }
     } else {
       rerenderPreservingScroll();
@@ -7499,7 +7846,11 @@ function setSnapshotNotice(text: string): void {
   if (snapshot) {
     snapshot = { ...snapshot, notice: text };
   }
-  rerenderPreservingScroll();
+  // Tahap 6: notice show is the twin of notice auto-dismiss —
+  // most callers are async completions (copy/save/share results)
+  // that can land while the user is already typing the next
+  // message, so it queues behind composition like the dismiss.
+  scheduleAsyncRender();
 }
 
 /** Stack v0.5.27 (V4/V3): resolve a cache file for an image/file that
@@ -17378,10 +17729,19 @@ function syncComposerDraftFromDom(): ComposerCapture | null {
   if (!(el instanceof HTMLTextAreaElement)) return null;
   if (el.id !== "group-chat-input" && el.id !== "cue-direct-input") return null;
   const stamp = el.dataset.composerDraftKey ?? "";
+  // Tahap 6: through the setters so the persisted copy follows —
+  // but only when the live value actually differs from the map.
+  // This runs on every render; re-scheduling the persist debounce
+  // for an unchanged value would let a stream of snapshot renders
+  // starve the write while the user types.
   if (stamp.startsWith("group:")) {
-    groupDrafts[stamp.slice("group:".length)] = el.value;
+    const gid = stamp.slice("group:".length);
+    if (groupDrafts[gid] !== el.value) setGroupDraft(gid, el.value);
   } else if (stamp.startsWith("direct:")) {
-    cueDirectDrafts[stamp.slice("direct:".length)] = el.value;
+    const draftKey = stamp.slice("direct:".length);
+    if (cueDirectDrafts[draftKey] !== el.value) {
+      setDirectDraft(draftKey, el.value);
+    }
   }
   return captureComposerState(el);
 }
@@ -17390,12 +17750,13 @@ function syncComposerDraftFromDom(): ComposerCapture | null {
  * matter since tahap 3: render() captures the focused node's live
  * value back into the draft map, so clearing only the map (send
  * success, new topic) would resurrect the just-sent text into the
- * rebuilt composer. */
+ * rebuilt composer. Tahap 6: the setters also remove the persisted
+ * copy immediately, so cleared text cannot resurrect after a kill. */
 function clearComposerDraft(stamp: string): void {
   if (stamp.startsWith("group:")) {
-    groupDrafts[stamp.slice("group:".length)] = "";
+    setGroupDraft(stamp.slice("group:".length), "");
   } else if (stamp.startsWith("direct:")) {
-    cueDirectDrafts[stamp.slice("direct:".length)] = "";
+    setDirectDraft(stamp.slice("direct:".length), "");
   }
   for (const id of ["group-chat-input", "cue-direct-input"]) {
     const el = document.querySelector<HTMLTextAreaElement>(`#${id}`);
@@ -22426,7 +22787,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     } finally {
       groupSending = false;
       if (!ok && !groupDrafts[gid]) {
-        groupDrafts[gid] = raw;
+        setGroupDraft(gid, raw);
       }
       // Stack v0.5.11 (amendment): the send succeeded but binary files
       // never reach Cue / Dot / Xiaodou members — say so now.
@@ -22891,7 +23252,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const inserted = `@${picked.insert} `;
       const nextVal = val.slice(0, activeMentionStart) + inserted + val.slice(cursor);
       groupInputEl.value = nextVal;
-      groupDrafts[activeGid] = nextVal;
+      setGroupDraft(activeGid, nextVal);
       const nextCursor = activeMentionStart + inserted.length;
       groupInputEl.setSelectionRange(nextCursor, nextCursor);
       hideMentionMenu();
@@ -23023,7 +23384,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       groupInputEl,
       document.querySelector<HTMLElement>("#group-slash-menu"),
       (nextVal) => {
-        groupDrafts[activeGid] = nextVal;
+        setGroupDraft(activeGid, nextVal);
       }
     );
 
@@ -23044,7 +23405,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
 
     groupInputEl.addEventListener("input", () => {
-      groupDrafts[activeGid] = groupInputEl.value;
+      setGroupDraft(activeGid, groupInputEl.value);
       autoGrowComposerInput(groupInputEl);
       if (composerIsComposing) return;
       // Stack v0.5.17 (b-3): one @mention scan per keystroke, shared by
@@ -25430,7 +25791,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     };
 
     cueDirectInput?.addEventListener("input", () => {
-      cueDirectDrafts[activeDraftKey] = cueDirectInput.value;
+      setDirectDraft(activeDraftKey, cueDirectInput.value);
       // Stack v0.5.71 tahap 3: direct composer auto-grows like the
       // group one (it never did — multi-line drafts showed as one
       // scrolled row and looked half-lost after a render).
@@ -25474,7 +25835,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       cueDirectInput,
       document.querySelector<HTMLElement>("#direct-slash-menu"),
       (nextVal) => {
-        cueDirectDrafts[activeDraftKey] = nextVal;
+        setDirectDraft(activeDraftKey, nextVal);
       }
     );
     // Stack v0.5.48 (A): restore direct slash menu across renders.
@@ -25537,6 +25898,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           providerId: activeDirectPid,
           uuid: activeCueUuid,
         });
+        // Tahap 6: a new topic starts with an empty composer, like
+        // the group path — the draft key is per account, so without
+        // this the old topic's draft (now also persisted) rode into
+        // the new session. Only on success: a failed clear keeps it.
+        clearComposerDraft(`direct:${activeDraftKey}`);
       }, true);
     };
     document.querySelector("#direct-header-menu-btn")?.addEventListener("click", (ev) => {
@@ -25930,7 +26296,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const gid = btn.dataset.shareGroupId;
       if (!gid) return;
       const text = modal.text;
-      groupDrafts[gid] = groupDrafts[gid] ? `${groupDrafts[gid]}\n${text}` : text;
+      setGroupDraft(gid, groupDrafts[gid] ? `${groupDrafts[gid]}\n${text}` : text);
       await setModal({ kind: "none" });
       viewMode = "groups";
       mobileGroupListOpen = false;
@@ -28694,7 +29060,11 @@ async function bootstrap(): Promise<void> {
     if (!patched) {
       try {
         snapshot = await invoke<ManagerSnapshot>("get_manager_state");
-        render();
+        // Tahap 6: fallback render queues behind an active IME
+        // composition like the snapshot path — the fetched state
+        // is already in `snapshot`, so the deferred paint shows
+        // the latest chunk, never a stale one.
+        scheduleAsyncRender();
       } catch {
         // Next full snapshot (terminal status) still arrives.
       }
@@ -28838,7 +29208,9 @@ async function bootstrap(): Promise<void> {
   await listen<DownloadNoticeEvent>("download-event", (event) => {
     downloadToast = event.payload;
     clearDownloadToastTimer();
-    rerenderPreservingScroll();
+    // Tahap 6: toast paint queues behind composition; the dismiss
+    // timer still arms now (its own flush rechecks the toast id).
+    scheduleAsyncRender();
     scheduleDownloadToastDismiss();
   });
 
@@ -28933,15 +29305,18 @@ async function bootstrap(): Promise<void> {
       if (shouldAddUnread) {
         if (p.kind === "group" && p.groupId) {
           incrementUnreadForTarget(unreadKeyForGroup(p.groupId));
-          rerenderPreservingScroll();
+          // Tahap 6: unread badge paint queues behind composition;
+          // the count itself is already recorded (and persisted by
+          // incrementUnreadForTarget), sound below still plays now.
+          scheduleAsyncRender();
         } else if (p.kind === "direct" && p.providerId && p.accountUuid) {
           incrementUnreadForTarget(unreadKeyForAccount(p.providerId, p.accountUuid));
-          rerenderPreservingScroll();
+          scheduleAsyncRender();
         }
       } else if (unarchived) {
         // Viewing the chat already: no unread render above, but the
         // row just moved out of the archive — repaint the list.
-        rerenderPreservingScroll();
+        scheduleAsyncRender();
       }
     }
     if (p.kind !== "test" && p.onlyWhenBackground && isFocused && (viewingSameGroup || viewingSameDirect)) {
@@ -29359,7 +29734,8 @@ async function bootstrap(): Promise<void> {
   }, 3000);
   window.addEventListener("focus", () => {
     if (clearUnreadForActiveSelection(snapshot)) {
-      rerenderPreservingScroll();
+      // Tahap 6: async trigger — queue behind composition.
+      scheduleAsyncRender();
     }
     void checkPendingSharedText();
   });
@@ -29404,7 +29780,8 @@ async function bootstrap(): Promise<void> {
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {
       if (clearUnreadForActiveSelection(snapshot)) {
-        rerenderPreservingScroll();
+        // Tahap 6: async trigger — queue behind composition.
+        scheduleAsyncRender();
       }
         void checkPendingSharedText();
     }
