@@ -864,10 +864,42 @@ function ensureXiaodouQrLifecycle(
 }
 let harkStageBusy = false;
 let harkStageError = "";
-let directSearchOpen = false;
-let directSearchQuery = "";
-let groupSearchOpen = false;
-let groupSearchQuery = "";
+/** Stack v0.5.75 tahap 4: in-chat search state is per scope
+ * (group:<id> / direct:<pid>:<uuid>:<topic>). The old global
+ * open/query pair leaked across chats: search group A, open group
+ * B, and B rendered filtered by A's query with no bar to clear it.
+ * ensureChatSearchScope resets the whole state the moment a render
+ * shows a different scope; closeChatSearch is the one exit path
+ * (toggle, chevron, Android back) so query/mode/active can never
+ * be left half-cleared. Mode/active fields are tahap 5's navigate
+ * state, declared here so the reset covers them from the start. */
+interface ChatSearchState {
+  open: boolean;
+  scopeKey: string;
+  query: string;
+  mode: "navigate" | "list";
+  activeMsgId: string | null;
+  activeOcc: number;
+}
+function freshChatSearchState(): ChatSearchState {
+  return { open: false, scopeKey: "", query: "", mode: "navigate", activeMsgId: null, activeOcc: 0 };
+}
+const groupChatSearch = freshChatSearchState();
+const directChatSearch = freshChatSearchState();
+function ensureChatSearchScope(state: ChatSearchState, scopeKey: string): void {
+  if (state.scopeKey === scopeKey) return;
+  Object.assign(state, freshChatSearchState(), { scopeKey });
+}
+function closeChatSearch(state: ChatSearchState): void {
+  const scopeKey = state.scopeKey;
+  Object.assign(state, freshChatSearchState(), { scopeKey });
+}
+function clearChatSearchQuery(state: ChatSearchState): void {
+  state.query = "";
+  state.mode = "navigate";
+  state.activeMsgId = null;
+  state.activeOcc = 0;
+}
 /** Stack v0.5.70 (lag/double ngetik): global IME composition tracker.
  * render() rebuilds #app wholesale, destroying the focused input node;
  * landing mid-composition (Gboard) breaks the composition and the IME
@@ -1932,6 +1964,53 @@ const ICON_WIN_CLOSE = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="
 const ICON_DASHBOARD = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="9" rx="1"/><rect x="14" y="3" width="7" height="5" rx="1"/><rect x="14" y="12" width="7" height="9" rx="1"/><rect x="3" y="16" width="7" height="5" rx="1"/></svg>`;
 const ICON_TEMPLATE = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>`;
 const ICON_HISTORY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`;
+
+/** Stack v0.5.75 tahap 4: ONE search bar for every surface
+ * (Messages/Kontak/desktop list, grup/direct/API/CLI chat, modal
+ * member, pool sub-filter, model picker, diag log). Before this
+ * each surface had its own markup/CSS: mobile group was a pill in
+ * the header with icon+×, agent/CLI a small square bar without an
+ * icon and a "Tutup" text button, modal fields plain boxes.
+ * Semantics are uniform now: the × inside the field clears the
+ * QUERY ONLY and refocuses (bindSearchClearButton); closing the
+ * search mode is a separate control (chevron / Android back /
+ * toggle). Input ids are unchanged so focus-preserve, the shared
+ * debounced binder, and drag exclusion keep working. Placeholder
+ * is raw text; escaping happens here, once. */
+function renderSearchBar(opts: {
+  id: string;
+  value: string;
+  placeholder: string;
+  variant: "list" | "chat" | "modal" | "desktop";
+  clearId?: string;
+  maxlength?: number;
+  disabled?: boolean;
+  extraClass?: string;
+}): string {
+  const clearHtml =
+    opts.clearId && opts.value
+      ? `<button id="${escapeHtml(opts.clearId)}" class="stack-search-clear" type="button" aria-label="${tHtml("清除搜索")}" title="${tHtml("清除搜索")}" ${opts.disabled ? "disabled" : ""}>×</button>`
+      : "";
+  return `<div class="stack-search stack-search--${opts.variant}${opts.extraClass ? ` ${opts.extraClass}` : ""}"><span class="stack-search-icon" aria-hidden="true">${ICON_SEARCH}</span><input id="${escapeHtml(opts.id)}" type="search" enterkeyhint="search" class="stack-search-input" placeholder="${escapeHtml(opts.placeholder)}" aria-label="${escapeHtml(opts.placeholder)}" value="${escapeHtml(opts.value)}" autocomplete="off" spellcheck="false"${opts.maxlength ? ` maxlength="${opts.maxlength}"` : ""} ${opts.disabled ? "disabled" : ""} />${clearHtml}</div>`;
+}
+
+/** Stack v0.5.75 tahap 4: the × in every search field — clear the
+ * query only, keep the surface/mode open, refocus the input so the
+ * keyboard stays up for the next query. */
+function bindSearchClearButton(
+  clearId: string,
+  inputId: string,
+  clear: () => void
+): void {
+  document.querySelector(`#${clearId}`)?.addEventListener("click", () => {
+    cancelDebouncedSearchInput(inputId);
+    clear();
+    rerenderPreservingScroll();
+    document
+      .querySelector<HTMLInputElement>(`#${inputId}`)
+      ?.focus({ preventScroll: true });
+  });
+}
 
 function customProviderBadgeColor(providerId: string): string {
   const palette = ["#2563eb", "#7c3aed", "#059669", "#d97706", "#db2777", "#0891b2"];
@@ -5565,9 +5644,9 @@ const forceChatScrollBottomKeys = new Set<string>();
  * versa). Suffix only while a query actually filters. */
 function groupChatScrollKey(groupId: string): string {
   const searching =
-    groupSearchOpen &&
-    groupSearchQuery.trim() !== "" &&
-    snapshot?.activeGroupId === groupId;
+    groupChatSearch.open &&
+    groupChatSearch.query.trim() !== "" &&
+    groupChatSearch.scopeKey === `group:${groupId}`;
   return `group:${groupId}${searching ? ":search" : ""}`;
 }
 
@@ -5580,7 +5659,10 @@ function directChatScrollKey(providerId: string, uuid: string): string {
     (c) => (c.providerId ?? "cue") === providerId && c.accountUuid === uuid
   );
   const topic = rec?.activeTopicId || "__current__";
-  const searching = directSearchOpen && directSearchQuery.trim() !== "";
+  const searching =
+    directChatSearch.open &&
+    directChatSearch.query.trim() !== "" &&
+    directChatSearch.scopeKey === `direct:${providerId}:${uuid}:${topic}`;
   return `direct:${providerId}:${uuid}:topic:${topic}${searching ? ":search" : ""}`;
 }
 
@@ -8079,12 +8161,8 @@ function renderDesktopMiddleColumn(state: ManagerSnapshot, provider: ProviderInf
 
   return `
     <section class="middle-column wx-middle-col">
-      <div class="wx-search-bar" data-wx-drag="1">
-        <div class="wx-search-box">
-          <span class="wx-search-icon">${ICON_SEARCH}</span>
-          <input id="desktop-search-input" type="search" enterkeyhint="search" class="wx-search-input" placeholder="${placeholder}" value="${escapeHtml(desktopSearchQuery)}" autocomplete="off" />
-          ${desktopSearchQuery ? `<button id="desktop-search-clear" class="wx-search-clear" title="${tHtml("清除搜索")}" type="button">×</button>` : ""}
-        </div>
+      <div class="stack-search-row stack-search-row--desktop" data-wx-drag="1">
+        ${renderSearchBar({ id: "desktop-search-input", value: desktopSearchQuery, placeholder, variant: "desktop", clearId: "desktop-search-clear" })}
         <button id="desktop-quick-plus-btn" class="wx-plus-btn ${desktopQuickMenuOpen ? "active" : ""}" title="${tHtml("快速新建 / 管理")}" type="button">${ICON_PLUS}</button>
       </div>
       ${renderDesktopQuickMenu(state)}
@@ -14264,7 +14342,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               ${avatarGroup.avatar ? `<button id="group-avatar-remove-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("移除群头像")}</button>` : ""}
             </div>
           </div>` : ""}
-          <input id="modal-group-search-input" type="search" enterkeyhint="search" class="modal-input" maxlength="80" placeholder="${tHtml("搜索成员姓名或账号…")}" aria-label="${tHtml("搜索成员姓名或账号…")}" value="${escapeHtml(groupMemberSearchQuery)}" autocomplete="off" ${saving ? "disabled" : ""} />
+          ${renderSearchBar({ id: "modal-group-search-input", value: groupMemberSearchQuery, placeholder: t("搜索成员姓名或账号…"), variant: "modal", clearId: "modal-group-search-clear-btn", maxlength: 80, disabled: saving })}
           <div class="group-picker-head-row">
             <div class="modal-desc">${tHtml("选择参与群聊的网页账号或 API / CLI 成员")}</div>
             <button id="open-external-agents-from-group-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>${tHtml("+ 管理 API/CLI")}</button>
@@ -14773,7 +14851,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         ppModal.subNodes.length > 0
                           ? `
                             <div class="sync-inline-row pool-sub-filter-row">
-                              <input id="pool-sub-filter-input" type="search" enterkeyhint="search" class="modal-input" maxlength="80" placeholder="${tHtml("按地区/关键词过滤，如：美国|日本|新加坡")}" value="${escapeHtml(ppModal.subFilterDraft)}" ${busyPool ? "disabled" : ""} />
+                              ${renderSearchBar({ id: "pool-sub-filter-input", value: ppModal.subFilterDraft, placeholder: t("按地区/关键词过滤，如：美国|日本|新加坡"), variant: "modal", clearId: "pool-sub-filter-clear-btn", maxlength: 80, disabled: busyPool, extraClass: "stack-search--pool" })}
                               <button id="pool-sub-select-matched-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("仅选匹配")}</button>
                               <button id="pool-sub-select-all-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("全选")}</button>
                               <button id="pool-sub-clear-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("清空")}</button>
@@ -16008,11 +16086,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       </div>
       ${renderMobileQuickMenu(state)}
     </div>
-    <div class="mobile-search-bar wx-mob-search-bar">
-      <span class="mobile-search-icon">${ICON_SEARCH}</span>
-      <input id="mobile-messages-search" type="search" enterkeyhint="search" class="mobile-search-input" placeholder="${tHtml("搜索对话、账号或群聊")}" value="${escapeHtml(mobileMessagesQuery)}" />
-      ${mobileMessagesQuery ? `<button id="mobile-messages-search-clear" class="mini-link-btn" type="button">${tHtml("清空")}</button>` : ""}
-    </div>
+    ${renderSearchBar({ id: "mobile-messages-search", value: mobileMessagesQuery, placeholder: t("搜索对话、账号或群聊"), variant: "list", clearId: "mobile-messages-search-clear" })}
     ${renderChatPlatformFilterBar(state, "mobile")}
     <div class="mobile-quick-tasks">
       <span class="mobile-quick-tasks-label">${tHtml("快捷任务：")}</span>
@@ -16249,11 +16323,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
       </div>
       ${renderMobileQuickMenu(state)}
     </div>
-    <div class="mobile-search-bar wx-mob-search-bar">
-      <span class="mobile-search-icon">${ICON_SEARCH}</span>
-      <input id="mobile-contact-search" type="search" enterkeyhint="search" class="mobile-search-input" placeholder="${tHtml("搜索账号或群聊")}" value="${escapeHtml(mobileContactQuery)}" />
-      ${mobileContactQuery ? `<button id="mobile-contact-search-clear" class="mini-link-btn" type="button">${tHtml("清空")}</button>` : ""}
-    </div>
+    ${renderSearchBar({ id: "mobile-contact-search", value: mobileContactQuery, placeholder: t("搜索账号或群聊"), variant: "list", clearId: "mobile-contact-search-clear" })}
     ${conflictsHtml}
     <div class="ptr-clip">
       ${renderPtrIndicatorHtml()}
@@ -16438,7 +16508,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
                 <button id="diag-log-expand-btn" class="btn" type="button">${tHtml("全屏查看")}</button>
                 <button id="diag-log-clear-btn" class="btn" type="button" ${!diagLogLines?.length ? "disabled" : ""}>${tHtml("清空")}</button>
               </div>
-              <input id="diag-log-filter-input" class="diag-log-filter" type="search" placeholder="${tHtml("搜索日志…")}" value="${escapeHtml(diagLogFilter)}" aria-label="${tHtml("搜索日志…")}" />
+              ${renderSearchBar({ id: "diag-log-filter-input", value: diagLogFilter, placeholder: t("搜索日志…"), variant: "modal", clearId: "diag-log-filter-clear-btn", extraClass: "stack-search--diag" })}
               <pre class="diag-log-pre">${escapeHtml(diagLogVisibleText())}</pre>
             </div>`
             : ""}
@@ -16684,7 +16754,11 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
     (c) => (c.providerId ?? "cue") === cfg.providerId && c.accountUuid === cfg.uuid
   );
   const allMessages = directChat?.messages ?? [];
-  const q = directSearchQuery.trim().toLowerCase();
+  ensureChatSearchScope(
+    directChatSearch,
+    `direct:${cfg.providerId}:${cfg.uuid}:${directChat?.activeTopicId || "__current__"}`
+  );
+  const q = directChatSearch.open ? directChatSearch.query.trim().toLowerCase() : "";
   const messages = q
     ? allMessages.filter(
         (m) =>
@@ -16726,7 +16800,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
         ? `
           <div class="group-empty-chat">
             <div class="group-empty-title">${tHtml("未找到匹配消息")}</div>
-            <div class="group-empty-desc">${tHtml("关键词「{0}」无命中结果。", escapeHtml(directSearchQuery))}</div>
+            <div class="group-empty-desc">${tHtml("关键词「{0}」无命中结果。", escapeHtml(directChatSearch.query))}</div>
           </div>
         `
         : messages
@@ -16862,7 +16936,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               // handler (looks the message up in the active group,
               // so this button was dead in direct chat).
               const metaParts = [
-                !isMobile ? `<span class="group-msg-name">${highlightSearchText(cfg.displayName, directSearchQuery)}</span>` : "",
+                !isMobile ? `<span class="group-msg-name">${highlightSearchText(cfg.displayName, directChatSearch.query)}</span>` : "",
                 statusPill,
                 cancelBtnHtml,
               ]
@@ -17044,8 +17118,25 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
   const menuToggleBtn = (cls: string): string =>
     `<button id="direct-header-menu-btn" class="${cls} ${directHeaderMenuOpen ? "active" : ""}" type="button" title="${escapeHtml(t("More actions"))}" aria-label="${escapeHtml(t("More actions"))}">${ICON_MORE_DOTS}</button>`;
 
+  // Stack v0.5.75 tahap 4: same search row as the group chat —
+  // mobile replaces the header row ([‹][pill][count]), desktop
+  // keeps a bar under the header. × clears the query only; the
+  // chevron (old clear-btn id) closes the mode.
+  const directSearchRowHtml = `<div class="stack-search-row stack-search-row--chat">
+      <button id="direct-search-clear-btn" class="stack-search-close" type="button" aria-label="${tHtml("关闭")}" title="${tHtml("关闭")}">${ICON_BACK}</button>
+      ${renderSearchBar({ id: "direct-search-input", value: directChatSearch.query, placeholder: t("搜索当前对话消息内容…"), variant: "chat", clearId: "direct-search-query-clear-btn" })}
+      ${q ? `<span class="stack-search-count">${tHtml("匹配 {0} / {1}", messages.length, allMessages.length)}</span>` : ""}
+    </div>`;
   const headerHtml =
-    !isMobile && !cfg.isModal
+    isMobile && directChatSearch.open
+      ? `
+      <div class="group-chat-header cue-direct-header wx-mob-chat-header is-searching">
+        ${directSearchRowHtml}
+        ${headerMenuHtml}
+      </div>
+      ${cfg.limitBannerHtml ?? ""}
+      `
+      : !isMobile && !cfg.isModal
       ? `
       <div class="group-chat-header cue-direct-header wx-direct-header" data-wx-drag="1">
         <div class="cue-direct-identity wx-direct-ident" data-wx-drag="1">
@@ -17061,7 +17152,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           </div>
         </div>
         <div class="group-header-actions cue-direct-actions">
-          <button id="direct-search-toggle-btn" class="btn ${directSearchOpen ? "primary" : ""}" type="button" title="${tHtml("搜索当前对话")}">${ICON_SEARCH}</button>
+          <button id="direct-search-toggle-btn" class="btn ${directChatSearch.open ? "primary" : ""}" type="button" title="${tHtml("搜索当前对话")}">${ICON_SEARCH}</button>
           <button id="direct-export-md-btn" class="btn" type="button" title="${tHtml("导出为 Markdown")}" ${allMessages.length === 0 ? "disabled" : ""}>${ICON_EXPORT}</button>
           ${cfg.extraHeaderActionsHtml}
           ${menuToggleBtn("btn icon-only")}
@@ -17084,7 +17175,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           </div>
         </div>
         <div class="group-header-actions cue-direct-actions wx-mob-hdr-ops">
-          <button id="direct-search-toggle-btn" class="wx-hdr-btn icon-only ${directSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索当前对话")}">${ICON_SEARCH}</button>
+          <button id="direct-search-toggle-btn" class="wx-hdr-btn icon-only ${directChatSearch.open ? "active" : ""}" type="button" title="${tHtml("搜索当前对话")}">${ICON_SEARCH}</button>
           ${cfg.extraHeaderActionsHtml}
           ${menuToggleBtn("wx-hdr-btn icon-only")}
           ${cfg.isModal && !isMobile ? `<button id="modal-cancel-btn" class="ghost-icon-btn" type="button" aria-label="${tHtml("关闭")}">✕</button>` : ""}
@@ -17098,15 +17189,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
     <${wrapTag} class="${wrapClass}" data-direct-provider="${escapeHtml(cfg.providerId)}" data-cue-uuid="${escapeHtml(cfg.uuid)}">
       ${headerHtml}
       ${cfg.cueAgentBarHtml ?? ""}
-      ${
-        directSearchOpen
-          ? `<div class="chat-search-bar">
-              <input id="direct-search-input" type="search" enterkeyhint="search" class="chat-search-input" placeholder="${tHtml("搜索当前对话消息内容…")}" value="${escapeHtml(directSearchQuery)}" />
-              ${q ? `<span class="chat-search-count">${tHtml("匹配 {0} / {1}", messages.length, allMessages.length)}</span>` : ""}
-              <button id="direct-search-clear-btn" class="mini-link-btn" type="button">${tHtml("关闭")}</button>
-            </div>`
-          : ""
-      }
+      ${directChatSearch.open && !isMobile ? `<div class="stack-search-bar-under">${directSearchRowHtml}</div>` : ""}
       ${cfg.drawerHtml ?? ""}
       ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(cueStageError)}</div>` : ""}
       <div class="chat-messages-wrap"><div class="group-messages" data-chat-scroll-key="${escapeHtml(directChatScrollKey(cfg.providerId, cfg.uuid))}">${msgsHtml}</div>${renderChatJumpPillHtml(directChatScrollKey(cfg.providerId, cfg.uuid), messages.length)}</div>
@@ -18635,7 +18718,7 @@ function renderModelPicker(form: ExtAgentFormState, saving: boolean): string {
     .join("");
   return `<div class="ext-model-picker">${toggle}
     <div class="ext-model-dropdown-panel">
-      <input id="ext-agent-model-search" class="modal-input" type="search" placeholder="${escapeHtml(t("Search models…"))}" value="${escapeHtml(form.modelSearchDraft ?? "")}" autocomplete="off" spellcheck="false" />
+      ${renderSearchBar({ id: "ext-agent-model-search", value: form.modelSearchDraft ?? "", placeholder: t("Search models…"), variant: "modal", clearId: "ext-agent-model-search-clear-btn", disabled: saving })}
       <div class="ext-model-list">${rows || `<div class="modal-hint">${escapeHtml(t("No models match your search"))}</div>`}</div>
     </div>
   </div>`;
@@ -19924,7 +20007,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     (activeGroup.sharedSkills ?? []).filter((s) => s.enabled).length;
   const canPinRound = Boolean(getLatestRoundCompletedReplies(state, activeGroup));
 
-  const groupQ = groupSearchQuery.trim().toLowerCase();
+  ensureChatSearchScope(groupChatSearch, `group:${activeGroup.id}`);
+  const groupQ = groupChatSearch.open ? groupChatSearch.query.trim().toLowerCase() : "";
   const visibleGroupMessages = groupQ
     ? activeGroup.messages.filter(
         (m) =>
@@ -20033,7 +20117,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         ? `
           <div class="group-empty-chat">
             <div class="group-empty-title">${tHtml("未找到匹配消息")}</div>
-            <div class="group-empty-desc">${tHtml("关键词「{0}」无命中结果。", escapeHtml(groupSearchQuery))}</div>
+            <div class="group-empty-desc">${tHtml("关键词「{0}」无命中结果。", escapeHtml(groupChatSearch.query))}</div>
           </div>
         `
         : visibleGroupMessages
@@ -20129,7 +20213,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 <div class="group-msg assistant group-msg-collapsed${textSelectMode?.msgId === msg.id ? " text-select-active" : ""}" data-msg-id="${escapeHtml(msg.id)}"${msgIntrinsicStyle(msg.id)}>
                   <button class="group-stage-collapsed-row" data-expand-review-msg="${escapeHtml(msg.id)}" type="button">
                     ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind, meta?.ext?.avatar)}
-                    <span class="group-msg-name">${highlightSearchText(senderDisplayName, groupSearchQuery)}</span>
+                    <span class="group-msg-name">${highlightSearchText(senderDisplayName, groupChatSearch.query)}</span>
                     <span class="group-stage-pill">${escapeHtml(localizeStageLabel(msg.stageLabel ?? ""))}</span>
                     <span class="group-stage-collapsed-preview">${escapeHtml(msg.content.trim().slice(0, 60))}</span>
                     <span class="group-stage-collapsed-hint">${tHtml("点击展开")}</span>
@@ -20294,7 +20378,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 </button>
                 <div class="group-msg-col">
                   <div class="group-msg-head">
-                    <span class="group-msg-name">${highlightSearchText(senderDisplayName, groupSearchQuery)}</span>
+                    <span class="group-msg-name">${highlightSearchText(senderDisplayName, groupChatSearch.query)}</span>
                     ${meta ? `<span class="group-provider-tag">${escapeHtml(meta.providerShort)}</span>` : ""}
                     ${senderKey && activeGroup.leader && sameAccountKey(senderKey, activeGroup.leader) ? `<span class="group-chip-crown" title="${tHtml("Leader")}">${ICON_CROWN}</span>` : ""}
                     ${msg.autoRoutedChannel ? `<span class="group-auto-pill" title="${tHtml("由渠道按剩余额度自动选号")}">${tHtml("自动选号")}</span>` : ""}
@@ -20365,7 +20449,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         </div>
       </div>
       <div class="group-header-actions wx-group-hdr-ops">
-        <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
+        <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupChatSearch.open ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
         <button id="group-knowledge-btn" class="wx-hdr-btn ${knowledgeCount > 0 ? "active" : ""}" type="button" title="${tHtml("共享上下文与技能")}">${tHtml("知识库{0}", knowledgeCount > 0 ? ` (${knowledgeCount})` : "")}</button>
         <button id="group-help-btn-desktop" class="wx-hdr-btn icon-only" type="button" data-open-group-help="1" title="${tHtml("群功能帮助")}">?</button>
       </div>
@@ -20514,19 +20598,17 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           </div>
   `;
 
+  const groupSearchRowHtml = `<div class="stack-search-row stack-search-row--chat">
+      <button id="group-search-clear-btn" class="stack-search-close" type="button" aria-label="${tHtml("关闭")}" title="${tHtml("关闭")}">${ICON_BACK}</button>
+      ${renderSearchBar({ id: "group-search-input", value: groupChatSearch.query, placeholder: t("搜索当前群聊消息内容或成员名称…"), variant: "chat", clearId: "group-search-query-clear-btn" })}
+      ${groupQ ? `<span class="stack-search-count">${tHtml("匹配 {0} / {1}", visibleGroupMessages.length, activeGroup.messages.length)}</span>` : ""}
+    </div>`;
   const mobileHeaderHtml = `
-    <div class="group-chat-header wx-mob-group-header">
+    <div class="group-chat-header wx-mob-group-header${groupChatSearch.open ? " is-searching" : ""}">
       <div class="wx-mob-group-top-row">
         ${
-          groupSearchOpen
-            ? `
-          <div class="wx-mob-group-search">
-            <span class="wx-mob-group-search-icon">${ICON_SEARCH}</span>
-            <input id="group-search-input" type="search" enterkeyhint="search" class="wx-mob-group-search-input" placeholder="${tHtml("搜索当前群聊消息内容或成员名称…")}" value="${escapeHtml(groupSearchQuery)}" />
-            ${groupQ ? `<span class="chat-search-count">${tHtml("匹配 {0} / {1}", visibleGroupMessages.length, activeGroup.messages.length)}</span>` : ""}
-            <button id="group-search-clear-btn" class="wx-mob-group-search-close" type="button" aria-label="${tHtml("关闭")}">×</button>
-          </div>
-        `
+          groupChatSearch.open
+            ? groupSearchRowHtml
             : `
           <div class="wx-mob-group-left">
             <button id="mobile-group-back-btn" class="ghost-icon-btn mobile-chat-back-btn" type="button" title="${tHtml("返回消息列表")}">${ICON_BACK}</button>
@@ -20540,7 +20622,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             </button>
           </div>
           <div class="wx-mob-group-right">
-            <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupSearchOpen ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
+            <button id="group-search-toggle-btn" class="wx-hdr-btn icon-only ${groupChatSearch.open ? "active" : ""}" type="button" title="${tHtml("搜索群聊消息")}">${ICON_SEARCH}</button>
             <button id="mobile-group-tools-toggle-btn" class="wx-hdr-btn icon-only ${mobileGroupHeaderMenuOpen ? "active" : ""}" type="button" title="${tHtml("群成员与工具")}">${ICON_MORE_DOTS}</button>
           </div>
         `
@@ -20606,15 +20688,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       ${/* Stack v0.5.7: the permanent mode panel above the chat is gone on
         mobile — the active mode lives as a pill in the header; tapping it
         opens the mode bottom sheet (modal "group-mode"). */ ""}
-      ${
-        groupSearchOpen && !isMobile
-          ? `<div class="chat-search-bar">
-              <input id="group-search-input" type="search" enterkeyhint="search" class="chat-search-input" placeholder="${tHtml("搜索当前群聊消息内容或成员名称…")}" value="${escapeHtml(groupSearchQuery)}" />
-              ${groupQ ? `<span class="chat-search-count">${tHtml("匹配 {0} / {1}", visibleGroupMessages.length, activeGroup.messages.length)}</span>` : ""}
-              <button id="group-search-clear-btn" class="mini-link-btn" type="button">${tHtml("关闭")}</button>
-            </div>`
-          : ""
-      }
+      ${groupChatSearch.open && !isMobile ? `<div class="stack-search-bar-under">${groupSearchRowHtml}</div>` : ""}
       <div class="chat-messages-wrap"><div class="group-messages" data-chat-scroll-key="${escapeHtml(groupChatScrollKey(activeGroup.id))}">${readyBannerHtml}${msgsHtml}</div>${renderChatJumpPillHtml(groupChatScrollKey(activeGroup.id), visibleGroupMessages.length)}</div>
       <div class="group-composer ${!isMobile ? "wx-group-composer" : ""}">
         ${
@@ -21354,6 +21428,8 @@ function render(): void {
     "pool-timezone-input",
     "pool-sub-url-input",
     "pool-sub-filter-input",
+    "diag-log-filter-input",
+    "ext-agent-model-search",
   ]);
   // Stack v0.5.71 tahap 3: capture the focused composer's live
   // value into its draft map before innerHTML destroys the node
@@ -22228,10 +22304,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   );
 
-  document.querySelector("#mobile-messages-search-clear")?.addEventListener("click", () => {
-    cancelDebouncedSearchInput("mobile-messages-search");
+  bindSearchClearButton("mobile-messages-search-clear", "mobile-messages-search", () => {
     mobileMessagesQuery = "";
-    rerenderPreservingScroll();
   });
 
   bindDebouncedSearchInput(
@@ -22245,10 +22319,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   );
 
-  document.querySelector("#mobile-contact-search-clear")?.addEventListener("click", () => {
-    cancelDebouncedSearchInput("mobile-contact-search");
+  bindSearchClearButton("mobile-contact-search-clear", "mobile-contact-search", () => {
     mobileContactQuery = "";
-    rerenderPreservingScroll();
   });
 
   // Stack v0.5.14 (Kontak refresh) + v0.5.73 tahap 8: live quota
@@ -22331,10 +22403,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   );
 
-  document.querySelector("#desktop-search-clear")?.addEventListener("click", () => {
-    cancelDebouncedSearchInput("desktop-search-input");
+  bindSearchClearButton("desktop-search-clear", "desktop-search-input", () => {
     desktopSearchQuery = "";
-    rerenderPreservingScroll();
   });
 
   document.querySelector("#desktop-quick-plus-btn")?.addEventListener("click", (ev) => {
@@ -22710,7 +22780,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const target = ev.target as HTMLElement | null;
       if (
         target?.closest(
-          "button, a, input, textarea, select, [role='button'], [role='menu'], .wx-search-box, .wx-mode-seg, .wx-pane-toggle-group, .wx-col-resizer"
+          "button, a, input, textarea, select, [role='button'], [role='menu'], .stack-search, .wx-mode-seg, .wx-pane-toggle-group, .wx-col-resizer"
         )
       ) {
         return;
@@ -24839,12 +24909,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
 
   document.querySelector("#group-search-toggle-btn")?.addEventListener("click", () => {
-    groupSearchOpen = !groupSearchOpen;
-    if (!groupSearchOpen) {
-      groupSearchQuery = "";
+    if (groupChatSearch.open) {
+      cancelDebouncedSearchInput("group-search-input");
+      closeChatSearch(groupChatSearch);
+    } else {
+      groupChatSearch.open = true;
     }
     rerenderPreservingScroll();
-    if (groupSearchOpen) {
+    if (groupChatSearch.open) {
       document.querySelector<HTMLInputElement>("#group-search-input")?.focus({ preventScroll: true });
     }
   });
@@ -24860,17 +24932,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector<HTMLInputElement>("#group-search-input"),
     {
       apply: (value) => {
-        groupSearchQuery = value;
+        groupChatSearch.query = value;
       },
-      current: () => groupSearchQuery,
+      current: () => groupChatSearch.query,
     }
   );
 
+  // Chevron = close the mode; × inside the field = query only.
   document.querySelector("#group-search-clear-btn")?.addEventListener("click", () => {
     cancelDebouncedSearchInput("group-search-input");
-    groupSearchOpen = false;
-    groupSearchQuery = "";
+    closeChatSearch(groupChatSearch);
     rerenderPreservingScroll();
+  });
+  bindSearchClearButton("group-search-query-clear-btn", "group-search-input", () => {
+    clearChatSearchQuery(groupChatSearch);
   });
 
   document.querySelector("#group-export-md-btn")?.addEventListener("click", () => {
@@ -27230,6 +27305,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         },
       }
     );
+    bindSearchClearButton("pool-sub-filter-clear-btn", "pool-sub-filter-input", () => {
+      if (modal.kind === "proxy-pool") modal.subFilterDraft = "";
+    });
     document.querySelector("#pool-sub-fetch-btn")?.addEventListener("click", async () => {
       const cur = modal;
       if (cur.kind !== "proxy-pool" || cur.subFetching || cur.saving || cur.testing) return;
@@ -27659,12 +27737,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     };
 
     document.querySelector("#direct-search-toggle-btn")?.addEventListener("click", () => {
-      directSearchOpen = !directSearchOpen;
-      if (!directSearchOpen) {
-        directSearchQuery = "";
+      if (directChatSearch.open) {
+        cancelDebouncedSearchInput("direct-search-input");
+        closeChatSearch(directChatSearch);
+      } else {
+        directChatSearch.open = true;
       }
       rerenderPreservingScroll();
-      if (directSearchOpen) {
+      if (directChatSearch.open) {
         document.querySelector<HTMLInputElement>("#direct-search-input")?.focus({ preventScroll: true });
       }
     });
@@ -27673,16 +27753,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       document.querySelector<HTMLInputElement>("#direct-search-input"),
       {
         apply: (value) => {
-          directSearchQuery = value;
+          directChatSearch.query = value;
         },
-        current: () => directSearchQuery,
+        current: () => directChatSearch.query,
       }
     );
     document.querySelector("#direct-search-clear-btn")?.addEventListener("click", () => {
       cancelDebouncedSearchInput("direct-search-input");
-      directSearchOpen = false;
-      directSearchQuery = "";
+      closeChatSearch(directChatSearch);
       rerenderPreservingScroll();
+    });
+    bindSearchClearButton("direct-search-query-clear-btn", "direct-search-input", () => {
+      clearChatSearchQuery(directChatSearch);
     });
     document
       .querySelectorAll<HTMLElement>("#direct-export-md-btn, [data-direct-export]")
@@ -28807,10 +28889,28 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   // Stack v0.5.26 (W4/B8): text filter — updates the <pre> in place
   // (no re-render, so the input keeps focus); the same filter is
   // applied by diagLogVisibleText() on the next full render.
-  document.querySelector("#diag-log-filter-input")?.addEventListener("input", (event) => {
-    diagLogFilter = (event.currentTarget as HTMLInputElement).value;
-    const pre = document.querySelector(".diag-log-pre");
-    if (pre) pre.textContent = diagLogVisibleText();
+  // Stack v0.5.75 tahap 4: diag filter joins the shared debounced
+  // binder (was a raw input listener: no IME guard, Enter did
+  // nothing). Partial update swaps only the <pre> text, so it
+  // still feels live and the input node is never touched.
+  bindDebouncedSearchInput(
+    "diag-log-filter-input",
+    document.querySelector<HTMLInputElement>("#diag-log-filter-input"),
+    {
+      apply: (value) => {
+        diagLogFilter = value;
+      },
+      current: () => diagLogFilter,
+      renderResults: () => {
+        const pre = document.querySelector(".diag-log-pre");
+        if (!pre) return false;
+        pre.textContent = diagLogVisibleText();
+        return true;
+      },
+    }
+  );
+  bindSearchClearButton("diag-log-filter-clear-btn", "diag-log-filter-input", () => {
+    diagLogFilter = "";
   });
   document.querySelector("#diag-log-expand-btn")?.addEventListener("click", () => {
     diagLogExpanded = !diagLogExpanded;
@@ -30408,41 +30508,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       render();
     }
   });
-  document
-    .querySelector<HTMLInputElement>("#ext-agent-model-search")
-    ?.addEventListener("input", (ev) => {
-      const form = currentExtForm();
-      if (!form) return;
-      form.modelSearchDraft = (ev.currentTarget as HTMLInputElement).value;
-      // Re-render only the list rows so the search input keeps focus.
-      const listEl = document.querySelector(".ext-model-list");
-      const list = form.modelList ?? [];
-      const q = form.modelSearchDraft.trim().toLowerCase();
-      const shown = (q ? list.filter((m) => m.toLowerCase().includes(q)) : list).slice(0, 200);
-      if (listEl) {
-        listEl.innerHTML =
-          shown
-            .map(
-              (m) =>
-                `<button class="ext-model-item ${m === form.modelDraft.trim() ? "selected" : ""}" data-pick-model="${escapeHtml(m)}" type="button">${escapeHtml(m)}</button>`
-            )
-            .join("") ||
-          `<div class="modal-hint">${escapeHtml(t("No models match your search"))}</div>`;
-        bindModelPickButtons();
-      }
-    });
-  document
-    .querySelector("#ext-agent-model-dropdown-btn")
-    ?.addEventListener("click", () => {
-      const form = currentExtForm();
-      if (!form || form.saving) return;
-      form.modelDropdownOpen = !form.modelDropdownOpen;
-      render();
-      if (form.modelDropdownOpen) {
-        document.querySelector<HTMLInputElement>("#ext-agent-model-search")?.focus({ preventScroll: true });
-      }
-    });
-  bindModelDropdownOutsideOnce();
   const bindModelPickButtons = () => {
     document.querySelectorAll<HTMLElement>("[data-pick-model]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -30455,6 +30520,55 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
   };
+  // Stack v0.5.75 tahap 4: model search joins the shared debounced
+  // binder (was a raw input listener: no debounce/IME guard, no
+  // Enter flush). Partial update swaps only the list rows.
+  bindDebouncedSearchInput(
+    "ext-agent-model-search",
+    document.querySelector<HTMLInputElement>("#ext-agent-model-search"),
+    {
+      apply: (value) => {
+        const form = currentExtForm();
+        if (form) form.modelSearchDraft = value;
+      },
+      current: () => currentExtForm()?.modelSearchDraft ?? "",
+      canRender: () => Boolean(currentExtForm()),
+      renderResults: () => {
+        const form = currentExtForm();
+        const listEl = document.querySelector(".ext-model-list");
+        if (!form || !listEl) return false;
+        const list = form.modelList ?? [];
+        const q = (form.modelSearchDraft ?? "").trim().toLowerCase();
+        const shown = (q ? list.filter((m) => m.toLowerCase().includes(q)) : list).slice(0, 200);
+        listEl.innerHTML =
+          shown
+            .map(
+              (m) =>
+                `<button class="ext-model-item ${m === form.modelDraft.trim() ? "selected" : ""}" data-pick-model="${escapeHtml(m)}" type="button">${escapeHtml(m)}</button>`
+            )
+            .join("") ||
+          `<div class="modal-hint">${escapeHtml(t("No models match your search"))}</div>`;
+        bindModelPickButtons();
+        return true;
+      },
+    }
+  );
+  bindSearchClearButton("ext-agent-model-search-clear-btn", "ext-agent-model-search", () => {
+    const form = currentExtForm();
+    if (form) form.modelSearchDraft = "";
+  });
+  document
+    .querySelector("#ext-agent-model-dropdown-btn")
+    ?.addEventListener("click", () => {
+      const form = currentExtForm();
+      if (!form || form.saving) return;
+      form.modelDropdownOpen = !form.modelDropdownOpen;
+      render();
+      if (form.modelDropdownOpen) {
+        document.querySelector<HTMLInputElement>("#ext-agent-model-search")?.focus({ preventScroll: true });
+      }
+    });
+  bindModelDropdownOutsideOnce();
   bindModelPickButtons();
 
   document.querySelector("#ext-agent-save-btn")?.addEventListener("click", async () => {
@@ -30574,6 +30688,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       },
     }
   );
+
+  bindSearchClearButton("modal-group-search-clear-btn", "modal-group-search-input", () => {
+    groupMemberSearchQuery = "";
+  });
 
   /** Stack v0.5.7 (item 8): pick a group photo from the gallery. The
    * image is cropped to a square in JS and stored locally on the phone. */
@@ -31410,6 +31528,7 @@ function androidBackTopLayer(f: {
   modal: boolean;
   groupTools: boolean;
   groupSearch: boolean;
+  directSearch: boolean;
   targetPopover: boolean;
   quickMenu: boolean;
   groupStage: boolean;
@@ -31427,6 +31546,10 @@ function androidBackTopLayer(f: {
   if (f.directMenu) return "direct-menu";
   if (f.groupMenu) return "group-menu";
   if (f.modelDropdown) return "model-dropdown";
+  // Direct/API/CLI chat is a fullscreen modal on mobile — its
+  // search layer must pop before the modal or one back press
+  // closes the whole chat with the query still armed.
+  if (f.directSearch) return "direct-search";
   if (f.modal) return "modal";
   if (f.groupTools) return "group-tools";
   if (f.groupSearch) return "group-search";
@@ -31456,7 +31579,8 @@ function handleAndroidBackPress(): "handled" | "exit" {
     modelDropdown: Boolean(extFormForBack?.modelDropdownOpen),
     modal: modal.kind !== "none",
     groupTools: mobileGroupToolsOpen,
-    groupSearch: groupSearchOpen,
+    groupSearch: groupChatSearch.open,
+    directSearch: directChatSearch.open,
     targetPopover: groupTargetPopoverOpen,
     quickMenu: mobileQuickMenuOpen,
     groupStage:
@@ -31524,7 +31648,15 @@ function handleAndroidBackPress(): "handled" | "exit" {
       render();
       return "handled";
     case "group-search":
-      groupSearchOpen = false;
+      // closeChatSearch also clears the query — the old code only
+      // hid the bar and left the list filtered with no way out.
+      cancelDebouncedSearchInput("group-search-input");
+      closeChatSearch(groupChatSearch);
+      render();
+      return "handled";
+    case "direct-search":
+      cancelDebouncedSearchInput("direct-search-input");
+      closeChatSearch(directChatSearch);
       render();
       return "handled";
     case "target-popover":

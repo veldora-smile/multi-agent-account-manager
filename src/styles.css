@@ -4529,31 +4529,186 @@ body {
   font-weight: 600;
 }
 
-.chat-search-bar {
+/* ===== Stack v0.5.75 tahap 4: ONE search bar, every surface =====
+   Pill (r999) everywhere; variants differ only in height/font:
+   list 46/15 (mobile Messages/Kontak), chat 40/14 mobile and
+   32/12.5 desktop, modal 40/14, desktop list 32/12.5. The × is
+   inside the field and clears the query only; closing the mode
+   is the separate chevron (.stack-search-close) / Android back. */
+.stack-search {
   display: flex;
   align-items: center;
+  gap: 7px;
+  flex: 1;
+  min-width: 0;
+  border-radius: 999px;
+  border: 1px solid var(--border, var(--border-subtle));
+  background: var(--bg-panel, var(--list-bg));
+  color: var(--text-main);
+  padding: 0 8px 0 14px;
+  box-sizing: border-box;
+}
+.stack-search:focus-within {
+  border-color: var(--wx-mob-accent, var(--primary));
+  box-shadow: 0 0 0 2px var(--wx-mob-accent-soft, rgba(94, 122, 99, 0.18));
+}
+.stack-search-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--text-muted, var(--text-sub));
+}
+.stack-search-input {
+  flex: 1;
+  min-width: 0;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font-size: 14px;
+  user-select: text;
+  -webkit-user-select: text;
+}
+.stack-search-input::placeholder {
+  color: var(--text-muted, var(--text-sub));
+  opacity: 1;
+}
+.stack-search-clear {
+  flex: 0 0 auto;
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: var(--text-muted, var(--text-sub));
+  font-size: 16px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+.stack-search-clear:active {
+  background: var(--card-hover, rgba(127, 127, 127, 0.16));
+}
+.stack-search--list {
+  flex: none;
+  height: 46px;
+  margin: 4px 16px 10px;
+  padding: 0 10px 0 16px;
+  background: var(--wx-mob-search-bg, var(--list-bg));
+  border: none;
+  color: var(--wx-mob-text, var(--text-main));
+}
+.stack-search--list .stack-search-icon {
+  color: var(--wx-mob-accent, var(--text-muted));
+}
+.stack-search--list .stack-search-input {
+  font-size: 15px;
+}
+.stack-search--list .stack-search-input::placeholder {
+  color: var(--wx-mob-muted, var(--text-muted));
+}
+.stack-search--chat {
+  height: 40px;
+  background: var(--wx-mob-search-bg, var(--bg-panel));
+  border: none;
+  color: var(--wx-mob-text, var(--text-main));
+}
+.stack-search--chat .stack-search-input {
+  font-size: 14px;
+}
+.wx-desktop .stack-search--chat,
+.wx-desktop .stack-search--desktop {
+  height: 32px;
+}
+.wx-desktop .stack-search--chat .stack-search-input,
+.wx-desktop .stack-search--desktop .stack-search-input {
+  font-size: 12.5px;
+}
+.stack-search--desktop {
+  background: var(--wx-input-bg, var(--bg-panel));
+  border: none;
+  color: var(--wx-text, var(--text-main));
+}
+.stack-search--modal {
+  height: 40px;
+  width: 100%;
+  background: var(--bg-panel, #f8f8f6);
+}
+.stack-search--pool {
+  width: auto;
+  flex: 1 1 150px;
+  min-width: 150px;
+}
+.stack-search--diag {
+  margin-bottom: 8px;
+}
+.stack-search-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+  flex-wrap: wrap;
+}
+.stack-search-row--desktop {
+  height: 52px;
+  flex: 0 0 52px;
+  padding: 10px 10px 10px var(--wx-list-search-pl, 10px);
+  flex-wrap: nowrap;
   gap: 8px;
+  background: var(--wx-list-bg);
+  border-bottom: 1px solid var(--wx-border);
+  box-sizing: border-box;
+}
+.stack-search-row--chat .stack-search {
+  flex: 1 1 140px;
+}
+.stack-search-close {
+  flex: 0 0 40px;
+  width: 40px;
+  height: 40px;
+  border: none;
+  border-radius: 50%;
+  background: var(--wx-mob-accent-soft, var(--card-hover));
+  color: var(--wx-mob-accent, var(--text-main));
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: 0;
+}
+.wx-desktop .stack-search-close {
+  flex-basis: 32px;
+  width: 32px;
+  height: 32px;
+}
+.stack-search-count {
+  font-size: 11.5px;
+  color: var(--text-sub);
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-variant-numeric: tabular-nums;
+}
+.stack-search-bar-under {
   padding: 7px 16px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-surface);
 }
-
-.chat-search-input {
-  flex: 1;
-  min-width: 0;
-  height: 28px;
-  padding: 0 10px;
-  border-radius: 7px;
-  border: 1px solid var(--border-strong);
-  background: var(--bg-panel);
-  color: var(--text-main);
-  font-size: 12px;
+/* Mobile chat header pill grows/wraps while searching so the
+   count + navigate controls can drop to a second row instead of
+   crushing the field (grup + direct, same pattern). */
+.wx-mobile .wx-mob-group-header.is-searching,
+.wx-mobile .wx-mob-chat-header.is-searching {
+  height: auto;
+  min-height: 56px;
+  max-height: none;
+  border-radius: 28px;
 }
-
-.chat-search-count {
-  font-size: 11px;
-  color: var(--text-sub);
-  white-space: nowrap;
+.wx-mobile .wx-mob-group-header.is-searching .wx-mob-group-top-row {
+  height: auto;
+  min-height: 40px;
 }
 
 .direct-attach-row {
@@ -6850,25 +7005,6 @@ body {
   flex-shrink: 0;
 }
 
-.mobile-search-bar {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  margin: 8px 12px 4px;
-  padding: 0 11px;
-  height: 34px;
-  border-radius: 10px;
-  background: var(--list-bg);
-  border: 1px solid var(--border);
-  flex-shrink: 0;
-}
-
-.mobile-search-icon {
-  display: inline-flex;
-  color: var(--text-muted);
-  flex-shrink: 0;
-}
-
 /* Stack v0.5.71 tahap 4: search inputs are type=search (search key
    on the IME); hide the native clear button — surfaces that want
    one render their own, the rest must not grow a second. */
@@ -6876,16 +7012,6 @@ input[type="search"]::-webkit-search-cancel-button,
 input[type="search"]::-webkit-search-decoration {
   -webkit-appearance: none;
   appearance: none;
-}
-
-.mobile-search-input {
-  flex: 1;
-  min-width: 0;
-  border: none;
-  outline: none;
-  background: transparent;
-  color: var(--text-main);
-  font-size: 13.5px;
 }
 
 .mobile-im-scroll {
@@ -7590,62 +7716,6 @@ input[type="search"]::-webkit-search-decoration {
   width: 0;
   flex: 0 0 0px;
   border-right-width: 0;
-}
-
-.wx-search-bar {
-  height: 52px;
-  flex: 0 0 52px;
-  padding: 10px 10px 10px var(--wx-list-search-pl, 10px);
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  background: var(--wx-list-bg);
-  border-bottom: 1px solid var(--wx-border);
-}
-
-.wx-search-box {
-  flex: 1;
-  min-width: 0;
-  height: 30px;
-  background: var(--wx-input-bg);
-  border-radius: 6px;
-  display: flex;
-  align-items: center;
-  padding: 0 8px;
-  gap: 6px;
-}
-
-.wx-search-icon {
-  color: var(--wx-text-muted);
-  display: inline-flex;
-  align-items: center;
-  flex-shrink: 0;
-}
-
-.wx-search-input {
-  flex: 1;
-  min-width: 0;
-  border: none;
-  background: transparent;
-  color: var(--wx-text);
-  font-size: 12.5px;
-  outline: none;
-  user-select: text;
-  -webkit-user-select: text;
-}
-
-.wx-search-input::placeholder {
-  color: var(--wx-text-muted);
-}
-
-.wx-search-clear {
-  border: none;
-  background: transparent;
-  color: var(--wx-text-muted);
-  cursor: pointer;
-  font-size: 15px;
-  line-height: 1;
-  padding: 0 2px;
 }
 
 .wx-plus-btn {
@@ -10350,29 +10420,6 @@ input[type="search"]::-webkit-search-decoration {
   background: var(--wx-mob-active);
 }
 
-/* ---- Search: full pill ---- */
-.wx-mobile .wx-mob-search-bar {
-  margin: 4px 16px 10px;
-  padding: 0 16px;
-  height: 46px;
-  border-radius: 999px;
-  background: var(--wx-mob-search-bg);
-  border: none;
-  gap: 9px;
-}
-
-.wx-mobile .wx-mob-search-bar .mobile-search-icon {
-  color: var(--wx-mob-accent);
-}
-
-.wx-mobile .wx-mob-search-bar .mobile-search-input {
-  font-size: 15px;
-}
-
-.wx-mobile .wx-mob-search-bar .mobile-search-input::placeholder {
-  color: var(--wx-mob-muted);
-}
-
 /* ---- Filter pills: chunky chips, sage active ---- */
 .wx-chat-filter-bar.is-mobile {
   flex-wrap: nowrap;
@@ -10897,24 +10944,6 @@ input[type="search"]::-webkit-search-decoration {
   padding: 0 12px;
   font-size: 12px;
   border-radius: 999px;
-}
-
-/* Stack v0.5.26 (W4/B8): taller log viewport (was 280 px), a text
- * filter, and an expanded overlay mode for long logs. */
-.wx-mobile .diag-log-filter {
-  width: 100%;
-  height: 36px;
-  margin-bottom: 8px;
-  padding: 0 12px;
-  border-radius: 999px;
-  border: 1px solid var(--wx-mob-divider);
-  background: var(--wx-mob-surface);
-  color: var(--wx-mob-text);
-  font-size: 13px;
-  outline: none;
-}
-.wx-mobile .diag-log-filter:focus {
-  border-color: var(--wx-mob-accent, #5e7a63);
 }
 
 .wx-mobile .diag-log-pre {
@@ -11599,7 +11628,7 @@ body.wx-col-resizing * {
 
 .desktop-shell.wx-layout-animating .wx-rail,
 .desktop-shell.wx-layout-animating .wx-middle-col,
-.desktop-shell.wx-layout-animating .wx-search-bar,
+.desktop-shell.wx-layout-animating .stack-search-row--desktop,
 .desktop-shell.wx-layout-animating .wx-stage-header,
 .desktop-shell.wx-layout-animating .wx-stage-drag-bar,
 .desktop-shell.wx-layout-animating .group-chat-header,
@@ -12072,7 +12101,7 @@ body.wx-col-resizing * {
   row-gap: 6px;
 }
 
-.pool-sub-filter-row .modal-input {
+.pool-sub-filter-row .stack-search {
   min-width: 150px;
 }
 
@@ -12729,54 +12758,6 @@ body.wx-col-resizing * {
   border-color: #8fb398;
   color: #14231a;
 }
-.wx-mobile .wx-mob-group-search {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  flex: 1;
-}
-.wx-mobile .wx-mob-group-search-input {
-  flex: 1;
-  min-width: 0;
-  height: 32px;
-  padding: 0 12px;
-  border: none;
-  border-radius: 999px;
-  background: var(--wx-mob-surface);
-  color: var(--wx-mob-text);
-  font-size: 13.5px;
-  outline: none;
-}
-.wx-mobile .wx-mob-group-search-input:focus {
-  box-shadow: 0 0 0 2px var(--wx-mob-accent);
-}
-/* Stack v0.5.9 (C-2): the clear button had no CSS at all (bare ~15x20px glyph). */
-.wx-mobile .wx-mob-group-search-close {
-  width: 32px;
-  height: 32px;
-  min-width: 32px;
-  flex-shrink: 0;
-  border-radius: 50%;
-  border: none;
-  background: transparent;
-  color: var(--wx-mob-sub);
-  font-size: 20px;
-  line-height: 1;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-}
-.wx-mobile .wx-mob-group-search-close:active {
-  background: var(--wx-mob-surface);
-}
-.wx-mobile .wx-mob-group-search-count {
-  flex-shrink: 0;
-  font-size: 11px;
-  color: var(--wx-mob-sub);
-  white-space: nowrap;
-}
-
 /* --- 2. Mode segmented control under the header (mobile) --- */
 .group-mode-bar {
   display: flex;
@@ -16145,7 +16126,7 @@ button.direct-msg-quote {
 :root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.group-msg-name, .group-chat-title, .cue-direct-name, .wx-mob-group-title) {
   color: var(--chat-tone-text);
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.cue-direct-sub, .wx-group-count-txt, .group-chip-provider, .group-composer-hint, .chat-search-count) {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.cue-direct-sub, .wx-group-count-txt, .group-chip-provider, .group-composer-hint, .stack-search-count) {
   color: var(--chat-tone-sub);
 }
 :root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.group-provider-tag, .chat-time-divider span, .group-target-chip, .group-member-chip, .group-reply-preview, .direct-attach-chip) {
@@ -16162,12 +16143,12 @@ button.direct-msg-quote {
   color: var(--chat-tone-sub);
 }
 /* Composer text + placeholder on a tone surface. */
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.group-chat-input, .chat-search-input, .wx-mob-group-search-input) {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.group-chat-input) {
   background: var(--chat-tone-surface);
   color: var(--chat-tone-text);
   border-color: var(--chat-tone-divider);
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.group-chat-input, .chat-search-input, .wx-mob-group-search-input)::placeholder {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.group-chat-input)::placeholder {
   color: var(--chat-tone-muted);
   opacity: 1;
 }
@@ -16180,10 +16161,23 @@ button.direct-msg-quote {
 :root[data-chat-bg-tone] .wx-mobile .group-input-row .group-chat-input {
   background: transparent;
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.chat-search-bar, .wx-mob-group-search, .group-mention-menu) {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.stack-search-bar-under, .group-mention-menu) {
   background: var(--chat-tone-surface);
   color: var(--chat-tone-text);
   border-color: var(--chat-tone-divider);
+}
+/* Stack v0.5.75 tahap 4: the shared search pill + chevron on a
+   chat-background tone (replaces the old per-surface overrides). */
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) .stack-search--chat {
+  background: var(--chat-tone-surface);
+  color: var(--chat-tone-text);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) .stack-search--chat .stack-search-input::placeholder {
+  color: var(--chat-tone-muted);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) .stack-search-close {
+  background: var(--chat-tone-accent-soft);
+  color: var(--chat-tone-accent);
 }
 /* Banners + Ngobrol bar: solid tone chip, readable on any preset. */
 :root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.group-ready-banner, .ngobrol-progress-bar) {
