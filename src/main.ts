@@ -731,11 +731,110 @@ let directSearchOpen = false;
 let directSearchQuery = "";
 let groupSearchOpen = false;
 let groupSearchQuery = "";
-/** Stack v0.5.9 (C-1): debounce timers for the live search inputs — every
- * keystroke used to trigger a full re-render (and the recreated <input> lost
- * focus), which made fast typing feel stuck on Android WebView. */
-let groupSearchDebounce: ReturnType<typeof setTimeout> | null = null;
-let groupMemberSearchDebounce: ReturnType<typeof setTimeout> | null = null;
+/** Stack v0.5.70 (lag/double ngetik): global IME composition tracker.
+ * render() rebuilds #app wholesale, destroying the focused input node;
+ * landing mid-composition (Gboard) breaks the composition and the IME
+ * re-commits it — the double-typing mechanism. Snapshot renders check
+ * isAnyInputComposing() and defer until composition ends, whichever
+ * field it is in (search, composer, modal). */
+const composingElements = new Set<EventTarget>();
+document.addEventListener(
+  "compositionstart",
+  (ev) => {
+    if (ev.target) composingElements.add(ev.target);
+  },
+  true
+);
+document.addEventListener(
+  "compositionend",
+  (ev) => {
+    if (ev.target) composingElements.delete(ev.target);
+  },
+  true
+);
+function isAnyInputComposing(): boolean {
+  for (const el of composingElements) {
+    if (el instanceof Element && !el.isConnected) composingElements.delete(el);
+  }
+  return composingElements.size > 0;
+}
+
+/** Stack v0.5.70 (lag/double ngetik): one debounced + IME-guarded
+ * binding for every live search input. Before this, five search bars
+ * re-rendered the whole app per keystroke with no debounce and no
+ * composition guard (only group search debounced, still unguarded).
+ * The query state updates immediately on input; only the render is
+ * deferred — 150 ms debounce, coalesced into one rAF, suppressed
+ * while composing and flushed once on compositionend. render()
+ * itself restores focus + caret for these input ids, captured fresh
+ * from the live node at render time. */
+const searchInputDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const searchInputComposing = new Set<string>();
+function cancelDebouncedSearchInput(key: string): void {
+  const timer = searchInputDebounceTimers.get(key);
+  if (timer !== undefined) {
+    clearTimeout(timer);
+    searchInputDebounceTimers.delete(key);
+  }
+}
+function bindDebouncedSearchInput(
+  key: string,
+  input: HTMLInputElement | null,
+  opts: {
+    apply: (value: string) => void;
+    current: () => string;
+    render?: () => void;
+    canRender?: () => boolean;
+  }
+): void {
+  if (!input) return;
+  const schedule = (delayMs = 150): void => {
+    cancelDebouncedSearchInput(key);
+    searchInputDebounceTimers.set(
+      key,
+      setTimeout(() => {
+        searchInputDebounceTimers.delete(key);
+        // Composition started after scheduling: compositionend
+        // flushes. Checked globally (not just this key) so a stale
+        // per-key flag from a node destroyed mid-composition can
+        // never suppress this search's renders forever — the global
+        // tracker prunes disconnected elements.
+        if (isAnyInputComposing()) return;
+        if (opts.canRender && !opts.canRender()) return;
+        requestAnimationFrame(() => {
+          if (isAnyInputComposing()) return;
+          if (opts.canRender && !opts.canRender()) return;
+          (opts.render ?? rerenderPreservingScroll)();
+        });
+      }, delayMs)
+    );
+  };
+  input.addEventListener("compositionstart", () => {
+    searchInputComposing.add(key);
+  });
+  input.addEventListener("compositionend", () => {
+    searchInputComposing.delete(key);
+    if (input.value !== opts.current()) opts.apply(input.value);
+    // Flush once with the committed text (renders were suppressed
+    // while composing). A duplicate input event with the same value
+    // afterwards is skipped by the unchanged check below.
+    schedule(0);
+  });
+  input.addEventListener("blur", () => {
+    searchInputComposing.delete(key);
+  });
+  input.addEventListener("input", (ev) => {
+    // A plain (non-composing) input event proves no composition is
+    // active on this node, whatever a stale flag says.
+    if ((ev as InputEvent).isComposing === false) searchInputComposing.delete(key);
+    const composing =
+      searchInputComposing.has(key) || (ev as InputEvent).isComposing === true;
+    if (!composing && input.value === opts.current()) return;
+    opts.apply(input.value);
+    if (composing) return;
+    schedule();
+  });
+}
 /** Stack v0.5.5: per-group dismissal of the slim "group ready" banner (in-memory only). */
 const dismissedGroupReadyBanner = new Set<string>();
 /** Stack v0.5.8: per-group expansion of the capped empty-state member list (in-memory only). */
@@ -995,10 +1094,22 @@ function makeSearchSnippet(content: string, queryLower: string): string {
   return `${start > 0 ? "…" : ""}${flat.slice(start, end)}${end < flat.length ? "…" : ""}`;
 }
 
-function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limit = 24): GlobalSearchHit[] {
+function searchAllMessages(
+  state: ManagerSnapshot,
+  rawQuery: string,
+  limit = 24,
+  // Stack v0.5.70: caller filter (platform pill) applied BEFORE the
+  // limit slice, so filtered-out hits no longer push valid hits past
+  // the cut. Archive-mode filtering joins this predicate in tahap 3.
+  acceptHit?: (hit: GlobalSearchHit) => boolean
+): GlobalSearchHit[] {
   const q = rawQuery.trim().toLowerCase();
-  if (!q) return [];
-  const hits: GlobalSearchHit[] = [];
+  // Stack v0.5.70: content search needs 2+ characters — a 1-char query
+  // matched nearly every message and paid a full-history scan +
+  // snippet build per keystroke for noise. Chat/account name
+  // filtering (the entry list) still reacts to 1 character.
+  if (q.length < 2) return [];
+  const hits: Array<{ hit: GlobalSearchHit; content: string }> = [];
   const provMap = new Map(state.providers.map((p) => [p.id, p]));
   const accMap = new Map(state.accounts.map((a) => [`${a.providerId}:${a.uuid}`, a]));
   const extMap = new Map((state.externalAgents ?? []).map((e) => [e.id, e]));
@@ -1007,15 +1118,17 @@ function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limit = 24)
     for (let i = g.messages.length - 1; i >= 0; i -= 1) {
       const m = g.messages[i];
       if (!m.content || !m.content.toLowerCase().includes(q)) continue;
-      hits.push({
+      const hit: GlobalSearchHit = {
         kind: "group",
         groupId: g.id,
         msgId: m.id,
         title: g.name,
         badge: m.senderName || (m.role === "user" ? t("我") : t("群聊")),
-        snippet: makeSearchSnippet(m.content, q),
+        snippet: "",
         createdAtMs: m.createdAtMs,
-      });
+      };
+      if (acceptHit && !acceptHit(hit)) continue;
+      hits.push({ hit, content: m.content });
     }
   }
 
@@ -1030,7 +1143,7 @@ function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limit = 24)
     for (let i = dc.messages.length - 1; i >= 0; i -= 1) {
       const m = dc.messages[i];
       if (!m.content || !m.content.toLowerCase().includes(q)) continue;
-      hits.push({
+      const hit: GlobalSearchHit = {
         kind: "direct",
         providerId: pid,
         accountUuid: dc.accountUuid,
@@ -1038,15 +1151,17 @@ function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limit = 24)
         msgId: m.id,
         title,
         badge,
-        snippet: makeSearchSnippet(m.content, q),
+        snippet: "",
         createdAtMs: m.createdAtMs,
-      });
+      };
+      if (acceptHit && !acceptHit(hit)) continue;
+      hits.push({ hit, content: m.content });
     }
     for (const topic of dc.archivedTopics ?? []) {
       for (let i = topic.messages.length - 1; i >= 0; i -= 1) {
         const m = topic.messages[i];
         if (!m.content || !m.content.toLowerCase().includes(q)) continue;
-        hits.push({
+        const hit: GlobalSearchHit = {
           kind: "direct",
           providerId: pid,
           accountUuid: dc.accountUuid,
@@ -1054,15 +1169,23 @@ function searchAllMessages(state: ManagerSnapshot, rawQuery: string, limit = 24)
           msgId: m.id,
           title: `${title} · ${topic.title}`,
           badge,
-          snippet: makeSearchSnippet(m.content, q),
+          snippet: "",
           createdAtMs: m.createdAtMs,
-        });
+        };
+        if (acceptHit && !acceptHit(hit)) continue;
+        hits.push({ hit, content: m.content });
       }
     }
   }
 
-  hits.sort((a, b) => b.createdAtMs - a.createdAtMs);
-  return hits.slice(0, limit);
+  hits.sort((a, b) => b.hit.createdAtMs - a.hit.createdAtMs);
+  // Stack v0.5.70: snippets (whitespace flatten + lowercase + slice
+  // over the full content) are built only for the hits that survive
+  // the limit, not for every match in history.
+  return hits.slice(0, limit).map(({ hit, content }) => {
+    hit.snippet = makeSearchSnippet(content, q);
+    return hit;
+  });
 }
 
 function collectDashboardAlertItems(state: ManagerSnapshot): Array<{
@@ -5391,7 +5514,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
   const archivedHeaderHtml = renderArchivedHeader(archivedCount);
 
   const searchHits = q
-    ? searchAllMessages(state, query).filter((h) => matchesChatFilterForHit(h, effectiveFilter))
+    ? searchAllMessages(state, query, 24, (h) => matchesChatFilterForHit(h, effectiveFilter))
     : [];
   const hitsHtml =
     searchHits.length > 0
@@ -13093,7 +13216,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
   const archivedHeaderHtml = renderArchivedHeader(archivedCount);
 
   const mobSearchHits = q
-    ? searchAllMessages(state, mobileMessagesQuery).filter((h) =>
+    ? searchAllMessages(state, mobileMessagesQuery, 24, (h) =>
         matchesChatFilterForHit(h, effectiveFilter)
       )
     : [];
@@ -18406,24 +18529,36 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
-  const mobileMsgSearchInput = document.querySelector<HTMLInputElement>("#mobile-messages-search");
-  mobileMsgSearchInput?.addEventListener("input", () => {
-    mobileMessagesQuery = mobileMsgSearchInput.value;
-    rerenderPreservingScroll();
-  });
+  bindDebouncedSearchInput(
+    "mobile-messages-search",
+    document.querySelector<HTMLInputElement>("#mobile-messages-search"),
+    {
+      apply: (value) => {
+        mobileMessagesQuery = value;
+      },
+      current: () => mobileMessagesQuery,
+    }
+  );
 
   document.querySelector("#mobile-messages-search-clear")?.addEventListener("click", () => {
+    cancelDebouncedSearchInput("mobile-messages-search");
     mobileMessagesQuery = "";
     rerenderPreservingScroll();
   });
 
-  const mobileSearchInput = document.querySelector<HTMLInputElement>("#mobile-contact-search");
-  mobileSearchInput?.addEventListener("input", () => {
-    mobileContactQuery = mobileSearchInput.value;
-    rerenderPreservingScroll();
-  });
+  bindDebouncedSearchInput(
+    "mobile-contact-search",
+    document.querySelector<HTMLInputElement>("#mobile-contact-search"),
+    {
+      apply: (value) => {
+        mobileContactQuery = value;
+      },
+      current: () => mobileContactQuery,
+    }
+  );
 
   document.querySelector("#mobile-contact-search-clear")?.addEventListener("click", () => {
+    cancelDebouncedSearchInput("mobile-contact-search");
     mobileContactQuery = "";
     rerenderPreservingScroll();
   });
@@ -18495,13 +18630,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
-  const desktopSearchInput = document.querySelector<HTMLInputElement>("#desktop-search-input");
-  desktopSearchInput?.addEventListener("input", () => {
-    desktopSearchQuery = desktopSearchInput.value;
-    rerenderPreservingScroll();
-  });
+  bindDebouncedSearchInput(
+    "desktop-search-input",
+    document.querySelector<HTMLInputElement>("#desktop-search-input"),
+    {
+      apply: (value) => {
+        desktopSearchQuery = value;
+      },
+      current: () => desktopSearchQuery,
+    }
+  );
 
   document.querySelector("#desktop-search-clear")?.addEventListener("click", () => {
+    cancelDebouncedSearchInput("desktop-search-input");
     desktopSearchQuery = "";
     rerenderPreservingScroll();
   });
@@ -20851,30 +20992,25 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
-  document.querySelector<HTMLInputElement>("#group-search-input")?.addEventListener("input", (ev) => {
-    // Stack v0.5.9 (C-1): debounce the full re-render and restore focus +
-    // caret afterwards — the render recreates the <input>, so without this
-    // fast typing loses focus on every keystroke.
-    const input = ev.currentTarget as HTMLInputElement;
-    groupSearchQuery = input.value;
-    const caret = input.selectionStart ?? input.value.length;
-    if (groupSearchDebounce) clearTimeout(groupSearchDebounce);
-    groupSearchDebounce = setTimeout(() => {
-      rerenderPreservingScroll();
-      const next = document.querySelector<HTMLInputElement>("#group-search-input");
-      if (next) {
-        next.focus();
-        const pos = Math.min(caret, next.value.length);
-        try {
-          next.setSelectionRange(pos, pos);
-        } catch {
-          /* input type does not support selection */
-        }
-      }
-    }, 180);
-  });
+  // Stack v0.5.9 (C-1) debounced this one first; v0.5.70 moves it onto
+  // the shared helper so it also gets the IME composition guard.
+  // Focus + caret restore is render()'s preserved-input path
+  // (group-search-input is in that id set), captured fresh at render
+  // time — the old manual refocus also fired when the user had
+  // already blurred within the debounce window.
+  bindDebouncedSearchInput(
+    "group-search-input",
+    document.querySelector<HTMLInputElement>("#group-search-input"),
+    {
+      apply: (value) => {
+        groupSearchQuery = value;
+      },
+      current: () => groupSearchQuery,
+    }
+  );
 
   document.querySelector("#group-search-clear-btn")?.addEventListener("click", () => {
+    cancelDebouncedSearchInput("group-search-input");
     groupSearchOpen = false;
     groupSearchQuery = "";
     rerenderPreservingScroll();
@@ -23189,11 +23325,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         modal.error = undefined;
       }
     });
-    document.querySelector<HTMLInputElement>("#pool-sub-filter-input")?.addEventListener("input", (ev) => {
-      if (modal.kind !== "proxy-pool") return;
-      modal.subFilterDraft = (ev.currentTarget as HTMLInputElement).value;
-      render();
-    });
+    bindDebouncedSearchInput(
+      "pool-sub-filter-input",
+      document.querySelector<HTMLInputElement>("#pool-sub-filter-input"),
+      {
+        apply: (value) => {
+          if (modal.kind === "proxy-pool") modal.subFilterDraft = value;
+        },
+        current: () => (modal.kind === "proxy-pool" ? modal.subFilterDraft : ""),
+        render: () => render(),
+        canRender: () => modal.kind === "proxy-pool",
+      }
+    );
     document.querySelector("#pool-sub-fetch-btn")?.addEventListener("click", async () => {
       const cur = modal;
       if (cur.kind !== "proxy-pool" || cur.subFetching || cur.saving || cur.testing) return;
@@ -23643,11 +23786,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         document.querySelector<HTMLInputElement>("#direct-search-input")?.focus();
       }
     });
-    document.querySelector<HTMLInputElement>("#direct-search-input")?.addEventListener("input", (ev) => {
-      directSearchQuery = (ev.currentTarget as HTMLInputElement).value;
-      rerenderPreservingScroll();
-    });
+    bindDebouncedSearchInput(
+      "direct-search-input",
+      document.querySelector<HTMLInputElement>("#direct-search-input"),
+      {
+        apply: (value) => {
+          directSearchQuery = value;
+        },
+        current: () => directSearchQuery,
+      }
+    );
     document.querySelector("#direct-search-clear-btn")?.addEventListener("click", () => {
+      cancelDebouncedSearchInput("direct-search-input");
       directSearchOpen = false;
       directSearchQuery = "";
       rerenderPreservingScroll();
@@ -26461,27 +26611,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       });
     });
 
-  /** Stack v0.5.5: live member filter inside the create/edit group modal. */
-  document.querySelector<HTMLInputElement>("#modal-group-search-input")?.addEventListener("input", (ev) => {
-    // Stack v0.5.9 (C-1): same debounce + focus restore as the group search.
-    const input = ev.currentTarget as HTMLInputElement;
-    groupMemberSearchQuery = input.value;
-    const caret = input.selectionStart ?? input.value.length;
-    if (groupMemberSearchDebounce) clearTimeout(groupMemberSearchDebounce);
-    groupMemberSearchDebounce = setTimeout(() => {
-      rerenderPreservingScroll();
-      const next = document.querySelector<HTMLInputElement>("#modal-group-search-input");
-      if (next) {
-        next.focus();
-        const pos = Math.min(caret, next.value.length);
-        try {
-          next.setSelectionRange(pos, pos);
-        } catch {
-          /* input type does not support selection */
-        }
-      }
-    }, 180);
-  });
+  /** Stack v0.5.5: live member filter inside the create/edit group
+   * modal. v0.5.70: shared debounced + IME-guarded binding like every
+   * other search (was debounce-only, manual refocus). */
+  bindDebouncedSearchInput(
+    "modal-group-search-input",
+    document.querySelector<HTMLInputElement>("#modal-group-search-input"),
+    {
+      apply: (value) => {
+        groupMemberSearchQuery = value;
+      },
+      current: () => groupMemberSearchQuery,
+    }
+  );
 
   /** Stack v0.5.7 (item 8): pick a group photo from the gallery. The
    * image is cropped to a square in JS and stored locally on the phone. */
@@ -27428,13 +27570,23 @@ async function bootstrap(): Promise<void> {
     if (pendingFullRenderTimer !== null) return;
     const now = Date.now();
     if (!chatScrollDeferStartedAt) chatScrollDeferStartedAt = now;
-    const delay = snapshotRenderDelayMs(now,
-      chatScrollActiveUntil,
-      gestureRenderHoldUntilMs, chatScrollDeferStartedAt
+    // Stack v0.5.70: an active IME composition in ANY field also
+    // defers the wholesale render — rebuilding #app destroys the
+    // composing input node and the IME re-commits (double typing).
+    // Unlike scroll/gesture this has no 900 ms starvation cap: a
+    // composition can legitimately last seconds, and the render
+    // always runs with the latest snapshot once it ends.
+    const delay = Math.max(
+      snapshotRenderDelayMs(now,
+        chatScrollActiveUntil,
+        gestureRenderHoldUntilMs, chatScrollDeferStartedAt
+      ),
+      isAnyInputComposing() ? 150 : 0
     );
     pendingFullRenderTimer = window.setTimeout(() => {
       pendingFullRenderTimer = null;
       if (
+        isAnyInputComposing() ||
         snapshotRenderDelayMs(Date.now(),
           chatScrollActiveUntil,
           gestureRenderHoldUntilMs, chatScrollDeferStartedAt
@@ -27609,6 +27761,7 @@ async function bootstrap(): Promise<void> {
       streamingRenderTimer = window.setTimeout(() => {
         streamingRenderTimer = null;
         if (
+          isAnyInputComposing() ||
           snapshotRenderDelayMs(Date.now(),
             chatScrollActiveUntil,
             gestureRenderHoldUntilMs, chatScrollDeferStartedAt
@@ -27638,6 +27791,12 @@ async function bootstrap(): Promise<void> {
     // render immediately; only bursts coalesce (at most one render per
     // 150 ms), and a pending render is never dropped — it always runs
     // with the latest snapshot.
+    // Stack v0.5.70: never rebuild #app mid-IME-composition (any
+    // field) — defer; the deferred timer rechecks until it ends.
+    if (isAnyInputComposing()) {
+      scheduleDeferredSnapshotRender();
+      return;
+    }
     const nowMs = Date.now();
     if (nowMs - lastFullRenderAt >= 150) {
       lastFullRenderAt = nowMs;
@@ -27647,6 +27806,7 @@ async function bootstrap(): Promise<void> {
       pendingFullRenderTimer = window.setTimeout(() => {
         pendingFullRenderTimer = null;
         if (
+          isAnyInputComposing() ||
           snapshotRenderDelayMs(Date.now(),
             chatScrollActiveUntil,
             gestureRenderHoldUntilMs, chatScrollDeferStartedAt
