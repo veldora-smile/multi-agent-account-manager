@@ -16251,3 +16251,94 @@ button.direct-msg-quote {
   background: #47604b;
   color: #eef4ec;
 }
+
+/* ===== Stack v0.5.73 tahap 7: scroll optimal ===== */
+/* Messages wrapper anchors the jump-to-bottom pill just above the
+   composer at any composer/keyboard height (never covering it). */
+.chat-messages-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+.chat-messages-wrap > .group-messages {
+  flex: 1;
+  min-height: 0;
+}
+.chat-jump-bottom-pill {
+  position: absolute;
+  right: 14px;
+  bottom: 14px;
+  z-index: 5;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 38px;
+  padding: 6px 12px;
+  border: 1px solid var(--border-strong, rgba(0, 0, 0, 0.14));
+  border-radius: 999px;
+  background: var(--wx-mob-surface, var(--bg-panel, #ffffff));
+  color: var(--wx-mob-accent, var(--primary));
+  box-shadow: var(--wx-mob-shadow-lg, 0 8px 24px rgba(15, 23, 42, 0.22));
+  cursor: pointer;
+  transition: opacity var(--motion-base) var(--ease-out),
+    transform var(--motion-base) var(--ease-out);
+}
+.chat-jump-bottom-pill svg {
+  width: 16px;
+  height: 16px;
+}
+.chat-jump-bottom-pill.is-hidden {
+  opacity: 0;
+  transform: translateY(8px);
+  pointer-events: none;
+}
+.chat-jump-bottom-count {
+  min-width: 20px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: var(--wx-mob-accent, var(--primary));
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 700;
+  text-align: center;
+}
+/* Overscroll containment for every registry scroller + chat:
+   a fling hitting the end must not chain into the shell/root. */
+.group-messages,
+.mobile-im-scroll,
+.wx-list-scroll,
+.wx-chat-filter-bar,
+.mobile-quick-tasks,
+.verify-banner-list,
+.me-reminder-session-list,
+.diag-log-pre,
+.wx-select-bar,
+.wx-mob-settings-full-body,
+.wx-drawer-body,
+.wx-drawer-context-box,
+.group-header-actions,
+.group-target-chips,
+.group-mention-menu,
+.direct-topics-sheet-list,
+.inline-modal,
+.modal-card,
+.modal-scroll-body,
+.about-scroll,
+.update-notes,
+.group-member-picker,
+.knowledge-tabs,
+.ext-agent-list,
+.ext-model-list,
+.sync-account-picker-list,
+.pool-sub-list,
+.pool-test-list,
+.pool-account-list,
+.tpl-list,
+.dash-alerts-list,
+.dash-table-wrap,
+.wizard-choices,
+.share-pick-preview {
+  overscroll-behavior: contain;
+}

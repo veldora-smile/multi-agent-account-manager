@@ -1665,4 +1665,5 @@ export const indonesian: Readonly<Record<string, string>> = {
   "添加任意网站（需 HTTPS），享受多号 Cookie 隔离与独立代理路由。": "Tambah situs apa pun (agent, sosmed, mail, lainnya; harus HTTPS), dengan isolasi Cookie multi-akun & routing proxy sendiri.",
   "手动添加任意网站（需 HTTPS）": "Tambah manual situs apa pun (harus HTTPS)",
   "智能体、社交、邮箱或其他网站": "Situs agent, sosmed, mail, atau lainnya",
+  "回到底部": "Lompat ke bawah",
 };

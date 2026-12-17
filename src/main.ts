@@ -5137,9 +5137,94 @@ let newTopicConfirmGroupId: string | null = null;
 type ChatScrollState = {
   scrollTop: number;
   atBottom: boolean;
+  /** Tahap 7 anchor: topmost visible message + its offset from the
+   * container top at capture. Pixel scrollTop alone drifts when
+   * content above changes height (image loads, read-more fold,
+   * streaming growth); the anchor re-pins the same message. */
+  anchorMsgId?: string | null;
+  anchorOffset?: number;
 };
 const chatScrollStates: Record<string, ChatScrollState> = {};
 const forceChatScrollBottomKeys = new Set<string>();
+
+/** Tahap 7: scroll identity per group + search mode. Filtering by
+ * search used to share the normal key, so leaving search restored
+ * the filtered list's offset into the full history (and vice
+ * versa). Suffix only while a query actually filters. */
+function groupChatScrollKey(groupId: string): string {
+  const searching =
+    groupSearchOpen &&
+    groupSearchQuery.trim() !== "" &&
+    snapshot?.activeGroupId === groupId;
+  return `group:${groupId}${searching ? ":search" : ""}`;
+}
+
+/** Tahap 7: scroll identity per direct topic (+ search mode).
+ * Switching topic replaces the message list under the same
+ * account; the old shared key restored the previous topic's
+ * offset into the new one. */
+function directChatScrollKey(providerId: string, uuid: string): string {
+  const rec = (snapshot?.cueDirectChats ?? []).find(
+    (c) => (c.providerId ?? "cue") === providerId && c.accountUuid === uuid
+  );
+  const topic = rec?.activeTopicId || "__current__";
+  const searching = directSearchOpen && directSearchQuery.trim() !== "";
+  return `direct:${providerId}:${uuid}:topic:${topic}${searching ? ":search" : ""}`;
+}
+
+/** Tahap 7 jump-to-bottom pill: new-message count per scroll key,
+ * accumulated while the user reads history (not at bottom). */
+const chatJumpPillCounts: Record<string, { total: number; count: number }> =
+  {};
+const chatJumpPillJumpingUntil = new Map<string, number>();
+
+function renderChatJumpPillHtml(key: string, totalMessages: number): string {
+  const saved = chatScrollStates[key];
+  const atBottom =
+    forceChatScrollBottomKeys.has(key) || !saved || saved.atBottom;
+  let st = chatJumpPillCounts[key];
+  if (!st) {
+    st = { total: totalMessages, count: 0 };
+    chatJumpPillCounts[key] = st;
+  }
+  if (atBottom) {
+    st.count = 0;
+    st.total = totalMessages;
+  } else if (totalMessages > st.total) {
+    st.count += totalMessages - st.total;
+    st.total = totalMessages;
+  } else {
+    st.total = totalMessages;
+    if (st.count > totalMessages) st.count = totalMessages;
+  }
+  // Always rendered (hidden at bottom) so the scroll listener can
+  // show it the moment the user scrolls up, without a render.
+  return `<button class="chat-jump-bottom-pill${atBottom ? " is-hidden" : ""}" data-jump-bottom-key="${escapeHtml(key)}" type="button" aria-label="${tHtml("回到底部")}">${ICON_CHEVRON_DOWN}<span class="chat-jump-bottom-count"${st.count > 0 ? "" : " hidden"}>${st.count > 99 ? "99+" : st.count}</span></button>`;
+}
+
+/** Live pill sync from the actual scroller (scroll listener +
+ * post-restore): visible only while not at bottom; reaching the
+ * bottom clears the new-message count. */
+function syncJumpPillForScroller(el: HTMLElement): void {
+  const key = el.dataset.chatScrollKey;
+  if (!key) return;
+  const pill = document.querySelector<HTMLElement>(
+    `[data-jump-bottom-key="${CSS.escape(key)}"]`
+  );
+  if (!pill) return;
+  const atBottom =
+    el.scrollHeight - el.scrollTop - el.clientHeight <= 64;
+  if (atBottom) {
+    const st = chatJumpPillCounts[key];
+    if (st) st.count = 0;
+    const badge = pill.querySelector<HTMLElement>(
+      ".chat-jump-bottom-count"
+    );
+    if (badge) badge.hidden = true;
+  }
+  const jumping = (chatJumpPillJumpingUntil.get(key) ?? 0) > Date.now();
+  pill.classList.toggle("is-hidden", atBottom || jumping);
+}
 let groupSending = false;
 /** Stack v0.5.15 (§7.1): "Bagi tugas" (split-task) button DELETED by
  * user decision — the Review/Relay plan-task flow can no longer be
@@ -10436,9 +10521,41 @@ function saveChatMessageScrollPositions(): void {
     const key = msgEl.dataset.chatScrollKey;
     if (!key || msgEl.clientHeight <= 0) return;
     const atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight <= 64;
+    // Tahap 7 anchor: topmost visible message (binary search by
+    // rect bottom) + offset from the container top. Only needed
+    // when reading history; at bottom the restore pins bottom.
+    let anchorMsgId: string | null = null;
+    let anchorOffset = 0;
+    if (!atBottom) {
+      const rows = msgEl.querySelectorAll<HTMLElement>(
+        ".group-msg[data-msg-id]"
+      );
+      const cTop = msgEl.getBoundingClientRect().top;
+      let lo = 0;
+      let hi = rows.length - 1;
+      let found: HTMLElement | null = null;
+      let foundTop = 0;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const rect = rows[mid].getBoundingClientRect();
+        if (rect.bottom > cTop + 1) {
+          found = rows[mid];
+          foundTop = rect.top;
+          hi = mid - 1;
+        } else {
+          lo = mid + 1;
+        }
+      }
+      if (found) {
+        anchorMsgId = found.dataset.msgId ?? null;
+        anchorOffset = foundTop - cTop;
+      }
+    }
     chatScrollStates[key] = {
       scrollTop: msgEl.scrollTop,
       atBottom,
+      anchorMsgId,
+      anchorOffset,
     };
   });
 }
@@ -10458,10 +10575,28 @@ function restoreChatMessageScrollPositions(): void {
         chatScrollStates[key] = {
           scrollTop: msgEl.scrollTop,
           atBottom: true,
+          anchorMsgId: null,
+          anchorOffset: 0,
         };
       }
     } else {
+      // Tahap 7: pixel first (close), then re-pin the anchor
+      // message at its captured offset — content above it may
+      // have changed height since capture. Missing anchor
+      // (deleted / beyond cap) keeps the pixel position.
       msgEl.scrollTop = saved.scrollTop;
+      if (saved.anchorMsgId) {
+        const row = msgEl.querySelector<HTMLElement>(
+          `.group-msg[data-msg-id="${CSS.escape(saved.anchorMsgId)}"]`
+        );
+        if (row) {
+          const delta =
+            row.getBoundingClientRect().top -
+            msgEl.getBoundingClientRect().top -
+            (saved.anchorOffset ?? 0);
+          if (Math.abs(delta) > 0.5) msgEl.scrollTop += delta;
+        }
+      }
     }
   });
   if (pendingScrollMessageId) {
@@ -10474,6 +10609,14 @@ function restoreChatMessageScrollPositions(): void {
       window.setTimeout(() => {
         hitEl.classList.remove("is-search-hit");
       }, 2200);
+    } else if (document.querySelector(".group-messages")) {
+      // Tahap 7: a chat stage rendered and the message is not in
+      // it (deleted, beyond the visible cap, filtered out) —
+      // drop the pending jump within this one render instead of
+      // yanking the view on some later unrelated render. No chat
+      // container yet (still switching from the search list)
+      // keeps it pending.
+      pendingScrollMessageId = null;
     }
   }
 }
@@ -10687,6 +10830,61 @@ const SCROLL_REGISTRY: ScrollRegistryEntry[] = [
 ];
 
 const SCROLL_REGISTRY_SELECTOR = SCROLL_REGISTRY.map((e) => e.selector).join(",");
+
+/** Tahap 7: scroll-quiet covers every registry scroller, not just
+ * .group-messages — a snapshot render rebuilding #app mid-fling of
+ * the chat list / modal / drawer painted the same ghost rows the
+ * chat-only guard was built for. Class-name set for a cheap check
+ * on every scroll event. */
+const SCROLL_QUIET_CLASSES = new Set<string>([
+  "group-messages",
+  ...SCROLL_REGISTRY.map((e) => e.selector.slice(1)),
+]);
+
+/** Tahap 7: keep the bottom pinned when the messages viewport
+ * shrinks (keyboard opens, composer grows) and the user was at
+ * the bottom before the shrink. ResizeObserver per rebuilt
+ * container; shrink amount distinguishes "was at bottom"
+ * (distance-to-bottom grows by exactly the shrink) from reading
+ * history (distance already large). */
+const chatMessagesPrevHeight = new WeakMap<HTMLElement, number>();
+let chatMessagesResizeObserver: ResizeObserver | null = null;
+function bindChatMessagesResizeObserver(): void {
+  if (typeof ResizeObserver === "undefined") return;
+  if (!chatMessagesResizeObserver) {
+    chatMessagesResizeObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const el = entry.target as HTMLElement;
+        if (!el.isConnected) {
+          chatMessagesResizeObserver?.unobserve(el);
+          chatMessagesPrevHeight.delete(el);
+          continue;
+        }
+        const prevHeight = chatMessagesPrevHeight.get(el);
+        const height = el.clientHeight;
+        chatMessagesPrevHeight.set(el, height);
+        if (prevHeight === undefined || height >= prevHeight) continue;
+        const shrink = prevHeight - height;
+        const distanceToBottom =
+          el.scrollHeight - el.scrollTop - height;
+        if (distanceToBottom <= 64 + shrink) {
+          el.scrollTop = el.scrollHeight;
+          chatListAtBottom.set(el, true);
+          syncJumpPillForScroller(el);
+        }
+      }
+    });
+  }
+  document
+    .querySelectorAll<HTMLElement>(".group-messages[data-chat-scroll-key]")
+    .forEach((el) => {
+      if (!chatMessagesPrevHeight.has(el)) {
+        chatMessagesPrevHeight.set(el, el.clientHeight);
+        chatMessagesResizeObserver?.observe(el);
+      }
+      syncJumpPillForScroller(el);
+    });
+}
 
 /** One DOM scan, bucketed per entry in document order (multi-element
  * entries restore by index). No element matches two entries. */
@@ -16005,9 +16203,10 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
   const isMobile = isMobilePlatform(state.platform);
   // Stack v0.5.46 (motion): direct bubble entrance, same seen-id
   // gating as group bubbles — first paint of a chat seeds history.
-  const directMsgsSeeded = seenDirectChatKey === draftKey;
+  const directSeedKey = `${draftKey}:${directChat?.activeTopicId || "__current__"}`;
+  const directMsgsSeeded = seenDirectChatKey === directSeedKey;
   if (!directMsgsSeeded) {
-    seenDirectChatKey = draftKey;
+    seenDirectChatKey = directSeedKey;
     allMessages.forEach((m) => seenDirectMsgIds.add(m.id));
   }
   let prevDirectMsgMs: number | null = null;
@@ -16406,7 +16605,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       }
       ${cfg.drawerHtml ?? ""}
       ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(cueStageError)}</div>` : ""}
-      <div class="group-messages" data-chat-scroll-key="direct:${escapeHtml(cfg.providerId)}:${escapeHtml(cfg.uuid)}">${msgsHtml}</div>
+      <div class="chat-messages-wrap"><div class="group-messages" data-chat-scroll-key="${escapeHtml(directChatScrollKey(cfg.providerId, cfg.uuid))}">${msgsHtml}</div>${renderChatJumpPillHtml(directChatScrollKey(cfg.providerId, cfg.uuid), messages.length)}</div>
       <div class="group-composer cue-direct-composer">
         ${
           // Stack v0.5.45 (B6-long-press): reply-quote preview above
@@ -19919,7 +20118,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             </div>`
           : ""
       }
-      <div class="group-messages" data-chat-scroll-key="group:${escapeHtml(activeGroup.id)}">${readyBannerHtml}${msgsHtml}</div>
+      <div class="chat-messages-wrap"><div class="group-messages" data-chat-scroll-key="${escapeHtml(groupChatScrollKey(activeGroup.id))}">${readyBannerHtml}${msgsHtml}</div>${renderChatJumpPillHtml(groupChatScrollKey(activeGroup.id), visibleGroupMessages.length)}</div>
       <div class="group-composer ${!isMobile ? "wx-group-composer" : ""}">
         ${
           !isMobile
@@ -20243,7 +20442,7 @@ function tryUpdateStreamingBubblesInPlace(
     }
     if (!listEl?.isConnected) {
       listEl = document.querySelector<HTMLElement>(
-        `.group-messages[data-chat-scroll-key="group:${CSS.escape(activeGroup.id)}"]`
+        `.group-messages[data-chat-scroll-key="${CSS.escape(groupChatScrollKey(activeGroup.id))}"]`
       );
     }
     if (!listEl) return false;
@@ -20549,6 +20748,9 @@ function render(): void {
     );
   }
   restoreChatMessageScrollPositions();
+  // Tahap 7: viewport-shrink bottom pinning + pill sync on the
+  // freshly restored containers.
+  bindChatMessagesResizeObserver();
   // Stack v0.5.37 (U4c): refresh the long-press spotlight clone from
   // the live row — the rebuild above replaced the node the sheet
   // captured, and new messages may have scrolled it away. Only the
@@ -20876,6 +21078,38 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       render();
     });
   });
+
+  // Tahap 7: jump-to-bottom pill — force-bottom (survives a
+  // wholesale render mid-scroll) + smooth scroll to the end.
+  document
+    .querySelectorAll<HTMLElement>("[data-jump-bottom-key]")
+    .forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const key = btn.dataset.jumpBottomKey;
+        if (!key) return;
+        forceChatScrollBottomKeys.add(key);
+        const st = chatJumpPillCounts[key];
+        if (st) st.count = 0;
+        chatJumpPillJumpingUntil.set(key, Date.now() + 700);
+        btn.classList.add("is-hidden");
+        const list = document.querySelector<HTMLElement>(
+          `.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`
+        );
+        if (list) {
+          list.scrollTo({
+            top: list.scrollHeight,
+            behavior: scrollBehavior(),
+          });
+          chatListAtBottom.set(list, true);
+        }
+        if (chatScrollStates[key]) {
+          chatScrollStates[key] = {
+            ...chatScrollStates[key],
+            atBottom: true,
+          };
+        }
+      });
+    });
 
   document.querySelectorAll<HTMLElement>("[data-toggle-qq-group]").forEach((head) => {
     head.addEventListener("click", () => {
@@ -21824,7 +22058,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
         return;
       }
-      forceChatScrollBottomKeys.add(`group:${gid}`);
+      forceChatScrollBottomKeys.add(groupChatScrollKey(gid));
       await callCommand("select_group_chat", { groupId: gid });
       const openedGroup = state.groupChats.find((g) => g.id === gid);
       await applyPendingQuickTask(gid, openedGroup?.maxRelayHops ?? 2, openedGroup?.maxChatReplies ?? 10);
@@ -24044,7 +24278,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       groupAutoChannels[gid] = chosenAutoChannels;
     }
     groupSending = true;
-    forceChatScrollBottomKeys.add(`group:${gid}`);
+    forceChatScrollBottomKeys.add(groupChatScrollKey(gid));
     clearComposerDraft(`group:${gid}`);
     render();
     let ok = false;
@@ -24068,7 +24302,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         delete groupReplyTo[gid];
         // Stack v0.5.11 (item 11): staged files are consumed by the send.
         groupStagedFiles[gid] = [];
-        forceChatScrollBottomKeys.add(`group:${gid}`);
+        forceChatScrollBottomKeys.add(groupChatScrollKey(gid));
       }
     } finally {
       groupSending = false;
@@ -27052,7 +27286,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         dataBase64: f.dataBase64!,
         size: f.size,
       }));
-      const directScrollKey = `direct:${activeDirectPid}:${activeCueUuid}`;
+      const directScrollKey = directChatScrollKey(
+        activeDirectPid,
+        activeCueUuid
+      );
       cueDirectSending = true;
       cueStageError = "";
       forceChatScrollBottomKeys.add(directScrollKey);
@@ -30327,11 +30564,19 @@ async function bootstrap(): Promise<void> {
     "scroll",
     (ev) => {
       const el = ev.target as HTMLElement | null;
-      if (el?.classList?.contains("group-messages")) {
-        chatScrollActiveUntil = Date.now() + 180;
+      if (!el?.classList) return;
+      // Tahap 7: scroll-quiet for every registry scroller.
+      for (const cls of el.classList) {
+        if (SCROLL_QUIET_CLASSES.has(cls)) {
+          chatScrollActiveUntil = Date.now() + 180;
+          break;
+        }
+      }
+      if (el.classList.contains("group-messages")) {
         // Tahap 3 item 3: keep the patch scheduler's atBottom
         // current here so a chunk never reads scrollHeight.
         noteChatListScroll(el);
+        syncJumpPillForScroller(el);
       }
     },
     { capture: true, passive: true }
@@ -30672,7 +30917,7 @@ async function bootstrap(): Promise<void> {
       } else {
         desktopTab = "chats";
       }
-      forceChatScrollBottomKeys.add(`group:${target.groupId}`);
+      forceChatScrollBottomKeys.add(groupChatScrollKey(target.groupId));
       await callCommand("select_group_chat", { groupId: target.groupId });
       return;
     }

@@ -1665,4 +1665,5 @@ export const english = {
   "添加任意网站（需 HTTPS），享受多号 Cookie 隔离与独立代理路由。": "Add any HTTPS site (agent, social, mail or other) with separate cookies and proxy routing for each account.",
   "手动添加任意网站（需 HTTPS）": "Manually add any site (HTTPS required)",
   "智能体、社交、邮箱或其他网站": "Agent, social, mail or another site",
+  "回到底部": "Jump to bottom",
 } as const;
