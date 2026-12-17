@@ -14953,11 +14953,16 @@ button.direct-msg-quote {
   animation: maam-fade-out var(--motion-fast) var(--ease-in) forwards;
 }
 .direct-topics-sheet-overlay.animate-in .direct-topics-sheet,
-.file-preview-overlay.animate-in .file-preview-sheet {
+.file-preview-overlay.animate-in .file-preview-sheet,
+/* Tahap 4: group-mode sheet is a bottom sheet too — sheet-in/out
+   instead of the generic modal-card settle. Overlay blur stays
+   instant (modal rule, no double-exposure fade). */
+.group-mode-sheet-overlay.animate-in .group-mode-sheet {
   animation: maam-sheet-in var(--motion-slow) var(--ease-out);
 }
 .direct-topics-sheet-overlay.is-closing .direct-topics-sheet,
-.file-preview-overlay.is-closing .file-preview-sheet {
+.file-preview-overlay.is-closing .file-preview-sheet,
+.group-mode-sheet-overlay.is-closing .group-mode-sheet {
   animation: maam-sheet-out var(--motion-fast) var(--ease-in) forwards;
 }
 
@@ -15204,7 +15209,9 @@ button.direct-msg-quote {
 .wx-mobile .mobile-nav-item {
   border-radius: 999px;
   padding: 6px 0 5px;
-  transition: background var(--motion-base) var(--ease-out), color var(--motion-base) var(--ease-out);
+  /* Tahap 4: same clock as indicator slide + icon pop
+     (--motion-slow); was --motion-base, color landed early. */
+  transition: background var(--motion-slow) var(--ease-out), color var(--motion-slow) var(--ease-out);
 }
 .wx-mobile .mobile-nav-item.active {
   background: var(--wx-mob-accent-soft);

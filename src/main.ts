@@ -1694,6 +1694,60 @@ function noteChatListScroll(el: HTMLElement): void {
     el.scrollHeight - el.scrollTop - el.clientHeight <= 64
   );
 }
+
+/** Stack v0.5.76 tahap 4: scroll-anchor compensation for in-place
+ * patches. A bubble growing/shrinking ABOVE the viewport (stream
+ * chunk, terminal fold) used to shift the row the user is reading
+ * by the height delta. Capture the topmost visible row + offset
+ * before the patch, then scroll by the exact delta afterwards so
+ * the anchor row does not move on screen. At-bottom readers keep
+ * the bottom pin instead. Pure delta, Node-tested. */
+function anchorCompensationDelta(
+  rowTop: number,
+  containerTop: number,
+  anchorOffset: number
+): number {
+  return rowTop - containerTop - anchorOffset;
+}
+interface ChatListAnchor {
+  row: HTMLElement;
+  offset: number;
+}
+function captureChatListAnchor(listEl: HTMLElement): ChatListAnchor | null {
+  const rows = listEl.querySelectorAll<HTMLElement>(
+    ".group-msg[data-msg-id]"
+  );
+  if (rows.length === 0) return null;
+  const cTop = listEl.getBoundingClientRect().top;
+  let lo = 0;
+  let hi = rows.length - 1;
+  let found: HTMLElement | null = null;
+  let foundTop = 0;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const rect = rows[mid].getBoundingClientRect();
+    if (rect.bottom > cTop + 1) {
+      found = rows[mid];
+      foundTop = rect.top;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  return found ? { row: found, offset: foundTop - cTop } : null;
+}
+function compensateChatListAnchor(
+  listEl: HTMLElement,
+  anchor: ChatListAnchor | null
+): void {
+  if (!anchor || !anchor.row.isConnected || !listEl.isConnected) return;
+  const delta = anchorCompensationDelta(
+    anchor.row.getBoundingClientRect().top,
+    listEl.getBoundingClientRect().top,
+    anchor.offset
+  );
+  if (Math.abs(delta) > 0.5) listEl.scrollTop += delta;
+}
 function queueStreamBubblePatch(
   el: HTMLElement,
   content: string,
@@ -1773,6 +1827,21 @@ function flushStreamBubblePatches(): void {
     return aliases;
   };
   const listsToScroll = new Set<HTMLElement>();
+  // Tahap 4: anchor per list before any bubble height changes.
+  const anchorsByList = new Map<HTMLElement, ChatListAnchor | null>();
+  for (const [, job] of pending) {
+    const listEl = job.listEl;
+    if (!listEl?.isConnected || anchorsByList.has(listEl)) continue;
+    if (chatListAtBottom.get(listEl) === undefined) {
+      noteChatListScroll(listEl);
+    }
+    anchorsByList.set(
+      listEl,
+      chatListAtBottom.get(listEl)
+        ? null
+        : captureChatListAnchor(listEl)
+    );
+  }
   let patched = 0;
   for (const [el, job] of pending) {
     if (!el.isConnected) continue;
@@ -1840,6 +1909,9 @@ function flushStreamBubblePatches(): void {
     if (atBottom || forceChatScrollBottomKeys.has(scrollKey)) {
       listEl.scrollTop = listEl.scrollHeight;
       chatListAtBottom.set(listEl, true);
+    } else {
+      // Tahap 4: reading history — keep the anchor row still.
+      compensateChatListAnchor(listEl, anchorsByList.get(listEl) ?? null);
     }
   }
   if (patched > 0) perfNotePatch(performance.now() - startedAt, patched);
@@ -5255,6 +5327,8 @@ let cueDrawerAnimStartedAt = 0;
 /** Bottom-nav pill slide state (FLIP in applyNavPillAnimation). */
 let navPillAnim: { from: number; to: number; startedAt: number } | null =
   null;
+/** Tahap 4: = --motion-slow in styles.css (nav indicator/pop/color). */
+const NAV_PILL_MS = 240;
 
 function prefersReducedMotion(): boolean {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -5383,6 +5457,11 @@ function applyAnimationPhaseDelays(): void {
   const open = (key: string) => surfaceAnimStartedAt.get(key);
   const closing = (key: string) => surfaceCloseStartedAt.get(key);
   stamp(".inline-modal.animate-in .modal-card", open("modal"));
+  // Tahap 4: mode-sheet exit stamps its phase like other sheets.
+  stamp(
+    ".group-mode-sheet-overlay.is-closing .group-mode-sheet",
+    closing("modal")
+  );
   stamp(".wx-top-toast.animate-in", open("notice-toast"));
   stamp(".wx-top-toast.is-closing", closing("notice-toast"));
   stamp(".download-toast.animate-in", open("download-toast"));
@@ -5499,7 +5578,9 @@ function applyAnimationPhaseDelays(): void {
 function applyNavPillAnimation(): void {
   if (!navPillAnim) return;
   const elapsed = Date.now() - navPillAnim.startedAt;
-  if (elapsed >= 240 || mobileTabIndex(mobileTab) !== navPillAnim.to) {
+  // Tahap 4: one nav clock — indicator slide, icon pop and item
+  // color all run --motion-slow (240 ms); this window matches.
+  if (elapsed >= NAV_PILL_MS || mobileTabIndex(mobileTab) !== navPillAnim.to) {
     navPillAnim = null;
     return;
   }
@@ -5548,35 +5629,46 @@ const surfaceCloseApply = new Map<string, () => void>();
  * wait while the chat list is actively scrolling. Rebuilding #app
  * mid-fling replaced the scroll container under the user's finger and
  * the WebView painted rows at two offsets (ghost duplicates on the
- * 0.5.46 phone video). Wait for 180 ms of scroll quiet (+16 ms frame),
- * but never starve the render past 900 ms of continuous scrolling.
- * Node-tested verbatim. */
+ * 0.5.46 phone video). Wait for 180 ms of scroll quiet (+16 ms frame).
+ * Stack v0.5.76 tahap 4: the starvation cap is 2400 ms, not 900 —
+ * a momentum fling outlasts 900 ms and the cap used to rebuild
+ * mid-fling (teleport in the user video). Urgent approval paints
+ * keep the old 900 ms cap via capMs. Node-tested verbatim. */
+const SCROLL_DEFER_CAP_MS = 2400;
+const URGENT_DEFER_CAP_MS = 900;
 function snapshotScrollRenderDelayMs(
   nowMs: number,
   scrollActiveUntilMs: number,
-  deferStartedAtMs: number
+  deferStartedAtMs: number,
+  capLimitMs: number = SCROLL_DEFER_CAP_MS
 ): number {
   if (nowMs >= scrollActiveUntilMs) return 0;
   const quietMs = scrollActiveUntilMs - nowMs + 16;
-  const capMs = deferStartedAtMs ? deferStartedAtMs + 900 - nowMs : 900;
+  const capMs = deferStartedAtMs
+    ? deferStartedAtMs + capLimitMs - nowMs
+    : capLimitMs;
   return Math.max(0, Math.min(quietMs, capMs));
 }
 
 /** Stack v0.5.48 (A): snapshot renders also wait out an active
  * gesture (swipe-reply, long-press, pull-to-refresh, second
  * long-press) — rebuilding #app mid-gesture replaced the row under
- * the finger and snapped transform/hint/indicator. Same 900 ms
- * starvation cap as scroll-quiet. Pure, Node-tested verbatim. */
+ * the finger and snapped transform/hint/indicator. Gesture holds
+ * are bounded by construction, so their cap stays 900 ms; the
+ * scroll cap is tahap 4's 2400 ms (900 for urgent). Pure,
+ * Node-tested verbatim. */
 function snapshotRenderDelayMs(
   nowMs: number,
   scrollActiveUntilMs: number,
   gestureActiveUntilMs: number,
-  deferStartedAtMs: number
+  deferStartedAtMs: number,
+  urgent: boolean = false
 ): number {
   const scrollDelay = snapshotScrollRenderDelayMs(
     nowMs,
     scrollActiveUntilMs,
-    deferStartedAtMs
+    deferStartedAtMs,
+    urgent ? URGENT_DEFER_CAP_MS : SCROLL_DEFER_CAP_MS
   );
   if (nowMs >= gestureActiveUntilMs) return scrollDelay;
   const capMs = deferStartedAtMs ? deferStartedAtMs + 900 - nowMs : 900;
@@ -5825,6 +5917,15 @@ const pendingBubbleMsgIds = new Set<string>();
  * stream-in text (`stream:<id>`), so a wholesale rebuild inside
  * the 180 ms entrance resumes it instead of snapping to final. */
 const newBubbleAnimStartedAt = new Map<string, number>();
+/** Stack v0.5.76 tahap 4: mass bubble entrance guard. Messages
+ * that arrived while the list was not painted (search list mode,
+ * chat list surface) all read as "new" on the next stage paint
+ * and animated in as a wall. More than 3 unseen at once seeds
+ * silently; a normal round (user + a few members) still animates.
+ * Pure, Node-tested. */
+function massBubbleEntrance(unseenCount: number): boolean {
+  return unseenCount > 3;
+}
 function bubbleAnimActive(msgId: string, firstSeenNew: boolean): boolean {
   if (firstSeenNew && !newBubbleAnimStartedAt.has(msgId)) {
     newBubbleAnimStartedAt.set(msgId, Date.now());
@@ -12490,7 +12591,29 @@ function formatBytes(bytes: number): string {
   return idx === 0 ? `${Math.round(val)} B` : `${val.toFixed(1)} ${units[idx]}`;
 }
 
+/** Tahap 4: bypass flag for the mode-sheet exit apply below. */
+let modeSheetCloseBypass = false;
 async function setModal(next: ModalMode): Promise<void> {
+  // Stack v0.5.76 tahap 4: the group-mode bottom sheet exits with
+  // maam-sheet-out (120 ms = SURFACE_EXIT_MS) instead of the
+  // instant modal close — it is a sheet, like topics/file-preview.
+  // Every close path (Cancel, backdrop, swipe-down, back) funnels
+  // through setModal, so the intercept lives here; a second close
+  // tap inside the exit finishes it now (surfaceCloseDecision).
+  if (modal.kind === "group-mode" && next.kind === "none") {
+    if (modeSheetCloseBypass) {
+      modeSheetCloseBypass = false;
+    } else if (surfaceClosingKeys.has("modal")) {
+      finishSurfaceClose("modal");
+      return;
+    } else {
+      beginSurfaceClose("modal", () => {
+        modeSheetCloseBypass = true;
+        void setModal({ kind: "none" });
+      });
+      return;
+    }
+  }
   if (modal.kind === "sync" && next.kind !== "sync" && modal.lanShareInfo) {
     void invoke("stop_lan_sync_share").catch(() => {});
   }
@@ -17798,6 +17921,13 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
     seenDirectChatKey = directSeedKey;
     allMessages.forEach((m) => seenDirectMsgIds.add(m.id));
   }
+  // Tahap 4: unseen mass (search list / off-stage arrivals)
+  // seeds without the entrance animation.
+  const directMassNew =
+    directMsgsSeeded &&
+    massBubbleEntrance(
+      messages.filter((m) => !seenDirectMsgIds.has(m.id)).length
+    );
   let prevDirectMsgMs: number | null = null;
   const msgsHtml =
     allMessages.length === 0
@@ -17813,7 +17943,9 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
             .map((msg) => {
               const isNewDirectMsg = bubbleAnimActive(
                 msg.id,
-                directMsgsSeeded && !seenDirectMsgIds.has(msg.id)
+                directMsgsSeeded &&
+                  !directMassNew &&
+                  !seenDirectMsgIds.has(msg.id)
               );
               seenDirectMsgIds.add(msg.id);
               const showTimeDivider = shouldShowChatTimeDivider(prevDirectMsgMs, msg.createdAtMs);
@@ -21148,6 +21280,13 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   // above keeps using the stored value).
   // localizeStageLabel lives at module level (tahap 9 stage-pill
   // patch paints the same text without a wholesale render).
+  // Tahap 4: unseen mass seeds without entrance (see direct).
+  const groupMassNew =
+    groupMsgsSeeded &&
+    massBubbleEntrance(
+      visibleGroupMessages.filter((m) => !seenGroupMsgIds.has(m.id))
+        .length
+    );
   const msgsHtml =
     activeGroup.messages.length === 0
       ? isMobilePlatform(state.platform)
@@ -21184,7 +21323,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             // re-animate it.
             const isNewMsg = bubbleAnimActive(
               msg.id,
-              groupMsgsSeeded && !seenGroupMsgIds.has(msg.id)
+              groupMsgsSeeded && !groupMassNew && !seenGroupMsgIds.has(msg.id)
             );
             seenGroupMsgIds.add(msg.id);
             const timeDividerHtml = showTimeDivider
@@ -22424,6 +22563,13 @@ function patchTerminalBubbleInPlace(
   textEl: HTMLElement,
   listEl: HTMLElement
 ): void {
+  // Tahap 4: fold/markdown height change above the viewport must
+  // not shift the row being read (bottom pin below covers the
+  // at-bottom case; the flush compensates its own swap, this
+  // covers the fold shrink after it).
+  const anchor = chatListAtBottom.get(listEl)
+    ? null
+    : captureChatListAnchor(listEl);
   queueStreamBubblePatch(textEl, msg.content, gid, listEl, true);
   row.querySelector(".group-msg-head .group-status-pill")?.remove();
   row
@@ -22465,6 +22611,8 @@ function patchTerminalBubbleInPlace(
   ) {
     listEl.scrollTop = listEl.scrollHeight;
     chatListAtBottom.set(listEl, true);
+  } else {
+    compensateChatListAnchor(listEl, anchor);
   }
 }
 
@@ -33155,7 +33303,8 @@ async function bootstrap(): Promise<void> {
       minDelayMs,
       snapshotRenderDelayMs(now,
         chatScrollActiveUntil,
-        gestureRenderHoldUntilMs, chatScrollDeferStartedAt
+        gestureRenderHoldUntilMs, chatScrollDeferStartedAt,
+        deferredSnapshotCritical
       ),
       isAnyInputComposing() ? 150 : 0,
       // Tahap 3 item 4: non-critical wholesale waits for typing
@@ -33179,7 +33328,8 @@ async function bootstrap(): Promise<void> {
         isAnyInputComposing() ||
         snapshotRenderDelayMs(Date.now(),
           chatScrollActiveUntil,
-          gestureRenderHoldUntilMs, chatScrollDeferStartedAt
+          gestureRenderHoldUntilMs, chatScrollDeferStartedAt,
+          deferredSnapshotCritical
         ) > 0 ||
         typingWholesaleDelayMs(Date.now(), chatScrollDeferStartedAt) > 0
       ) {
@@ -33206,7 +33356,8 @@ async function bootstrap(): Promise<void> {
       isAnyInputComposing() ||
       snapshotRenderDelayMs(Date.now(),
         chatScrollActiveUntil,
-        gestureRenderHoldUntilMs, chatScrollDeferStartedAt
+        gestureRenderHoldUntilMs, chatScrollDeferStartedAt,
+        deferredSnapshotCritical
       ) > 0 ||
       typingWholesaleDelayMs(Date.now(), chatScrollDeferStartedAt) > 0
     ) {
@@ -33516,7 +33667,8 @@ async function bootstrap(): Promise<void> {
     if (
       snapshotRenderDelayMs(Date.now(),
         chatScrollActiveUntil,
-        gestureRenderHoldUntilMs, chatScrollDeferStartedAt
+        gestureRenderHoldUntilMs, chatScrollDeferStartedAt,
+        urgentChange
       ) > 0
     ) {
       scheduleDeferredSnapshotRender(0, urgentChange);
@@ -33601,7 +33753,8 @@ async function bootstrap(): Promise<void> {
           isAnyInputComposing() ||
           snapshotRenderDelayMs(Date.now(),
             chatScrollActiveUntil,
-            gestureRenderHoldUntilMs, chatScrollDeferStartedAt
+            gestureRenderHoldUntilMs, chatScrollDeferStartedAt,
+            deferredSnapshotCritical
           ) > 0
         ) {
           scheduleDeferredSnapshotRender();
