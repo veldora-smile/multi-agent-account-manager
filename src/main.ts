@@ -1109,6 +1109,10 @@ const perfCounters = {
   composition: 0,
   wholesaleDeferred: 0,
   asyncCoalesced: 0,
+  // Tahap 9: non-structural patches + delegated clicks.
+  volatilePatch: 0,
+  badgePatch: 0,
+  delegated: 0,
 };
 type PerfCounterKey = keyof typeof perfCounters;
 let perfWindowStartedAt = Date.now();
@@ -1143,11 +1147,125 @@ function maybeFlushPerfLog(): void {
         `wholesale=${c.renders} avg=${avg(c.renderMsTotal, c.renders)}ms max=${Math.round(c.renderMsMax)}ms ` +
         `patch=${c.patches} bubbles=${c.patchBubbles} avg=${avg(c.patchMsTotal, c.patches)}ms max=${Math.round(c.patchMsMax)}ms ` +
         `fallback=${c.fallback}+${c.fallbackCoalesced}coalesced composition=${c.composition} ` +
-        `deferred=${c.wholesaleDeferred} asyncCoalesced=${c.asyncCoalesced}`
+        `deferred=${c.wholesaleDeferred} asyncCoalesced=${c.asyncCoalesced} volatilePatch=${c.volatilePatch} badgePatch=${c.badgePatch} delegated=${c.delegated}`
     );
   }
   for (const key of Object.keys(c) as PerfCounterKey[]) c[key] = 0;
   perfWindowStartedAt = now;
+}
+
+/** Stack v0.5.73 tahap 9 (diff murah): two independent 32-bit
+ * hashes (FNV-1a + djb2-xor) over a value tree, no intermediate
+ * string allocation — replaces JSON.stringify section signatures
+ * (accounts/settings/group-meta/media) in the snapshot diff.
+ * Long strings (data: URLs in settings/media) are sampled
+ * head/middle/tail + length: a change there still flips the hash
+ * with overwhelming probability, and a hash collision only ever
+ * delays one wholesale paint to the next differing snapshot
+ * (the volatile-patch path also schedules one). Secret-bearing
+ * keys are skipped entirely — their values never enter a hash,
+ * a log, or a signature string. Key order is taken as-is: a
+ * reorder hashes differently and falls back to wholesale, the
+ * safe direction. Pure; node-tested verbatim. */
+const HASH_SKIP_KEYS = new Set([
+  "endpointUrl",
+  "proxyUrl",
+  "apiKey",
+  "password",
+  "syncPassphrase",
+]);
+interface HashState { a: number; b: number }
+function hashMix(st: HashState, code: number): void {
+  st.a = Math.imul(st.a ^ code, 0x01000193);
+  st.b = (Math.imul(st.b, 33) ^ code) | 0;
+}
+function hashStringInto(st: HashState, str: string): void {
+  hashMix(st, str.length);
+  if (str.length <= 512) {
+    for (let i = 0; i < str.length; i += 1) hashMix(st, str.charCodeAt(i));
+    return;
+  }
+  const mid = (str.length / 2) | 0;
+  for (let i = 0; i < 128; i += 1) hashMix(st, str.charCodeAt(i));
+  for (let i = mid - 64; i < mid + 64; i += 1) hashMix(st, str.charCodeAt(i));
+  for (let i = str.length - 128; i < str.length; i += 1) {
+    hashMix(st, str.charCodeAt(i));
+  }
+}
+function hashValueInto(st: HashState, value: unknown, skipKeys?: ReadonlySet<string>): void {
+  if (value === null) { hashMix(st, 0x6e); return; }
+  if (value === undefined) { hashMix(st, 0x75); return; }
+  if (typeof value === "string") { hashMix(st, 0x73); hashStringInto(st, value); return; }
+  if (typeof value === "number") { hashMix(st, 0x64); hashStringInto(st, String(value)); return; }
+  if (typeof value === "boolean") { hashMix(st, value ? 0x54 : 0x46); return; }
+  if (Array.isArray(value)) {
+    hashMix(st, 0x5b); hashMix(st, value.length);
+    for (const item of value) hashValueInto(st, item);
+    hashMix(st, 0x5d);
+    return;
+  }
+  if (typeof value === "object") {
+    const obj = value as Record<string, unknown>;
+    const keys = Object.keys(obj);
+    hashMix(st, 0x7b); hashMix(st, keys.length);
+    for (const key of keys) {
+      if (skipKeys?.has(key) || HASH_SKIP_KEYS.has(key)) continue;
+      hashStringInto(st, key);
+      hashValueInto(st, obj[key]);
+    }
+    hashMix(st, 0x7d);
+    return;
+  }
+  hashMix(st, 0x3f);
+}
+function cheapHash(value: unknown, skipKeys?: ReadonlySet<string>): string {
+  const st: HashState = { a: 0x811c9dc5 | 0, b: 5381 };
+  hashValueInto(st, value, skipKeys);
+  return `${(st.a >>> 0).toString(36)}.${(st.b >>> 0).toString(36)}`;
+}
+/** Full-content double hash for the markdown cache key (no
+ * sampling: bubble text is the payload, a collision would paint
+ * another message's HTML). */
+function contentHash(str: string): string {
+  const st: HashState = { a: 0x811c9dc5 | 0, b: 5381 };
+  hashMix(st, str.length);
+  for (let i = 0; i < str.length; i += 1) hashMix(st, str.charCodeAt(i));
+  return `${str.length}:${(st.a >>> 0).toString(36)}.${(st.b >>> 0).toString(36)}`;
+}
+
+/** Stack v0.5.73 tahap 9 (patch badge unread): increment-only
+ * in-place badge paint. Only when the row badge AND a total
+ * badge (mobile nav / desktop rail) already exist — pure text
+ * updates, no structural appearance (mark-all-read button,
+ * presence pip -> badge) is skipped, so the first unread still
+ * takes the wholesale path exactly as before. Returns true when
+ * the paint is complete and no wholesale render is needed for
+ * the badge itself. */
+function patchUnreadBadgeInPlace(unreadKey: string): boolean {
+  const count = getUnreadCount(unreadKey);
+  if (count <= 1) return false;
+  const rowIds = [unreadKey];
+  if (unreadKey.startsWith("acc:api:") || unreadKey.startsWith("acc:cli:")) {
+    rowIds.push(`ext:${unreadKey.split(":").slice(2).join(":")}`);
+  }
+  let rowBadge: HTMLElement | null = null;
+  for (const id of rowIds) {
+    const row = document.querySelector<HTMLElement>(
+      `.wx-chat-row[data-chat-row-id="${CSS.escape(id)}"]`
+    );
+    rowBadge = row?.querySelector<HTMLElement>(".wx-unread-badge") ?? null;
+    if (rowBadge) break;
+  }
+  if (!rowBadge) return false;
+  const total = totalUnreadCount();
+  const totalBadge = document.querySelector<HTMLElement>(
+    ".mobile-nav-badge, .wx-rail-btn[data-desktop-tab=\"chats\"] .wx-badge-dot"
+  );
+  if (!totalBadge) return false;
+  rowBadge.textContent = count > 99 ? "99+" : String(count);
+  totalBadge.textContent = total > 99 ? "99+" : String(total);
+  perfCount("badgePatch");
+  return true;
 }
 
 /** Stack v0.5.72 tahap 3 (items 2+4): "user is typing right now"
@@ -1246,21 +1364,23 @@ function snapshotHasCriticalChange(
     }
     return false;
   };
+  // Tahap 9: id maps instead of a find() per chat (O(n^2) on
+  // many groups/directs, paid on every snapshot while typing).
   if (prev.groupChats.length !== next.groupChats.length) return true;
+  const prevGroupById = new Map(prev.groupChats.map((g) => [g.id, g]));
   for (const ng of next.groupChats) {
-    const pg = prev.groupChats.find((g) => g.id === ng.id);
+    const pg = prevGroupById.get(ng.id);
     if (!pg) return true;
     if (messagesCritical(pg.messages, ng.messages)) return true;
   }
   const prevDirect = prev.cueDirectChats ?? [];
   const nextDirect = next.cueDirectChats ?? [];
   if (prevDirect.length !== nextDirect.length) return true;
+  const prevDirectByKey = new Map(
+    prevDirect.map((c) => [`${c.providerId ?? "cue"}:${c.accountUuid}`, c])
+  );
   for (const nc of nextDirect) {
-    const pc = prevDirect.find(
-      (c) =>
-        (c.providerId ?? "cue") === (nc.providerId ?? "cue") &&
-        c.accountUuid === nc.accountUuid
-    );
+    const pc = prevDirectByKey.get(`${nc.providerId ?? "cue"}:${nc.accountUuid}`);
     if (!pc) return true;
     if (messagesCritical(pc.messages, nc.messages)) return true;
   }
@@ -1290,6 +1410,8 @@ interface StreamBubblePatchJob {
   terminal: boolean;
 }
 const pendingStreamBubblePatches = new Map<HTMLElement, StreamBubblePatchJob>();
+/** Tahap 9: last painted content key per bubble text node. */
+const streamPaintedKey = new WeakMap<HTMLElement, string>();
 let streamPatchRafId: number | null = null;
 let streamPatchTimer: number | undefined;
 const STREAM_PATCH_TYPING_COALESCE_MS = 400;
@@ -1384,6 +1506,12 @@ function flushStreamBubblePatches(): void {
   let patched = 0;
   for (const [el, job] of pending) {
     if (!el.isConnected) continue;
+    // Tahap 9: identical repaint skip — a terminal flush paints
+    // full markdown once; a duplicate chunk/snapshot for the same
+    // content must not re-swap innerHTML (layout + selection loss).
+    const paintKey = `${job.terminal ? "md" : "plain"}:${contentHash(job.content)}`;
+    if (streamPaintedKey.get(el) === paintKey) continue;
+    streamPaintedKey.set(el, paintKey);
     el.innerHTML = job.terminal
       ? renderMessageTextWithMentions(job.content, aliasesFor(job.gid))
       : renderStreamingPlainText(job.content, aliasesFor(job.gid));
@@ -4237,21 +4365,27 @@ function applyNavPillAnimation(): void {
   const indicator = document.querySelector<HTMLElement>(
     ".mobile-nav-indicator"
   );
+  const activeItem = document.querySelector<HTMLElement>(
+    ".mobile-nav-item.active"
+  );
+  // Tahap 9 (batch layout): pin BOTH elements, force ONE layout,
+  // then release both — the old sequence forced layout twice per
+  // wholesale render inside the slide window.
   if (indicator) {
     indicator.style.transition = "none";
     indicator.style.transform = `translateX(calc(${navPillAnim.from} * (100% + 6px)))`;
-    void indicator.offsetWidth;
+  }
+  if (activeItem) {
+    activeItem.style.transition = "none";
+    activeItem.style.color = "var(--wx-mob-muted)";
+  }
+  if (indicator || activeItem) void document.body.offsetWidth;
+  if (indicator) {
     indicator.style.transition = "";
     indicator.style.transitionDelay = `${-elapsed}ms`;
     indicator.style.transform = "";
   }
-  const activeItem = document.querySelector<HTMLElement>(
-    ".mobile-nav-item.active"
-  );
   if (activeItem) {
-    activeItem.style.transition = "none";
-    activeItem.style.color = "var(--wx-mob-muted)";
-    void activeItem.offsetWidth;
     activeItem.style.transition = "";
     activeItem.style.transitionDelay = `${-elapsed}ms`;
     activeItem.style.color = "";
@@ -10638,10 +10772,67 @@ function renderQuotaDetailPanel(
   `;
 }
 
+/** Stack v0.5.73 tahap 9 (content-visibility): measured row
+ * heights by msgId, captured for rows near the viewport before
+ * each wholesale rebuild and re-applied as the row's
+ * contain-intrinsic-size. Without this every rebuilt offscreen
+ * row falls back to the CSS estimate and a 120-message list's
+ * scrollHeight/anchor/search-jump landing drift by the summed
+ * estimate error; with it, rows the user has actually seen keep
+ * their real height across rebuilds. Width-keyed: a rotation /
+ * resize invalidates by mismatch, never by wrong reuse. */
+const msgRowHeightCache = new Map<string, { h: number; w: number }>();
+const MSG_ROW_HEIGHT_CACHE_MAX = 600;
+function msgIntrinsicStyle(msgId: string): string {
+  const entry = msgRowHeightCache.get(msgId);
+  if (!entry || entry.w !== window.innerWidth || entry.h <= 0) return "";
+  return ` style="contain-intrinsic-size:auto ${Math.round(entry.h)}px"`;
+}
+function captureVisibleMsgRowHeights(msgEl: HTMLElement): void {
+  const rows = msgEl.querySelectorAll<HTMLElement>(".group-msg[data-msg-id]");
+  if (rows.length === 0) return;
+  const cRect = msgEl.getBoundingClientRect();
+  // Viewport only: a row outside it may still be skipped by
+  // content-visibility, and caching its intrinsic estimate as a
+  // "measured" height would poison the cache.
+  const topLimit = cRect.top;
+  const bottomLimit = cRect.bottom;
+  // Binary-search the first row whose bottom is below topLimit,
+  // then walk only the near-viewport window — rect reads for the
+  // whole 120-row list per render would defeat the purpose.
+  let lo = 0;
+  let hi = rows.length - 1;
+  let first = rows.length;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (rows[mid].getBoundingClientRect().bottom > topLimit) {
+      first = mid;
+      hi = mid - 1;
+    } else {
+      lo = mid + 1;
+    }
+  }
+  for (let i = first; i < rows.length; i += 1) {
+    const rect = rows[i].getBoundingClientRect();
+    if (rect.top > bottomLimit) break;
+    const id = rows[i].dataset.msgId;
+    if (id && rect.height > 0) {
+      msgRowHeightCache.delete(id);
+      msgRowHeightCache.set(id, { h: rect.height, w: window.innerWidth });
+    }
+  }
+  while (msgRowHeightCache.size > MSG_ROW_HEIGHT_CACHE_MAX) {
+    const oldest = msgRowHeightCache.keys().next().value;
+    if (oldest === undefined) break;
+    msgRowHeightCache.delete(oldest);
+  }
+}
+
 function saveChatMessageScrollPositions(): void {
   document.querySelectorAll<HTMLElement>(".group-messages[data-chat-scroll-key]").forEach((msgEl) => {
     const key = msgEl.dataset.chatScrollKey;
     if (!key || msgEl.clientHeight <= 0) return;
+    captureVisibleMsgRowHeights(msgEl);
     const atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight <= 64;
     // Tahap 7 anchor: topmost visible message (binary search by
     // rect bottom) + offset from the container top. Only needed
@@ -16429,7 +16620,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                     : msg.content;
                 return `
                   ${timeDividerHtml}
-                  <div class="group-msg user${isNewDirectMsg ? " is-new" : ""}${directTextSelectMode?.msgId === msg.id ? " text-select-active" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-direct-chat-key="${escapeHtml(draftKey)}">
+                  <div class="group-msg user${isNewDirectMsg ? " is-new" : ""}${directTextSelectMode?.msgId === msg.id ? " text-select-active" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-direct-chat-key="${escapeHtml(draftKey)}"${msgIntrinsicStyle(msg.id)}>
                     <div class="group-msg-user-col">
                       <div class="group-bubble user">
                         ${userMediaHtml}
@@ -16514,7 +16705,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                 .join("");
               return `
                 ${timeDividerHtml}
-                <div class="group-msg assistant${isNewDirectMsg ? " is-new" : ""}${directTextSelectMode?.msgId === msg.id ? " text-select-active" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-direct-chat-key="${escapeHtml(draftKey)}">
+                <div class="group-msg assistant${isNewDirectMsg ? " is-new" : ""}${directTextSelectMode?.msgId === msg.id ? " text-select-active" : ""}" data-msg-id="${escapeHtml(msg.id)}" data-direct-chat-key="${escapeHtml(draftKey)}"${msgIntrinsicStyle(msg.id)}>
                   <div class="group-msg-avatar">${cfg.avatarHtml}</div>
                   <div class="group-msg-main">
                     ${metaParts ? `<div class="group-msg-meta">${metaParts}</div>` : ""}
@@ -18788,9 +18979,12 @@ function stripNgobrolMarkerForDisplay(content: string): string {
 // Stack v0.5.65 (perf): LRU cache for rendered message markdown.
 // render() re-parsed every message (up to 120 per group) on each
 // snapshot; finished messages never change, so the cached HTML is
-// identical. Key = language (copy-code label) + alias signature +
-// content. Streaming bubbles change content per chunk, so they miss
-// and evict naturally; the cap bounds memory.
+// identical. Tahap 9: key = language + alias hash + content
+// length/double-hash instead of the full content string (the old
+// key retained a second copy of every bubble text in the Map and
+// hashed it whole on every lookup). Streaming bubbles change
+// content per chunk, so they miss and evict naturally; the cap
+// bounds memory.
 const markdownRenderCache = new Map<string, string>();
 const MARKDOWN_RENDER_CACHE_MAX = 300;
 
@@ -18850,7 +19044,7 @@ function unfoldStreamingBubble(textEl: HTMLElement): void {
 }
 
 function renderMessageTextWithMentions(content: string, memberAliases: string[]): string {
-  const cacheKey = `${getLanguage()}\u0000${memberAliases.join("\u0001")}\u0000${content}`;
+  const cacheKey = `${getLanguage()}\u0000${cheapHash(memberAliases)}\u0000${contentHash(content)}`;
   const cached = markdownRenderCache.get(cacheKey);
   if (cached !== undefined) {
     // Refresh recency (Map keeps insertion order).
@@ -19644,18 +19838,8 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   // Stack v0.5.60: stage labels are stored in the language active when
   // the round ran; translate at display time only (internal matching
   // above keeps using the stored value).
-  const localizeStageLabel = (label: string): string => {
-    const m = label.match(/^(?:Ngobrol|Discussion) (\d+)\/(\d+)$/);
-    if (m) return t("Discussion {0}/{1}", m[1], m[2]);
-    const known: Record<string, string> = {
-      "方案初稿": "Draft",
-      "交叉评审": "Cross-review",
-      "综合定稿": "Final draft",
-      "总结": "Summary",
-      "Penutup Ngobrol": "Discussion closer",
-    };
-    return t(known[label] ?? label);
-  };
+  // localizeStageLabel lives at module level (tahap 9 stage-pill
+  // patch paints the same text without a wholesale render).
   const msgsHtml =
     activeGroup.messages.length === 0
       ? isMobilePlatform(state.platform)
@@ -19722,7 +19906,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                   : "";
               return `
                 ${timeDividerHtml}
-                <div class="group-msg user${isNewMsg ? " is-new" : ""}${textSelectMode?.msgId === msg.id ? " text-select-active" : ""}" data-msg-id="${escapeHtml(msg.id)}">
+                <div class="group-msg user${isNewMsg ? " is-new" : ""}${textSelectMode?.msgId === msg.id ? " text-select-active" : ""}" data-msg-id="${escapeHtml(msg.id)}"${msgIntrinsicStyle(msg.id)}>
                   <div class="group-msg-user-col">
                     <div class="group-bubble user">
                       ${targetSummary}
@@ -19777,7 +19961,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             if (reviewStageCollapsed) {
               return `
                 ${timeDividerHtml}
-                <div class="group-msg assistant group-msg-collapsed${textSelectMode?.msgId === msg.id ? " text-select-active" : ""}" data-msg-id="${escapeHtml(msg.id)}">
+                <div class="group-msg assistant group-msg-collapsed${textSelectMode?.msgId === msg.id ? " text-select-active" : ""}" data-msg-id="${escapeHtml(msg.id)}"${msgIntrinsicStyle(msg.id)}>
                   <button class="group-stage-collapsed-row" data-expand-review-msg="${escapeHtml(msg.id)}" type="button">
                     ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind, meta?.ext?.avatar)}
                     <span class="group-msg-name">${highlightSearchText(senderDisplayName, groupSearchQuery)}</span>
@@ -19939,7 +20123,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
 
             return `
               ${timeDividerHtml}
-              <div class="group-msg assistant${isNewMsg ? " is-new" : ""}${textSelectMode?.msgId === msg.id ? " text-select-active" : ""}" data-msg-id="${escapeHtml(msg.id)}">
+              <div class="group-msg assistant${isNewMsg ? " is-new" : ""}${textSelectMode?.msgId === msg.id ? " text-select-active" : ""}" data-msg-id="${escapeHtml(msg.id)}"${msgIntrinsicStyle(msg.id)}>
                 <button class="group-msg-avatar-btn" type="button" title="${meta?.isExternal ? t("点击编辑「{0}」配置", escapeHtml(senderDisplayName)) : t("点击切换到「{0}」原生会话页", escapeHtml(senderDisplayName))}" ${jumpAttrs}>
                   ${renderMemberAvatarNode(state, meta?.acc, senderDisplayName, "", meta?.ext?.kind, meta?.ext?.avatar)}
                 </button>
@@ -20466,34 +20650,88 @@ interface StreamingContentChange {
   content: string;
 }
 
-// Stack v0.5.66 (perf tahap 2): section signatures are computed once
-// per snapshot object and cached in a WeakMap — the previous snapshot
-// reuses the signatures computed when it was "next", instead of
-// JSON.stringify-ing accounts/settings/every group twice per emit.
-// The compared strings are byte-identical to the old comparisons, so
-// the streaming-only vs full-render decision cannot change.
+/** Stack v0.5.60: stage labels are stored in the language active
+ * when the round ran; translate at display time only. Module
+ * level since tahap 9 so the in-place stage-pill patch and the
+ * wholesale render paint identical text. */
+function localizeStageLabel(label: string): string {
+  const m = label.match(/^(?:Ngobrol|Discussion) (\d+)\/(\d+)$/);
+  if (m) return t("Discussion {0}/{1}", m[1], m[2]);
+  const known: Record<string, string> = {
+    "方案初稿": "Draft",
+    "交叉评审": "Cross-review",
+    "综合定稿": "Final draft",
+    "总结": "Summary",
+    "Penutup Ngobrol": "Discussion closer",
+  };
+  return t(known[label] ?? label);
+}
+
+// Stack v0.5.73 tahap 9 (diff murah + patch non-struktural):
+// section signatures are cheapHash values (no JSON.stringify of
+// accounts/settings/group-meta/media per snapshot), cached per
+// snapshot object in a WeakMap like before. Account quota/auth
+// fields are VOLATILE: they no longer cancel the streaming
+// patch — visible quota strips / presence pips / stage quota
+// pill patch in place and one coalesced wholesale render is
+// scheduled ~900 ms out to paint every surface the patch does
+// not cover (dashboard, drawer, member bar), so nothing stays
+// stale. Stage-label changes patch the pill in place. Any
+// structural difference the diff does not recognise still
+// falls back to a full render — the fast path can only delay
+// a render, never drop one.
+const ACCOUNT_VOLATILE_KEYS: ReadonlySet<string> = new Set([
+  "quotaText",
+  "quotaPercent",
+  "quotaDetail",
+  "authState",
+  "cookieExpiresAtMs",
+  "cookieSessionOnly",
+]);
+const GROUP_META_SKIP_KEYS: ReadonlySet<string> = new Set(["messages"]);
+const DIRECT_META_SKIP_KEYS: ReadonlySet<string> = new Set([
+  "messages",
+  "archivedTopics",
+]);
+const MSG_STRUCTURAL_SKIP_KEYS: ReadonlySet<string> = new Set([
+  "content",
+  "stageLabel",
+]);
+
 interface SnapshotSignatures {
-  accounts: string;
-  activeAccount: string;
-  switchingAccount: string;
   settings: string;
   ngobrolRounds: string;
   externalAgents: string;
+  providers: string;
+  conflicts: string;
+  customProviders: string;
+  promptTemplates: string;
+  syncServer: string;
+  accountErrors: string;
+  accountStructural: string[];
   groupMeta: string[];
+  directMeta: string[];
 }
 const snapshotSignatureCache = new WeakMap<ManagerSnapshot, SnapshotSignatures>();
 function snapshotSignatures(snap: ManagerSnapshot): SnapshotSignatures {
   let sig = snapshotSignatureCache.get(snap);
   if (!sig) {
     sig = {
-      accounts: JSON.stringify(snap.accounts ?? []),
-      activeAccount: JSON.stringify(snap.activeAccount ?? null),
-      switchingAccount: JSON.stringify(snap.switchingAccount ?? null),
-      settings: JSON.stringify(snap.settings),
-      ngobrolRounds: JSON.stringify(snap.ngobrolRounds ?? []),
-      externalAgents: JSON.stringify(snap.externalAgents ?? []),
-      groupMeta: snap.groupChats.map((g) =>
-        JSON.stringify({ ...g, messages: undefined })
+      settings: cheapHash(snap.settings),
+      ngobrolRounds: cheapHash(snap.ngobrolRounds ?? []),
+      externalAgents: cheapHash(snap.externalAgents ?? []),
+      providers: cheapHash(snap.providers ?? []),
+      conflicts: cheapHash(snap.conflicts ?? []),
+      customProviders: cheapHash(snap.customProviders ?? []),
+      promptTemplates: cheapHash(snap.promptTemplates ?? []),
+      syncServer: cheapHash(snap.syncServer ?? null),
+      accountErrors: cheapHash(snap.accountErrors ?? []),
+      accountStructural: (snap.accounts ?? []).map((a) =>
+        cheapHash(a, ACCOUNT_VOLATILE_KEYS)
+      ),
+      groupMeta: snap.groupChats.map((g) => cheapHash(g, GROUP_META_SKIP_KEYS)),
+      directMeta: (snap.cueDirectChats ?? []).map((c) =>
+        cheapHash(c, DIRECT_META_SKIP_KEYS)
       ),
     };
     snapshotSignatureCache.set(snap, sig);
@@ -20501,18 +20739,42 @@ function snapshotSignatures(snap: ManagerSnapshot): SnapshotSignatures {
   return sig;
 }
 
+interface StreamingPatchPlan {
+  content: StreamingContentChange[];
+  stage: Array<{ gid: string; msgId: string; label: string | null }>;
+  volatileAccounts: AccountRecord[];
+  /** A coalesced wholesale render must follow (~900 ms) to paint
+   * surfaces the in-place patch does not cover. */
+  needsDeferredWholesale: boolean;
+}
+
+function accountVolatileChanged(
+  prev: AccountRecord,
+  next: AccountRecord
+): boolean {
+  return (
+    prev.quotaText !== next.quotaText ||
+    prev.quotaPercent !== next.quotaPercent ||
+    prev.authState !== next.authState ||
+    prev.cookieExpiresAtMs !== next.cookieExpiresAtMs ||
+    prev.cookieSessionOnly !== next.cookieSessionOnly ||
+    cheapHash(prev.quotaDetail) !== cheapHash(next.quotaDetail)
+  );
+}
+
 function streamingOnlyChanges(
   prev: ManagerSnapshot,
   next: ManagerSnapshot
-): StreamingContentChange[] | null {
+): StreamingPatchPlan | null {
   if (prev.activeGroupId !== next.activeGroupId) return null;
   if (!next.activeGroupId) return null;
   if (prev.groupChats.length !== next.groupChats.length) return null;
+  if (prev.accounts.length !== next.accounts.length) return null;
   const prevSig = snapshotSignatures(prev);
   const nextSig = snapshotSignatures(next);
-  if (prevSig.accounts !== nextSig.accounts) return null;
-  if (prevSig.activeAccount !== nextSig.activeAccount) return null;
-  if (prevSig.switchingAccount !== nextSig.switchingAccount) return null;
+  if (cheapHash(prev.activeAccount) !== cheapHash(next.activeAccount)) return null;
+  if (cheapHash(prev.switchingAccount) !== cheapHash(next.switchingAccount)) return null;
+  if (prev.selectedProviderId !== next.selectedProviderId) return null;
   if (prevSig.settings !== nextSig.settings) return null;
   if (prev.notice !== next.notice) return null;
   // Stack v0.5.57: a Ngobrol round starting/stepping/finishing only
@@ -20521,33 +20783,232 @@ function streamingOnlyChanges(
   // bar stayed on screen after the round ended.
   if (prevSig.ngobrolRounds !== nextSig.ngobrolRounds) return null;
   if (prev.modalActive !== next.modalActive) return null;
-  if (prev.providers.length !== next.providers.length) return null;
+  if (prevSig.providers !== nextSig.providers) return null;
   if (prevSig.externalAgents !== nextSig.externalAgents) return null;
-  const changes: StreamingContentChange[] = [];
+  if (prevSig.conflicts !== nextSig.conflicts) return null;
+  if (prevSig.customProviders !== nextSig.customProviders) return null;
+  if (prevSig.promptTemplates !== nextSig.promptTemplates) return null;
+  if (prevSig.syncServer !== nextSig.syncServer) return null;
+  if (
+    prev.settings.webdav?.password !== next.settings.webdav?.password ||
+    prev.settings.webdav?.syncPassphrase !== next.settings.webdav?.syncPassphrase
+  ) {
+    return null;
+  }
+  const prevExt = prev.externalAgents ?? [];
+  const nextExt = next.externalAgents ?? [];
+  if (prevExt.length !== nextExt.length) return null;
+  for (let ei = 0; ei < nextExt.length; ei += 1) {
+    if (prevExt[ei]?.apiKey !== nextExt[ei]?.apiKey) return null;
+  }
+
+  const plan: StreamingPatchPlan = {
+    content: [],
+    stage: [],
+    volatileAccounts: [],
+    needsDeferredWholesale: false,
+  };
+  // Quota-refresh stamp / account page errors: volatile, painted
+  // by the deferred wholesale (presence patch below covers the
+  // visible pip for auth changes on the account itself).
+  if ((prev.quotaLastCheckedMs ?? 0) !== (next.quotaLastCheckedMs ?? 0)) {
+    plan.needsDeferredWholesale = true;
+  }
+  if (prevSig.accountErrors !== nextSig.accountErrors) {
+    plan.needsDeferredWholesale = true;
+  }
+  for (let ai = 0; ai < next.accounts.length; ai += 1) {
+    const pa = prev.accounts[ai];
+    const na = next.accounts[ai];
+    if (!pa || pa.providerId !== na.providerId || pa.uuid !== na.uuid) return null;
+    if (prevSig.accountStructural[ai] !== nextSig.accountStructural[ai]) {
+      return null;
+    }
+    if (pa.proxyUrl !== na.proxyUrl || pa.endpointUrl !== na.endpointUrl) {
+      return null;
+    }
+    if (accountVolatileChanged(pa, na)) {
+      plan.volatileAccounts.push(na);
+      plan.needsDeferredWholesale = true;
+    }
+  }
+
+  const checkMessages = (
+    prevMsgs: GroupChatMessage[],
+    nextMsgs: GroupChatMessage[],
+    onContent: (nm: GroupChatMessage) => boolean,
+    onStage: (nm: GroupChatMessage) => void
+  ): boolean => {
+    if (prevMsgs.length !== nextMsgs.length) return false;
+    for (let mi = 0; mi < nextMsgs.length; mi += 1) {
+      const pm = prevMsgs[mi];
+      const nm = nextMsgs[mi];
+      if (!pm || pm.id !== nm.id) return false;
+      // Structural hash covers status/error/media/pendingApproval/
+      // attachments/quote/targets — an approval card appearing
+      // mid-stream can no longer be swallowed by the patch.
+      if (
+        cheapHash(pm, MSG_STRUCTURAL_SKIP_KEYS) !==
+        cheapHash(nm, MSG_STRUCTURAL_SKIP_KEYS)
+      ) {
+        return false;
+      }
+      if ((pm.stageLabel ?? null) !== (nm.stageLabel ?? null)) onStage(nm);
+      if (pm.content !== nm.content && !onContent(nm)) return false;
+    }
+    return true;
+  };
+
   for (let gi = 0; gi < next.groupChats.length; gi += 1) {
     const pg = prev.groupChats[gi];
     const ng = next.groupChats[gi];
     if (!pg || pg.id !== ng.id) return null;
-    // Whole group record except messages must be identical.
-    if (prevSig.groupMeta[gi] !== nextSig.groupMeta[gi]) {
+    if (prevSig.groupMeta[gi] !== nextSig.groupMeta[gi]) return null;
+    const ok = checkMessages(
+      pg.messages,
+      ng.messages,
+      (nm) => {
+        if (nm.status !== "streaming" || ng.id !== next.activeGroupId) return false;
+        plan.content.push({ gid: ng.id, msgId: nm.id, content: nm.content });
+        return true;
+      },
+      (nm) => {
+        if (ng.id === next.activeGroupId) {
+          plan.stage.push({ gid: ng.id, msgId: nm.id, label: nm.stageLabel ?? null });
+        } else {
+          plan.needsDeferredWholesale = true;
+        }
+      }
+    );
+    if (!ok) return null;
+  }
+
+  // Direct chats were not diffed at all before tahap 9: a direct
+  // terminal/approval snapshot could be swallowed while a group
+  // streamed. Streaming direct content is painted by the
+  // stream-chunk path; the deferred wholesale is the backstop.
+  const prevDirect = prev.cueDirectChats ?? [];
+  const nextDirect = next.cueDirectChats ?? [];
+  if (prevDirect.length !== nextDirect.length) return null;
+  for (let di = 0; di < nextDirect.length; di += 1) {
+    const pc = prevDirect[di];
+    const nc = nextDirect[di];
+    if (
+      !pc ||
+      (pc.providerId ?? "cue") !== (nc.providerId ?? "cue") ||
+      pc.accountUuid !== nc.accountUuid
+    ) {
       return null;
     }
-    if (pg.messages.length !== ng.messages.length) return null;
-    for (let mi = 0; mi < ng.messages.length; mi += 1) {
-      const pm = pg.messages[mi];
-      const nm = ng.messages[mi];
-      if (!pm || pm.id !== nm.id) return null;
-      if (pm.status !== nm.status) return null;
-      if ((pm.stageLabel ?? null) !== (nm.stageLabel ?? null)) return null;
-      if (pm.error !== nm.error) return null;
-      if (JSON.stringify(pm.media ?? []) !== JSON.stringify(nm.media ?? [])) return null;
-      if (pm.content !== nm.content) {
-        if (nm.status !== "streaming" || ng.id !== next.activeGroupId) return null;
-        changes.push({ gid: ng.id, msgId: nm.id, content: nm.content });
+    if (prevSig.directMeta[di] !== nextSig.directMeta[di]) return null;
+    if (cheapHash(pc.archivedTopics ?? []) !== cheapHash(nc.archivedTopics ?? [])) {
+      return null;
+    }
+    const ok = checkMessages(
+      pc.messages,
+      nc.messages,
+      (nm) => {
+        if (nm.status !== "streaming") return false;
+        plan.needsDeferredWholesale = true;
+        return true;
+      },
+      () => {
+        plan.needsDeferredWholesale = true;
       }
+    );
+    if (!ok) return null;
+  }
+  return plan;
+}
+
+/** Tahap 9: patch the visible non-structural surfaces for one
+ * volatile account — sidebar quota strip(s), presence pip +
+ * limited row class, direct-stage quota pill, mobile account
+ * quota label. Anything not on screen (or not patchable, e.g.
+ * a strip appearing where none was) is left to the deferred
+ * wholesale render the caller schedules. Quota hover is a
+ * document-level mouseover delegation, so replacing the strip
+ * node cannot kill it. */
+function patchVolatileAccountInPlace(
+  snap: ManagerSnapshot,
+  acc: AccountRecord
+): void {
+  const presence = resolveAccountPresence(snap, acc);
+  const quotaState = resolveQuotaState(acc);
+  const summary = buildSidebarQuotaSummary(acc, presence, quotaState, snap);
+  document
+    .querySelectorAll<HTMLElement>(
+      `[data-quota-hover-provider="${CSS.escape(acc.providerId)}"][data-quota-hover-uuid="${CSS.escape(acc.uuid)}"]`
+    )
+    .forEach((strip) => {
+      if (summary) strip.outerHTML = renderSidebarQuotaStrip(acc, summary);
+      else strip.remove();
+    });
+  document
+    .querySelectorAll<HTMLElement>(
+      `.wx-chat-row[data-provider-id="${CSS.escape(acc.providerId)}"][data-switch-uuid="${CSS.escape(acc.uuid)}"]`
+    )
+    .forEach((row) => {
+      row.classList.toggle("is-limited", presence.state === "limited");
+      const pip = row.querySelector<HTMLElement>(".wx-presence-dot");
+      if (pip) pip.outerHTML = renderPresencePip(presence);
+    });
+  if (
+    snap.activeAccount?.providerId === acc.providerId &&
+    snap.activeAccount?.uuid === acc.uuid
+  ) {
+    const pill = document.querySelector<HTMLElement>(".wx-stage-quota-pill");
+    if (pill && acc.quotaText) {
+      pill.className = `wx-stage-quota-pill ${quotaState.status}`;
+      pill.textContent = acc.quotaText;
     }
   }
-  return changes;
+  document
+    .querySelectorAll<HTMLElement>(
+      `.account-row[data-provider-id="${CSS.escape(acc.providerId)}"][data-switch-uuid="${CSS.escape(acc.uuid)}"]`
+    )
+    .forEach((row) => {
+      if (
+        row.classList.contains("logged-out") ||
+        row.classList.contains("has-page-error") ||
+        row.classList.contains("switching") ||
+        row.classList.contains("has-detail")
+      ) {
+        return;
+      }
+      const label = row.querySelector<HTMLElement>(".quota-label-text");
+      if (label && acc.quotaText) label.textContent = acc.quotaText;
+    });
+}
+
+/** Tahap 9: patch one stage pill in the active group list.
+ * Returns false when the row/head is not on screen — the caller
+ * then relies on the deferred wholesale. */
+function patchStagePillInPlace(msgId: string, label: string | null): boolean {
+  const row = document.querySelector<HTMLElement>(
+    `.group-messages .group-msg[data-msg-id="${CSS.escape(msgId)}"]`
+  );
+  if (!row) return false;
+  const pill = row.querySelector<HTMLElement>(".group-stage-pill");
+  if (!label) {
+    pill?.remove();
+    return true;
+  }
+  const text = localizeStageLabel(label);
+  if (pill) {
+    if (pill.textContent !== text) pill.textContent = text;
+    return true;
+  }
+  const head = row.querySelector<HTMLElement>(".group-msg-head");
+  if (!head) return false;
+  const span = document.createElement("span");
+  span.className = "group-stage-pill";
+  span.textContent = text;
+  // Wholesale order is stage pill before status pill.
+  const statusPill = head.querySelector<HTMLElement>(".group-status-pill");
+  if (statusPill) head.insertBefore(span, statusPill);
+  else head.appendChild(span);
+  return true;
 }
 
 /** Stack v0.5.72 tahap 3 (item 3): cached bubble/list elements for
@@ -20567,9 +21028,9 @@ function streamBubbleRowOnScreen(msgId: string): boolean {
 
 function tryUpdateStreamingBubblesInPlace(
   snap: ManagerSnapshot,
-  changes: StreamingContentChange[]
+  plan: StreamingPatchPlan
 ): boolean {
-  if (changes.length === 0) return true;
+  const changes = plan.content;
   const activeGroup = snap.groupChats.find((g) => g.id === snap.activeGroupId);
   if (!activeGroup) return false;
   // Resolve every target first: a missing node must fall back to a
@@ -20607,6 +21068,20 @@ function tryUpdateStreamingBubblesInPlace(
     }
     streamBubbleElCache.set(cacheKey, { textEl, listEl });
     targets.push({ el: textEl, content: ch.content, listEl });
+  }
+  // Tahap 9: non-structural patches ride the same fast path.
+  // A stage pill that cannot be patched downgrades to the
+  // deferred wholesale instead of cancelling the bubble patch.
+  for (const st of plan.stage) {
+    if (!patchStagePillInPlace(st.msgId, st.label)) {
+      plan.needsDeferredWholesale = true;
+    }
+  }
+  for (const acc of plan.volatileAccounts) {
+    patchVolatileAccountInPlace(snap, acc);
+  }
+  if (plan.stage.length > 0 || plan.volatileAccounts.length > 0) {
+    perfCount("volatilePatch");
   }
   for (const t of targets) {
     // Stack v0.5.70 (read more): streaming again (retry) — unfold.
@@ -21053,7 +21528,95 @@ function bindPoolSubNodeCheckboxes(root: ParentNode): void {
   });
 }
 
+
+/** Stack v0.5.73 tahap 9 (event delegation, keluarga aman):
+ * ONE document click listener for leaf data-* families that
+ * used to rebind per node on every wholesale render (bottom
+ * nav, jump pill, section heads, desktop tabs, chat filter,
+ * archived header, review expand/collapse, read-more toggle,
+ * copy buttons — the last two scale with message count).
+ * bindEvents refreshes the handler table each render (closures
+ * capture the same state/provider as the per-node bindings
+ * did), so partial DOM swaps keep working without rebinding
+ * and a stale closure can never outlive its render.
+ * Semantics preserved vs per-node binding:
+ *  - innermost match runs first (bubble order), then ancestors;
+ *  - a handler calling stopPropagation also stops the other
+ *    document click listeners (stopImmediatePropagation), as
+ *    stopPropagation at the button used to;
+ *  - an inner per-node handler that stopPropagation()s (quick-
+ *    add inside a section head) prevents the delegated head
+ *    handler, exactly as it prevented the head's own listener;
+ *  - disabled buttons and spotlight clones never dispatch.
+ * Families NOT delegated: anything with gesture/touch state,
+ * media, approvals, row selection, modal forms — per-node
+ * binding stays where order/state is delicate. */
+type DelegatedClickHandler = (el: HTMLElement, ev: MouseEvent) => void;
+let delegatedClickTable: Array<{
+  selector: string;
+  handler: DelegatedClickHandler;
+}> = [];
+let delegatedClickBound = false;
+function delegateClick(selector: string, handler: DelegatedClickHandler): void {
+  delegatedClickTable.push({ selector, handler });
+}
+function bindDelegatedClickOnce(): void {
+  if (delegatedClickBound) return;
+  delegatedClickBound = true;
+  document.addEventListener("click", (ev) => {
+    const target = ev.target as HTMLElement | null;
+    if (!target?.closest || delegatedClickTable.length === 0) return;
+    if (
+      target.closest(
+        ".group-action-sheet-spotlight, .direct-action-sheet-spotlight, .chat-row-spotlight"
+      )
+    ) {
+      return;
+    }
+    const matches: Array<{
+      el: HTMLElement;
+      handler: DelegatedClickHandler;
+      depth: number;
+    }> = [];
+    for (const entry of delegatedClickTable) {
+      const el = target.closest<HTMLElement>(entry.selector);
+      if (!el) continue;
+      if (el instanceof HTMLButtonElement && el.disabled) continue;
+      let depth = 0;
+      let node: HTMLElement | null = target;
+      while (node && node !== el) {
+        depth += 1;
+        node = node.parentElement;
+      }
+      matches.push({ el, handler: entry.handler, depth });
+    }
+    if (matches.length === 0) return;
+    matches.sort((a, b) => a.depth - b.depth);
+    let stopped = false;
+    const origStop = ev.stopPropagation.bind(ev);
+    ev.stopPropagation = () => {
+      stopped = true;
+      origStop();
+    };
+    try {
+      for (const m of matches) {
+        perfCount("delegated");
+        m.handler(m.el, ev);
+        if (stopped) break;
+      }
+    } finally {
+      ev.stopPropagation = origStop;
+    }
+    if (stopped) ev.stopImmediatePropagation();
+  });
+}
+
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
+  // Tahap 9: fresh delegated-handler table for this render; the
+  // root listener itself is attached once, before the other
+  // once-listeners, matching per-node bubble order.
+  delegatedClickTable = [];
+  bindDelegatedClickOnce();
   // Stack v0.5.41 (S1): tap-outside / Escape listener (once) + activate
   // or maintain text-select mode for this render.
   bindTextSelectOutsideOnce();
@@ -21201,76 +21764,68 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   };
 
-  document.querySelectorAll<HTMLElement>("[data-mobile-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const next = btn.dataset.mobileTab as MobileTab | undefined;
-      if (!next || mobileTab === next) return;
-      const prevTabIndex = mobileTabIndex(mobileTab);
-      mobileTab = next;
-      // Tahap 6: record the slide; render()'s tail FLIPs it and
-      // any wholesale render inside the window resumes at phase.
-      navPillAnim = {
-        from: prevTabIndex,
-        to: mobileTabIndex(next),
-        startedAt: Date.now(),
-      };
-      // Stack v0.5.70 (arsip): leaving the list drops any multi-
-      // select — invisible picks must not ride along into a bulk
-      // action (delete included) on the next list.
-      exitChatSelectMode();
-      mobileQuickMenuOpen = false;
-      mobileGroupToolsOpen = false;
-      mobileGroupHeaderMenuOpen = false;
-      mobileMembersExpanded = false;
-      mobileGroupListOpen = true;
-      render();
-    });
+  delegateClick("[data-mobile-tab]", (btn) => {
+    const next = btn.dataset.mobileTab as MobileTab | undefined;
+    if (!next || mobileTab === next) return;
+    const prevTabIndex = mobileTabIndex(mobileTab);
+    mobileTab = next;
+    // Tahap 6: record the slide; render()'s tail FLIPs it and
+    // any wholesale render inside the window resumes at phase.
+    navPillAnim = {
+      from: prevTabIndex,
+      to: mobileTabIndex(next),
+      startedAt: Date.now(),
+    };
+    // Stack v0.5.70 (arsip): leaving the list drops any multi-
+    // select — invisible picks must not ride along into a bulk
+    // action (delete included) on the next list.
+    exitChatSelectMode();
+    mobileQuickMenuOpen = false;
+    mobileGroupToolsOpen = false;
+    mobileGroupHeaderMenuOpen = false;
+    mobileMembersExpanded = false;
+    mobileGroupListOpen = true;
+    render();
   });
 
   // Tahap 7: jump-to-bottom pill — force-bottom (survives a
   // wholesale render mid-scroll) + smooth scroll to the end.
-  document
-    .querySelectorAll<HTMLElement>("[data-jump-bottom-key]")
-    .forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const key = btn.dataset.jumpBottomKey;
-        if (!key) return;
-        forceChatScrollBottomKeys.add(key);
-        const st = chatJumpPillCounts[key];
-        if (st) st.count = 0;
-        chatJumpPillJumpingUntil.set(key, Date.now() + 700);
-        btn.classList.add("is-hidden");
-        const list = document.querySelector<HTMLElement>(
-          `.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`
-        );
-        if (list) {
-          list.scrollTo({
-            top: list.scrollHeight,
-            behavior: scrollBehavior(),
-          });
-          chatListAtBottom.set(list, true);
-        }
-        if (chatScrollStates[key]) {
-          chatScrollStates[key] = {
-            ...chatScrollStates[key],
-            atBottom: true,
-          };
-        }
-      });
-    });
-
-  document.querySelectorAll<HTMLElement>("[data-toggle-qq-group]").forEach((head) => {
-    head.addEventListener("click", () => {
-      const groupKey = head.dataset.toggleQqGroup;
-      if (!groupKey) return;
-      if (mobileCollapsedGroups.has(groupKey)) {
-        mobileCollapsedGroups.delete(groupKey);
-      } else {
-        mobileCollapsedGroups.add(groupKey);
+  delegateClick("[data-jump-bottom-key]", (btn) => {
+      const key = btn.dataset.jumpBottomKey;
+      if (!key) return;
+      forceChatScrollBottomKeys.add(key);
+      const st = chatJumpPillCounts[key];
+      if (st) st.count = 0;
+      chatJumpPillJumpingUntil.set(key, Date.now() + 700);
+      btn.classList.add("is-hidden");
+      const list = document.querySelector<HTMLElement>(
+        `.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`
+      );
+      if (list) {
+        list.scrollTo({
+          top: list.scrollHeight,
+          behavior: scrollBehavior(),
+        });
+        chatListAtBottom.set(list, true);
       }
-      saveCollapsedMobileGroups();
-      rerenderPreservingScroll();
-    });
+      if (chatScrollStates[key]) {
+        chatScrollStates[key] = {
+          ...chatScrollStates[key],
+          atBottom: true,
+        };
+      }
+  });
+
+  delegateClick("[data-toggle-qq-group]", (head) => {
+    const groupKey = head.dataset.toggleQqGroup;
+    if (!groupKey) return;
+    if (mobileCollapsedGroups.has(groupKey)) {
+      mobileCollapsedGroups.delete(groupKey);
+    } else {
+      mobileCollapsedGroups.add(groupKey);
+    }
+    saveCollapsedMobileGroups();
+    rerenderPreservingScroll();
   });
 
   document.querySelector("#mobile-quick-menu-btn")?.addEventListener("click", (ev) => {
@@ -21573,35 +22128,31 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
-  document.querySelectorAll<HTMLElement>("[data-desktop-tab]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const next = btn.dataset.desktopTab as DesktopTab | undefined;
-      if (!next || desktopTab === next) return;
-      desktopTab = next;
-      exitChatSelectMode();
-      desktopQuickMenuOpen = false;
-      rerenderPreservingScroll();
-    });
+  delegateClick("[data-desktop-tab]", (btn) => {
+    const next = btn.dataset.desktopTab as DesktopTab | undefined;
+    if (!next || desktopTab === next) return;
+    desktopTab = next;
+    exitChatSelectMode();
+    desktopQuickMenuOpen = false;
+    rerenderPreservingScroll();
   });
 
-  document.querySelectorAll<HTMLElement>("[data-chat-filter]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const next = btn.dataset.chatFilter;
-      if (!next || chatPlatformFilter === next) return;
-      // Stack v0.5.70 (arsip, keputusan 2): switching the platform
-      // filter leaves archive mode and drops multi-select — archive
-      // mode used to stick across filters with its header hidden
-      // by the filtered count, an empty list with no way out.
-      showArchivedChats = false;
-      exitChatSelectMode();
-      setChatPlatformFilter(next);
-      // Stack v0.5.72 tahap 2: deliberate reset — the filtered list
-      // starts at the top on both shells (the filter bar's own
-      // scrollLeft is preserved by the registry).
-      resetRegistryScroll("desktop:chats");
-      resetRegistryScroll("mobile:messages");
-      render();
-    });
+  delegateClick("[data-chat-filter]", (btn) => {
+    const next = btn.dataset.chatFilter;
+    if (!next || chatPlatformFilter === next) return;
+    // Stack v0.5.70 (arsip, keputusan 2): switching the platform
+    // filter leaves archive mode and drops multi-select — archive
+    // mode used to stick across filters with its header hidden
+    // by the filtered count, an empty list with no way out.
+    showArchivedChats = false;
+    exitChatSelectMode();
+    setChatPlatformFilter(next);
+    // Stack v0.5.72 tahap 2: deliberate reset — the filtered list
+    // starts at the top on both shells (the filter bar's own
+    // scrollLeft is preserved by the registry).
+    resetRegistryScroll("desktop:chats");
+    resetRegistryScroll("mobile:messages");
+    render();
   });
 
   bindDebouncedSearchInput(
@@ -21677,13 +22228,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
-  document.querySelectorAll<HTMLElement>("[data-toggle-desktop-group]").forEach((head) => {
-    head.addEventListener("click", () => {
-      const groupKey = head.dataset.toggleDesktopGroup;
-      if (!groupKey) return;
-      toggleDesktopCollapsedGroup(groupKey);
-      rerenderPreservingScroll();
-    });
+  delegateClick("[data-toggle-desktop-group]", (head) => {
+    const groupKey = head.dataset.toggleDesktopGroup;
+    if (!groupKey) return;
+    toggleDesktopCollapsedGroup(groupKey);
+    rerenderPreservingScroll();
   });
 
   document.querySelectorAll<HTMLElement>("[data-desktop-pin-id]").forEach((btn) => {
@@ -21696,12 +22245,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
-  document.querySelectorAll<HTMLElement>("[data-toggle-archived-chats]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      showArchivedChats = !showArchivedChats;
-      exitChatSelectMode();
-      rerenderPreservingScroll();
-    });
+  delegateClick("[data-toggle-archived-chats]", (_btn) => {
+    showArchivedChats = !showArchivedChats;
+    exitChatSelectMode();
+    rerenderPreservingScroll();
   });
 
   document.querySelectorAll<HTMLElement>("[data-desktop-ext-id]").forEach((row) => {
@@ -23884,41 +24431,37 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   // Stack v0.5.9 (F-3): expand/collapse one Review stage message, and
   // the global show/hide-stages switch (persisted in localStorage).
-  document.querySelectorAll("[data-expand-review-msg]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const id = (btn as HTMLElement).dataset.expandReviewMsg;
-      if (id) {
-        const fromPx =
-          (btn as HTMLElement).closest(".group-msg")?.getBoundingClientRect()
-            .height ?? 0;
-        expandedReviewMsgIds.add(id);
-        rerenderPreservingScroll();
-        animateExpandHeight(
-          document.querySelector<HTMLElement>(
-            `.group-msg[data-msg-id="${CSS.escape(id)}"]`
-          ),
-          fromPx
-        );
-      }
-    });
+  delegateClick("[data-expand-review-msg]", (btn) => {
+    const id = (btn as HTMLElement).dataset.expandReviewMsg;
+    if (id) {
+      const fromPx =
+        (btn as HTMLElement).closest(".group-msg")?.getBoundingClientRect()
+          .height ?? 0;
+      expandedReviewMsgIds.add(id);
+      rerenderPreservingScroll();
+      animateExpandHeight(
+        document.querySelector<HTMLElement>(
+          `.group-msg[data-msg-id="${CSS.escape(id)}"]`
+        ),
+        fromPx
+      );
+    }
   });
-  document.querySelectorAll("[data-collapse-review-msg]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const id = (btn as HTMLElement).dataset.collapseReviewMsg;
-      if (id) {
-        const fromPx =
-          (btn as HTMLElement).closest(".group-msg")?.getBoundingClientRect()
-            .height ?? 0;
-        expandedReviewMsgIds.delete(id);
-        rerenderPreservingScroll();
-        animateExpandHeight(
-          document.querySelector<HTMLElement>(
-            `.group-msg[data-msg-id="${CSS.escape(id)}"]`
-          ),
-          fromPx
-        );
-      }
-    });
+  delegateClick("[data-collapse-review-msg]", (btn) => {
+    const id = (btn as HTMLElement).dataset.collapseReviewMsg;
+    if (id) {
+      const fromPx =
+        (btn as HTMLElement).closest(".group-msg")?.getBoundingClientRect()
+          .height ?? 0;
+      expandedReviewMsgIds.delete(id);
+      rerenderPreservingScroll();
+      animateExpandHeight(
+        document.querySelector<HTMLElement>(
+          `.group-msg[data-msg-id="${CSS.escape(id)}"]`
+        ),
+        fromPx
+      );
+    }
   });
   // Stack v0.5.30 (D3/D6): expand/collapse a folded media group
   // ("N referensi web" / "N file" row) — same pattern as the review
@@ -23952,24 +24495,24 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       passive: true,
     });
     btn.addEventListener("contextmenu", (e) => e.stopPropagation());
-    btn.addEventListener("click", (e) => {
-      e.stopPropagation();
-      const key = btn.dataset.longMsgToggle;
-      if (!key) return;
-      const row = btn.closest<HTMLElement>(".group-msg");
-      const fromPx = row?.getBoundingClientRect().height ?? 0;
-      if (expandedLongMsgIds.has(key)) expandedLongMsgIds.delete(key);
-      else expandedLongMsgIds.add(key);
-      rerenderPreservingScroll();
-      animateExpandHeight(
-        row?.dataset.msgId
-          ? document.querySelector<HTMLElement>(
-              `.group-msg[data-msg-id="${CSS.escape(row.dataset.msgId)}"]`
-            )
-          : null,
-        fromPx
-      );
-    });
+  });
+  delegateClick("[data-long-msg-toggle]", (btn, e) => {
+    e.stopPropagation();
+    const key = btn.dataset.longMsgToggle;
+    if (!key) return;
+    const row = btn.closest<HTMLElement>(".group-msg");
+    const fromPx = row?.getBoundingClientRect().height ?? 0;
+    if (expandedLongMsgIds.has(key)) expandedLongMsgIds.delete(key);
+    else expandedLongMsgIds.add(key);
+    rerenderPreservingScroll();
+    animateExpandHeight(
+      row?.dataset.msgId
+        ? document.querySelector<HTMLElement>(
+            `.group-msg[data-msg-id="${CSS.escape(row.dataset.msgId)}"]`
+          )
+        : null,
+      fromPx
+    );
   });
   // Stack v0.5.31 (E4): expand/collapse an image grid with 5+ images
   // ("+N" tile) — same pattern as the media-collapse toggle above.
@@ -24060,26 +24603,22 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     );
   });
 
-  document.querySelectorAll<HTMLButtonElement>("[data-copy-group-msg-id]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const mid = btn.dataset.copyGroupMsgId;
-      const activeGroup = state.activeGroupId
-        ? state.groupChats.find((g) => g.id === state.activeGroupId)
-        : undefined;
-      const msg = activeGroup?.messages.find((m) => m.id === mid);
-      if (msg?.content) {
-        void copyTextWithFlash(msg.content, null);
-      }
-    });
+  delegateClick("[data-copy-group-msg-id]", (btn) => {
+    const mid = btn.dataset.copyGroupMsgId;
+    const activeGroup = state.activeGroupId
+      ? state.groupChats.find((g) => g.id === state.activeGroupId)
+      : undefined;
+    const msg = activeGroup?.messages.find((m) => m.id === mid);
+    if (msg?.content) {
+      void copyTextWithFlash(msg.content, null);
+    }
   });
 
-  document.querySelectorAll<HTMLButtonElement>(".md-copy-code-btn").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const codeEl = btn.closest(".md-code-block")?.querySelector("code");
-      if (codeEl?.textContent) {
-        void copyTextWithFlash(codeEl.textContent, btn);
-      }
-    });
+  delegateClick(".md-copy-code-btn", (btn) => {
+    const codeEl = btn.closest(".md-code-block")?.querySelector("code");
+    if (codeEl?.textContent) {
+      void copyTextWithFlash(codeEl.textContent, btn);
+    }
   });
 
   document.querySelector("#group-new-topic-btn")?.addEventListener("click", () => {
@@ -30776,7 +31315,7 @@ async function bootstrap(): Promise<void> {
     },
     { capture: true, passive: true }
   );
-  const scheduleDeferredSnapshotRender = (): void => {
+  const scheduleDeferredSnapshotRender = (minDelayMs = 0): void => {
     if (pendingFullRenderTimer !== null) return;
     const now = Date.now();
     // Tahap 3 item 4: a defer start left over from an earlier cycle
@@ -30792,6 +31331,7 @@ async function bootstrap(): Promise<void> {
     // composition can legitimately last seconds, and the render
     // always runs with the latest snapshot once it ends.
     const delay = Math.max(
+      minDelayMs,
       snapshotRenderDelayMs(now,
         chatScrollActiveUntil,
         gestureRenderHoldUntilMs, chatScrollDeferStartedAt
@@ -30891,9 +31431,14 @@ async function bootstrap(): Promise<void> {
         patched =
           snapshot.activeGroupId !== chunk.groupId ||
           !streamBubbleRowOnScreen(chunk.msgId) ||
-          tryUpdateStreamingBubblesInPlace(snapshot, [
-            { gid: chunk.groupId, msgId: chunk.msgId, content: chunk.content },
-          ]);
+          tryUpdateStreamingBubblesInPlace(snapshot, {
+            content: [
+              { gid: chunk.groupId, msgId: chunk.msgId, content: chunk.content },
+            ],
+            stage: [],
+            volatileAccounts: [],
+            needsDeferredWholesale: false,
+          });
       }
     } else if (chunk.scope === "direct") {
       const chat = (snapshot.cueDirectChats ?? []).find(
@@ -31003,17 +31548,25 @@ async function bootstrap(): Promise<void> {
     // destroys the composer textarea mid-typing and drops keystrokes.
     // Anything else arriving while a member streams is coalesced to one
     // render per 900 ms.
-    const streamingChanges =
+    const streamingPlan =
       prevSnapshot && modal.kind === "none"
         ? streamingOnlyChanges(prevSnapshot, nextSnapshot)
         : null;
-    if (streamingChanges !== null) {
-      if (tryUpdateStreamingBubblesInPlace(nextSnapshot, streamingChanges)) {
+    if (streamingPlan !== null) {
+      if (tryUpdateStreamingBubblesInPlace(nextSnapshot, streamingPlan)) {
         snapshot = nextSnapshot;
         syncAndroidDocumentZoom(clampUiZoomPercent(snapshot.settings.uiZoomPercent));
         syncViewModeFromSnapshot(snapshot);
         if (snapshot.activeAccount || !snapshot.switchingAccount) {
           optimisticSwitching = null;
+        }
+        // Tahap 9: volatile quota/auth/stage changes patched in
+        // place above; one coalesced wholesale ~900 ms out paints
+        // the surfaces the patch does not cover, so no quota or
+        // auth state can stay stale. Same rate cap as the old
+        // streaming coalesce — typing is never rebuilt under.
+        if (streamingPlan.needsDeferredWholesale) {
+          scheduleDeferredSnapshotRender(900);
         }
         return;
       }
@@ -31213,15 +31766,25 @@ async function bootstrap(): Promise<void> {
             ? !(isFocused && viewingSameDirect)
             : false;
       if (shouldAddUnread) {
-        if (p.kind === "group" && p.groupId) {
-          incrementUnreadForTarget(unreadKeyForGroup(p.groupId));
-          // Tahap 6: unread badge paint queues behind composition;
-          // the count itself is already recorded (and persisted by
-          // incrementUnreadForTarget), sound below still plays now.
-          scheduleAsyncRender();
-        } else if (p.kind === "direct" && p.providerId && p.accountUuid) {
-          incrementUnreadForTarget(unreadKeyForAccount(p.providerId, p.accountUuid));
-          scheduleAsyncRender();
+        // Tahap 9: increment-only badge paint in place when both
+        // badges already exist; anything structural (first
+        // unread, row not on screen, unarchive move) keeps the
+        // wholesale path. Composition safety: the patch touches
+        // only badge text nodes, never an input.
+        const unreadKey =
+          p.kind === "group" && p.groupId
+            ? unreadKeyForGroup(p.groupId)
+            : p.kind === "direct" && p.providerId && p.accountUuid
+              ? unreadKeyForAccount(p.providerId, p.accountUuid)
+              : null;
+        if (unreadKey) {
+          incrementUnreadForTarget(unreadKey);
+          if (unarchived || !patchUnreadBadgeInPlace(unreadKey)) {
+            // Tahap 6: unread badge paint queues behind composition;
+            // the count itself is already recorded (and persisted by
+            // incrementUnreadForTarget), sound below still plays now.
+            scheduleAsyncRender();
+          }
         }
       } else if (unarchived) {
         // Viewing the chat already: no unread render above, but the

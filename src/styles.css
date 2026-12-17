@@ -16361,3 +16361,48 @@ button.direct-msg-quote {
 .share-pick-preview {
   overscroll-behavior: contain;
 }
+
+/* Stack v0.5.73 tahap 9 (rendering optimal): offscreen rows skip
+   layout/paint via content-visibility. contain-intrinsic-size
+   `auto <estimate>` remembers the real size while the node lives;
+   message rows additionally carry a measured inline size across
+   wholesale rebuilds (msgIntrinsicStyle in main.ts) so scroll
+   anchor, bottom pin and search-hit jump stay accurate in a
+   120-message list. Thinking-dots inside a skipped row do not
+   paint — only visible bubbles animate. */
+.group-msg {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 76px;
+}
+.wx-chat-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 64px;
+}
+.wx-contact-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 52px;
+}
+.account-row {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 68px;
+}
+/* Never skip: spotlight clones (measured/cloned geometry),
+   text-select rows (native handles), search-hit flash, and rows
+   mid swipe-reply (paint containment would clip the translated
+   bubble at the row edge). */
+.group-action-sheet-spotlight .group-msg,
+.direct-action-sheet-spotlight .group-msg,
+.chat-row-spotlight .wx-chat-row,
+.group-msg.text-select-active,
+.group-msg.is-search-hit,
+.group-msg:has(.swiping),
+.group-msg:has(.direct-swiping) {
+  content-visibility: visible;
+  contain-intrinsic-size: none;
+}
+/* Tahap 9 (paint hidup): lighter mobile user-bubble shadow —
+   the old 12px-blur shadow was the priciest per-bubble paint and
+   clipped at the row edge under paint containment anyway. */
+.wx-mobile .group-msg.user .group-bubble {
+  box-shadow: 0 1px 4px rgba(94, 122, 99, 0.18);
+}
