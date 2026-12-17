@@ -15753,3 +15753,53 @@ button.direct-msg-quote {
 }
 .wx-mobile .about-footer { flex-shrink: 0; padding-top: 12px; }
 .wx-mobile .inline-modal:has(> .about-modal-card) { inset: 0; padding: 0; overflow: hidden; }
+
+/* ===== Stack v0.5.71 tahap 6: bottom nav sliding active pill =====
+   The active fill is now one indicator element behind the items
+   instead of a background on the active item, so it can slide
+   between Messages / Contacts / Me. render() rebuilds the nav
+   wholesale; the tap handler FLIPs the fresh indicator from the
+   previous slot (transform only) — snapshot renders are born at
+   the active slot and never animate. Geometry mirrors the nav:
+   padding 6px, gap 6px, three flex:1 items, so one slot is
+   (100% - 24px) / 3 and each step is 100% + 6px of the indicator.
+   No screen transition (0.5.48 rule). */
+.wx-mobile .mobile-bottom-nav {
+  position: relative;
+}
+.wx-mobile .mobile-nav-indicator {
+  position: absolute;
+  left: 6px;
+  top: 6px;
+  bottom: 6px;
+  width: calc((100% - 24px) / 3);
+  border-radius: 999px;
+  background: var(--wx-mob-accent-soft);
+  transform: translateX(calc(var(--mobile-nav-active-index, 0) * (100% + 6px)));
+  transition: transform var(--motion-slow) var(--ease-spring);
+  pointer-events: none;
+}
+.wx-mobile .mobile-nav-item {
+  position: relative;
+  z-index: 1;
+}
+.wx-mobile .mobile-nav-item.active {
+  /* Fill comes from the sliding indicator now. */
+  background: transparent;
+}
+@keyframes maam-nav-icon-pop {
+  0% { opacity: 0.55; transform: scale(0.9); }
+  60% { opacity: 1; transform: scale(1.1); }
+  100% { opacity: 1; transform: scale(1); }
+}
+.wx-mobile .mobile-nav-item-pop .mobile-nav-icon {
+  animation: maam-nav-icon-pop var(--motion-slow) var(--ease-out);
+}
+@media (prefers-reduced-motion: reduce) {
+  .wx-mobile .mobile-nav-indicator {
+    transition: none;
+  }
+  .wx-mobile .mobile-nav-item-pop .mobile-nav-icon {
+    animation: none;
+  }
+}

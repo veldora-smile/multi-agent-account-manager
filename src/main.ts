@@ -2850,6 +2850,12 @@ let diagLogLines: string[] | null = null;
 let diagLogBusy = false;
 type MobileTab = "messages" | "contacts" | "me";
 let mobileTab: MobileTab = "messages";
+/** Stack v0.5.71 tahap 6 (bottom nav animasi): slot order of the
+ * mobile bottom-nav tabs — drives the sliding active-pill
+ * indicator position (--mobile-nav-active-index in render()). */
+function mobileTabIndex(tab: MobileTab): number {
+  return tab === "messages" ? 0 : tab === "contacts" ? 1 : 2;
+}
 let mobileQuickMenuOpen = false;
 let mobileContactQuery = "";
 let mobileMessagesQuery = "";
@@ -19174,7 +19180,8 @@ function render(): void {
       root.innerHTML = `
         <div class="mobile-shell mobile-im-shell wx-mobile">
           <div class="mobile-im-body">${mobileBodyHtml}</div>
-          <nav class="mobile-bottom-nav" aria-label="${tHtml("主导航")}">
+          <nav class="mobile-bottom-nav" style="--mobile-nav-active-index:${mobileTabIndex(mobileTab)}" aria-label="${tHtml("主导航")}">
+            <span class="mobile-nav-indicator" aria-hidden="true"></span>
             <button class="mobile-nav-item ${mobileTab === "messages" ? "active" : ""}" data-mobile-tab="messages" type="button">
               <span class="mobile-nav-icon">${ICON_CHAT_BUBBLE}${unreadTotal > 0 ? renderUnreadBadgeHtml(unreadTotal, "wx-unread-badge mobile-nav-badge") : anyGroupNeedsAuth ? `<span class="warn-dot" aria-hidden="true"></span>` : ""}</span>
               <span class="mobile-nav-label">${tHtml("消息")}</span>
@@ -19585,6 +19592,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", () => {
       const next = btn.dataset.mobileTab as MobileTab | undefined;
       if (!next || mobileTab === next) return;
+      const prevTabIndex = mobileTabIndex(mobileTab);
       mobileTab = next;
       // Stack v0.5.70 (arsip): leaving the list drops any multi-
       // select — invisible picks must not ride along into a bulk
@@ -19596,6 +19604,42 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       mobileMembersExpanded = false;
       mobileGroupListOpen = true;
       render();
+      // Stack v0.5.71 tahap 6 (bottom nav animasi): render()
+      // rebuilds the nav wholesale, so a plain CSS transition on
+      // the indicator would never run — the new node is born at
+      // the active slot. FLIP it: pin the fresh indicator at the
+      // previous slot with transitions off, force one reflow, then
+      // release it to its CSS-var position so the transform
+      // transition slides the pill across. Transform/opacity only,
+      // no screen transition (0.5.48 rule); snapshot renders never
+      // take this path, so the slide plays only on a real tab tap.
+      // Reduced motion: leave the indicator where it was born.
+      if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+        const indicator = document.querySelector<HTMLElement>(
+          ".mobile-nav-indicator"
+        );
+        if (indicator) {
+          indicator.style.transition = "none";
+          indicator.style.transform = `translateX(calc(${prevTabIndex} * (100% + 6px)))`;
+          void indicator.offsetWidth;
+          indicator.style.transition = "";
+          indicator.style.transform = "";
+        }
+        const activeItem = document.querySelector<HTMLElement>(
+          ".mobile-nav-item.active"
+        );
+        if (activeItem) {
+          // Same FLIP for the label colour (the item already
+          // transitions color): start from the muted tone so it
+          // fades to sage with the pill instead of snapping.
+          activeItem.style.transition = "none";
+          activeItem.style.color = "var(--wx-mob-muted)";
+          void activeItem.offsetWidth;
+          activeItem.style.transition = "";
+          activeItem.style.color = "";
+          activeItem.classList.add("mobile-nav-item-pop");
+        }
+      }
     });
   });
 
