@@ -15214,23 +15214,36 @@ button.direct-msg-quote {
   background: transparent;
   padding: 6px 12px calc(env(safe-area-inset-bottom, 0px) + 10px);
 }
+/* Stack v0.5.75 tahap 3: radius fixed 28px (was 999px) — one line
+   still reads as a pill (row ~58px), multi-line no longer grows a
+   giant capsule whose bottom-left curve swallows the +/petir
+   buttons. Buttons get explicit flex bases and the textarea
+   min-width:0 so a long unbroken word can never squeeze the send
+   button; max-height 129px is exactly 5 lines (5*21.75 + 20
+   padding, was 112px = 4.23 lines with the 5th line half-clipped
+   against the buttons). Auto-grow JS reads the computed
+   max-height, so no JS change. */
 .wx-mobile .group-input-row {
   align-items: flex-end;
   gap: 8px;
   padding: 6px;
-  border-radius: 999px;
+  border-radius: 28px;
   background: var(--wx-mob-surface);
   box-shadow: var(--wx-mob-shadow-lg);
 }
 .wx-mobile .group-chat-input {
   background: transparent;
   box-shadow: none;
-  padding: 10px 8px;
+  min-width: 0;
+  padding: 10px 6px;
+  max-height: 129px;
+  overscroll-behavior: contain;
 }
 .wx-mobile .group-chat-input:focus {
   box-shadow: none;
 }
 .wx-mobile .group-input-row .direct-attach-btn {
+  flex: 0 0 42px;
   width: 42px;
   height: 42px;
   background: var(--wx-mob-accent-soft);
@@ -15242,6 +15255,7 @@ button.direct-msg-quote {
   transform: scale(0.92);
 }
 .wx-mobile .group-send-btn {
+  flex: 0 0 46px;
   width: 46px;
   height: 46px;
   min-width: 46px;
@@ -16156,6 +16170,15 @@ button.direct-msg-quote {
 :root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.group-chat-input, .chat-search-input, .wx-mob-group-search-input)::placeholder {
   color: var(--chat-tone-muted);
   opacity: 1;
+}
+/* Stack v0.5.75 tahap 3: on mobile the composer textarea stays
+   transparent even with a chat-background tone — the tone surface
+   box made the text column look glued to the +/petir buttons; the
+   pill row itself already carries the tone surface. Selector is
+   0,5,0 to tie the tone rule above and sits after it. Desktop
+   keeps the tone surface (its textarea is a bordered field). */
+:root[data-chat-bg-tone] .wx-mobile .group-input-row .group-chat-input {
+  background: transparent;
 }
 :root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal) :is(.chat-search-bar, .wx-mob-group-search, .group-mention-menu) {
   background: var(--chat-tone-surface);
