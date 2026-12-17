@@ -1495,6 +1495,168 @@ function snapshotHasSheetUrgentChange(
   });
 }
 
+/** Stack v0.5.76 tahap 2: classify a critical snapshot so the
+ * listener can coalesce the blink-heavy kinds (terminal status,
+ * new assistant bubble, new media) for 400 ms while OTHER members
+ * are still streaming — a parallel round used to paint one
+ * wholesale render per member finishing. Approval cards, notices,
+ * the user's own new message and chat switches always paint
+ * immediately. Pure over the two snapshots, Node-tested. */
+interface SnapshotCriticalKinds {
+  approval: boolean;
+  notice: boolean;
+  userMessage: boolean;
+  switchChat: boolean;
+  other: boolean;
+}
+function snapshotCriticalKinds(
+  prev: ManagerSnapshot | null,
+  next: ManagerSnapshot
+): SnapshotCriticalKinds {
+  const kinds: SnapshotCriticalKinds = {
+    approval: false,
+    notice: false,
+    userMessage: false,
+    switchChat: false,
+    other: false,
+  };
+  if (!prev) {
+    kinds.switchChat = true;
+    return kinds;
+  }
+  if (prev.notice !== next.notice) kinds.notice = true;
+  if (prev.activeGroupId !== next.activeGroupId) kinds.switchChat = true;
+  const isTerminal = (status: string) =>
+    status === "done" ||
+    status === "error" ||
+    status === "needs_auth" ||
+    status === "waiting_approval" ||
+    status === "conn_down";
+  const scan = (
+    prevMsgs: GroupChatMessage[],
+    nextMsgs: GroupChatMessage[]
+  ): void => {
+    if (nextMsgs.length < prevMsgs.length) {
+      // A deletion is a user-visible removal — paint it now.
+      kinds.userMessage = true;
+    }
+    const prevById = new Map(prevMsgs.map((m) => [m.id, m]));
+    for (const nm of nextMsgs) {
+      const pm = prevById.get(nm.id);
+      if (!pm) {
+        if (nm.role === "user") kinds.userMessage = true;
+        else kinds.other = true;
+        if (nm.status === "waiting_approval" || nm.pendingApproval) {
+          kinds.approval = true;
+        }
+        continue;
+      }
+      if (
+        (nm.status === "waiting_approval" &&
+          pm.status !== "waiting_approval") ||
+        (nm.pendingApproval && !pm.pendingApproval)
+      ) {
+        kinds.approval = true;
+      } else if (isTerminal(nm.status) && !isTerminal(pm.status)) {
+        kinds.other = true;
+      }
+      if ((nm.media?.length ?? 0) > (pm.media?.length ?? 0)) {
+        kinds.other = true;
+      }
+    }
+  };
+  if (prev.groupChats.length !== next.groupChats.length) {
+    kinds.switchChat = true;
+  }
+  const prevGroupById = new Map(prev.groupChats.map((g) => [g.id, g]));
+  for (const ng of next.groupChats) {
+    const pg = prevGroupById.get(ng.id);
+    if (!pg) {
+      kinds.switchChat = true;
+      continue;
+    }
+    scan(pg.messages, ng.messages);
+  }
+  const prevDirect = prev.cueDirectChats ?? [];
+  const nextDirect = next.cueDirectChats ?? [];
+  if (prevDirect.length !== nextDirect.length) kinds.switchChat = true;
+  const prevDirectByKey = new Map(
+    prevDirect.map((c) => [`${c.providerId ?? "cue"}:${c.accountUuid}`, c])
+  );
+  for (const nc of nextDirect) {
+    const pc = prevDirectByKey.get(
+      `${nc.providerId ?? "cue"}:${nc.accountUuid}`
+    );
+    if (!pc) {
+      kinds.switchChat = true;
+      continue;
+    }
+    scan(pc.messages, nc.messages);
+  }
+  return kinds;
+}
+
+const CRITICAL_COALESCE_MS = 400;
+/** Pure: 400 ms coalesce for non-approval criticals while other
+ * members still stream; 0 = paint now. Node-tested. */
+function criticalCoalesceDelayMs(
+  kinds: SnapshotCriticalKinds,
+  othersStreaming: boolean,
+  urgent: boolean
+): number {
+  if (!othersStreaming || urgent) return 0;
+  if (
+    kinds.approval ||
+    kinds.notice ||
+    kinds.userMessage ||
+    kinds.switchChat ||
+    !kinds.other
+  ) {
+    return 0;
+  }
+  return CRITICAL_COALESCE_MS;
+}
+
+/** Stack v0.5.76 tahap 2: a busy -> done transition in the active
+ * group patches in place (status pill off, markdown, fold) instead
+ * of a wholesale render. Only the clean done shape qualifies:
+ * error/auth/approval cards carry per-node-bound buttons and keep
+ * the wholesale path, media bubbles are never touched here, and a
+ * relay-end stage label needs its notice row from the wholesale
+ * render. Pure over the two messages, Node-tested. */
+function terminalPatchEligible(
+  prev: GroupChatMessage,
+  next: GroupChatMessage
+): boolean {
+  if (next.role !== "assistant" || next.status !== "done") return false;
+  if (
+    prev.status !== "streaming" &&
+    prev.status !== "sending" &&
+    prev.status !== "queued" &&
+    prev.status !== "conn_down"
+  ) {
+    return false;
+  }
+  if (!next.content.trim()) return false;
+  if ((prev.media?.length ?? 0) > 0 || (next.media?.length ?? 0) > 0) {
+    return false;
+  }
+  if (prev.error || next.error) return false;
+  if (prev.pendingApproval || next.pendingApproval) return false;
+  const label = (next.stageLabel ?? "").toLowerCase();
+  if (
+    label.includes("semua anggota sudah bicara") ||
+    label.includes("all members have spoken") ||
+    label.includes("所有成员已发言") ||
+    label.includes("batas hop tercapai") ||
+    label.includes("hop limit") ||
+    label.includes("接力上限")
+  ) {
+    return false;
+  }
+  return true;
+}
+
 /** Stack v0.5.72 tahap 3 (items 2+3): the one stream-bubble patch
  * scheduler for group + direct.
  *  - Coalesce: while the composer is focused with the keyboard
@@ -1630,6 +1792,27 @@ function flushStreamBubblePatches(): void {
     const paintKey = `${job.terminal ? "md" : "plain"}:${contentHash(job.content)}:${searchQuery}`;
     if (streamPaintedKey.get(el) === paintKey) continue;
     streamPaintedKey.set(el, paintKey);
+    // Stack v0.5.76 tahap 2: first chunk into a pending bubble —
+    // the hidden text node rendered beside the pending row is
+    // revealed and the pending row drops, instead of the old
+    // wholesale fallback render per member's first chunk. The
+    // stream-in fade the wholesale render used to add is applied
+    // here so the swap does not pop.
+    if (el.classList.contains("is-pending-text")) {
+      el.classList.remove("is-pending-text");
+      el.removeAttribute("hidden");
+      el.parentElement
+        ?.querySelector(":scope > .group-msg-pending")
+        ?.remove();
+      const msgId =
+        el.closest<HTMLElement>(".group-msg[data-msg-id]")?.dataset
+          .msgId ?? "";
+      if (msgId) {
+        pendingBubbleMsgIds.delete(msgId);
+        newBubbleAnimStartedAt.set(`stream:${msgId}`, Date.now());
+        el.classList.add("is-stream-in");
+      }
+    }
     el.innerHTML = job.terminal
       ? renderMessageTextWithMentions(job.content, aliasesFor(job.gid), searchQuery)
       : renderStreamingPlainText(job.content, aliasesFor(job.gid), searchQuery);
@@ -12455,6 +12638,11 @@ async function callCommand(
     }
   }
   if (isGroupSendCmd) {
+    // Stack v0.5.76 tahap 2: no render here — the sole caller
+    // (submitGroupMessage) renders once in its finally with the
+    // final state (groupSending off, reply/attach cleared). This
+    // finally-render was the middle of three wholesale paints per
+    // group send.
     try {
       acceptSnapshot(await invoke<ManagerSnapshot>(cmd, args));
       syncViewModeFromSnapshot(snapshot);
@@ -12464,8 +12652,6 @@ async function callCommand(
         snapshot = { ...snapshot, notice: String(err) };
       }
       return false;
-    } finally {
-      render();
     }
   }
   // Stack v0.5.51: light edits (rename/settings/rules/reorder) run
@@ -17708,15 +17894,19 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                           ? `<span class="group-status-pill err">${tHtml("发送失败")}</span>`
                           : "";
               const mediaHtml = renderGroupMessageMedia(msg.media ?? [], msg.id);
+              // Tahap 2: hidden text node beside the pending row
+              // so the first stream chunk patches in place.
+              const pendingTextNode =
+                '<div class="group-msg-text md-rendered is-pending-text" hidden></div>';
               const bodyContent =
                 msg.content.trim() || mediaHtml
                   ? `${msg.content.trim() ? renderFoldableMessageText({ foldKey: `direct:${draftKey}:${msg.id}`, text: msg.content, memberAliases: [], eligible: msg.status === "done" && (q === "" || !directMatchedIds.has(msg.id)), extraClass: streamInClass(msg), plainStreaming: msg.status === "streaming", searchQuery: directSearchQuery }) : ""}${mediaHtml}`
                   : msg.status === "sending"
-                    ? `<div class="group-msg-pending">${tHtml("已建立连接，正在思考…")}${thinkingDotsHtml()}</div>`
+                    ? `${pendingTextNode}<div class="group-msg-pending">${tHtml("已建立连接，正在思考…")}${thinkingDotsHtml()}</div>`
                     : msg.status === "streaming"
-                      ? `<div class="group-msg-pending">${escapeHtml(t("{0} 正在输入…", cfg.displayName))}${thinkingDotsHtml()}</div>`
+                      ? `${pendingTextNode}<div class="group-msg-pending">${escapeHtml(t("{0} 正在输入…", cfg.displayName))}${thinkingDotsHtml()}</div>`
                       : msg.status === "conn_down"
-                        ? `<div class="group-msg-pending">${tHtml("koneksi putus, mencoba lagi…")}${thinkingDotsHtml()}</div>`
+                        ? `${pendingTextNode}<div class="group-msg-pending">${tHtml("koneksi putus, mencoba lagi…")}${thinkingDotsHtml()}</div>`
                         : "";
               const approvalHtml =
                 msg.status === "waiting_approval" && msg.pendingApproval
@@ -21129,17 +21319,21 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
               stageProg && stageProg.total > 1
                 ? `${t("{0} 正在输入…", senderDisplayName)} · ${t("第 {0}/{1} 阶段", String(stageProg.pos), String(stageProg.total))}`
                 : t("{0} 正在输入…", senderDisplayName);
+            // Tahap 2: hidden text node beside the pending row
+            // so the first stream chunk patches in place.
+            const pendingTextNode =
+              '<div class="group-msg-text md-rendered is-pending-text" hidden></div>';
             const bodyContent =
               msg.content.trim() || mediaHtml
                 ? `${msg.content.trim() ? renderFoldableMessageText({ foldKey: `group:${activeGroup.id}:${msg.id}`, text: msg.content, memberAliases, eligible: msg.status === "done" && (groupQ === "" || !groupMatchedIds.has(msg.id)) && !(isReviewStageMsg && reviewRoundFinished && !showReviewStages && !groupMatchedIds.has(msg.id)), extraClass: streamInClass(msg), plainStreaming: msg.status === "streaming", searchQuery: groupSearchQuery }) : ""}${mediaHtml}`
                 : msg.status === "queued"
-                  ? `<div class="group-msg-pending">${tHtml("正在协调成员次序，稍后接入发言…")}${thinkingDotsHtml()}</div>`
+                  ? `${pendingTextNode}<div class="group-msg-pending">${tHtml("正在协调成员次序，稍后接入发言…")}${thinkingDotsHtml()}</div>`
                   : msg.status === "sending"
-                    ? `<div class="group-msg-pending">${tHtml("已收到问题，正在组织思路…")}${thinkingDotsHtml()}</div>`
+                    ? `${pendingTextNode}<div class="group-msg-pending">${tHtml("已收到问题，正在组织思路…")}${thinkingDotsHtml()}</div>`
                     : msg.status === "streaming"
-                      ? `<div class="group-msg-pending">${escapeHtml(typingText)}${thinkingDotsHtml()}</div>`
+                      ? `${pendingTextNode}<div class="group-msg-pending">${escapeHtml(typingText)}${thinkingDotsHtml()}</div>`
                       : msg.status === "conn_down"
-                        ? `<div class="group-msg-pending">${tHtml("koneksi putus, mencoba lagi…")}${thinkingDotsHtml()}</div>`
+                        ? `${pendingTextNode}<div class="group-msg-pending">${tHtml("koneksi putus, mencoba lagi…")}${thinkingDotsHtml()}</div>`
                         : "";
 
             const canSyncReply = Boolean(
@@ -21802,6 +21996,13 @@ const MSG_STRUCTURAL_SKIP_KEYS: ReadonlySet<string> = new Set([
   "content",
   "stageLabel",
 ]);
+/** Tahap 2: terminal-patch structural check — status may change
+ * (busy -> done) on top of content/stageLabel, nothing else. */
+const MSG_TERMINAL_SKIP_KEYS: ReadonlySet<string> = new Set([
+  "content",
+  "stageLabel",
+  "status",
+]);
 
 interface SnapshotSignatures {
   settings: string;
@@ -21848,9 +22049,17 @@ interface StreamingPatchPlan {
   content: StreamingContentChange[];
   stage: Array<{ gid: string; msgId: string; label: string | null }>;
   volatileAccounts: AccountRecord[];
+  /** Tahap 2: busy -> done transitions in the active group,
+   * patched in place (pill off + markdown + fold). */
+  terminal: Array<{ gid: string; msg: GroupChatMessage }>;
   /** A coalesced wholesale render must follow (~900 ms) to paint
    * surfaces the in-place patch does not cover. */
   needsDeferredWholesale: boolean;
+  /** Tahap 2: volatile changes the in-place patch already covers
+   * on the group stage — a deferred wholesale follows ONLY when
+   * the stage is not on screen (dashboard/drawer quota surfaces
+   * the patch cannot reach). */
+  volatileDeferredWholesale: boolean;
 }
 
 function accountVolatileChanged(
@@ -21911,13 +22120,14 @@ function streamingOnlyChanges(
     content: [],
     stage: [],
     volatileAccounts: [],
+    terminal: [],
     needsDeferredWholesale: false,
+    volatileDeferredWholesale: false,
   };
-  // Quota-refresh stamp / account page errors: volatile, painted
-  // by the deferred wholesale (presence patch below covers the
-  // visible pip for auth changes on the account itself).
+  // Quota-refresh stamp: volatile (soft, tahap 2). Account page
+  // errors are not patched in place — hard deferred wholesale.
   if ((prev.quotaLastCheckedMs ?? 0) !== (next.quotaLastCheckedMs ?? 0)) {
-    plan.needsDeferredWholesale = true;
+    plan.volatileDeferredWholesale = true;
   }
   if (prevSig.accountErrors !== nextSig.accountErrors) {
     plan.needsDeferredWholesale = true;
@@ -21934,7 +22144,9 @@ function streamingOnlyChanges(
     }
     if (accountVolatileChanged(pa, na)) {
       plan.volatileAccounts.push(na);
-      plan.needsDeferredWholesale = true;
+      // Tahap 2: patched in place below; no deferred wholesale
+      // while the group stage (the patched surfaces) is on screen.
+      plan.volatileDeferredWholesale = true;
     }
   }
 
@@ -21942,7 +22154,12 @@ function streamingOnlyChanges(
     prevMsgs: GroupChatMessage[],
     nextMsgs: GroupChatMessage[],
     onContent: (nm: GroupChatMessage) => boolean,
-    onStage: (nm: GroupChatMessage) => void
+    onStage: (nm: GroupChatMessage) => void,
+    onTerminal?: (
+      pm: GroupChatMessage,
+      nm: GroupChatMessage,
+      idx: number
+    ) => boolean
   ): boolean => {
     if (prevMsgs.length !== nextMsgs.length) return false;
     for (let mi = 0; mi < nextMsgs.length; mi += 1) {
@@ -21956,6 +22173,22 @@ function streamingOnlyChanges(
         cheapHash(pm, MSG_STRUCTURAL_SKIP_KEYS) !==
         cheapHash(nm, MSG_STRUCTURAL_SKIP_KEYS)
       ) {
+        // Tahap 2: the one structural change the patch owns — a
+        // clean busy -> done transition in the active group
+        // (terminalPatchEligible + context guards in onTerminal),
+        // with every other structural field identical.
+        if (
+          onTerminal &&
+          terminalPatchEligible(pm, nm) &&
+          cheapHash(pm, MSG_TERMINAL_SKIP_KEYS) ===
+            cheapHash(nm, MSG_TERMINAL_SKIP_KEYS) &&
+          onTerminal(pm, nm, mi)
+        ) {
+          if ((pm.stageLabel ?? null) !== (nm.stageLabel ?? null)) {
+            onStage(nm);
+          }
+          continue;
+        }
         return false;
       }
       if ((pm.stageLabel ?? null) !== (nm.stageLabel ?? null)) onStage(nm);
@@ -21980,9 +22213,54 @@ function streamingOnlyChanges(
       (nm) => {
         if (ng.id === next.activeGroupId) {
           plan.stage.push({ gid: ng.id, msgId: nm.id, label: nm.stageLabel ?? null });
-        } else {
-          plan.needsDeferredWholesale = true;
         }
+        // Tahap 2: a stage label in a non-active group paints
+        // nowhere (pill lives in the active list only) — no
+        // deferred wholesale for it.
+      },
+      (_pm, nm, idx) => {
+        if (ng.id !== next.activeGroupId) return false;
+        // Context guards the wholesale render would have applied:
+        // search highlight/fold eligibility, text-select on this
+        // bubble, the long-press sheet holding it, and Review
+        // stage collapse (this message collapsing, or earlier
+        // draft/review rows collapsing because this is the final).
+        if (groupChatSearch.open && groupChatSearch.query.trim()) {
+          return false;
+        }
+        if (textSelectMode?.msgId === nm.id) return false;
+        if (groupActionSheet?.msgId === nm.id) return false;
+        if (!showReviewStages) {
+          const draftReview = ["方案初稿", "Draf awal", "Draft", "交叉评审", "Review silang", "Cross-review"];
+          const finalSummary = ["综合定稿", "Draf final", "Final draft", "总结", "Ringkasan", "Summary"];
+          const label = nm.stageLabel ?? "";
+          if (draftReview.includes(label)) {
+            for (let j = idx + 1; j < ng.messages.length; j += 1) {
+              const later = ng.messages[j];
+              if (later.role === "user") break;
+              if (
+                finalSummary.includes(later.stageLabel ?? "") &&
+                later.status === "done"
+              ) {
+                return false;
+              }
+            }
+          }
+          if (finalSummary.includes(label)) {
+            for (let j = idx - 1; j >= 0; j -= 1) {
+              const earlier = ng.messages[j];
+              if (earlier.role === "user") break;
+              if (
+                draftReview.includes(earlier.stageLabel ?? "") &&
+                earlier.status === "done"
+              ) {
+                return false;
+              }
+            }
+          }
+        }
+        plan.terminal.push({ gid: ng.id, msg: nm });
+        return true;
       }
     );
     if (!ok) return null;
@@ -22014,11 +22292,13 @@ function streamingOnlyChanges(
       nc.messages,
       (nm) => {
         if (nm.status !== "streaming") return false;
-        plan.needsDeferredWholesale = true;
+        // Tahap 2: chunk path paints the bubble; the deferred
+        // wholesale is only a backstop for surfaces off-stage.
+        plan.volatileDeferredWholesale = true;
         return true;
       },
       () => {
-        plan.needsDeferredWholesale = true;
+        plan.volatileDeferredWholesale = true;
       }
     );
     if (!ok) return null;
@@ -22131,6 +22411,110 @@ function streamBubbleRowOnScreen(msgId: string): boolean {
   );
 }
 
+/** Stack v0.5.76 tahap 2: paint one busy -> done transition in
+ * place — markdown via the terminal stream patch, status pill
+ * off, fold decision + read-more toggle exactly as the wholesale
+ * render would build them (toggle click is delegated; the
+ * touchstart/contextmenu guards bindEvents adds per node are
+ * mirrored here so long-press never starts on the toggle). */
+function patchTerminalBubbleInPlace(
+  gid: string,
+  msg: GroupChatMessage,
+  row: HTMLElement,
+  textEl: HTMLElement,
+  listEl: HTMLElement
+): void {
+  queueStreamBubblePatch(textEl, msg.content, gid, listEl, true);
+  row.querySelector(".group-msg-head .group-status-pill")?.remove();
+  row
+    .querySelector(".group-bubble.assistant")
+    ?.classList.remove("needs-auth", "has-error");
+  const foldKey = `group:${gid}:${msg.id}`;
+  const foldState = decideLongMsgFold(
+    msg.content.length,
+    true,
+    expandedLongMsgIds.has(foldKey)
+  );
+  textEl.parentElement
+    ?.querySelector(":scope > [data-long-msg-toggle]")
+    ?.remove();
+  textEl.classList.toggle("is-folded", foldState === "folded");
+  if (foldState !== "none") {
+    const btn = document.createElement("button");
+    btn.className = "group-msg-read-more";
+    btn.type = "button";
+    btn.dataset.longMsgToggle = foldKey;
+    btn.setAttribute(
+      "aria-expanded",
+      foldState === "expanded" ? "true" : "false"
+    );
+    btn.textContent =
+      foldState === "folded" ? t("展开全文") : t("收起");
+    btn.addEventListener("touchstart", (e) => e.stopPropagation(), {
+      passive: true,
+    });
+    btn.addEventListener("contextmenu", (e) => e.stopPropagation());
+    textEl.after(btn);
+  }
+  // Fold shrinks the bubble after the markdown flush pinned the
+  // bottom — re-pin so a bottom reader stays at the bottom.
+  const scrollKey = listEl.dataset.chatScrollKey ?? "";
+  if (
+    chatListAtBottom.get(listEl) ||
+    forceChatScrollBottomKeys.has(scrollKey)
+  ) {
+    listEl.scrollTop = listEl.scrollHeight;
+    chatListAtBottom.set(listEl, true);
+  }
+}
+
+/** Tahap 2: surfaces beside the stage that a terminal wholesale
+ * render used to refresh — chat-list preview + replying badge,
+ * group-settings busy chip. Patched only when present. */
+function patchGroupSurfacesAfterTerminal(
+  snap: ManagerSnapshot,
+  gid: string,
+  msg: GroupChatMessage
+): void {
+  const group = snap.groupChats.find((g) => g.id === gid);
+  if (!group) return;
+  const isBusy = (m: GroupChatMessage) =>
+    m.status === "queued" ||
+    m.status === "sending" ||
+    m.status === "streaming" ||
+    m.status === "conn_down";
+  const row = document.querySelector<HTMLElement>(
+    `.wx-chat-row[data-chat-row-id="group:${CSS.escape(gid)}"]`
+  );
+  if (row) {
+    const lastMsg = group.messages[group.messages.length - 1];
+    if (lastMsg?.id === msg.id) {
+      const preview = row.querySelector<HTMLElement>(".wx-chat-preview");
+      if (preview) {
+        preview.textContent = `${resolveGroupMessageSenderName(snap, msg)}: ${msg.content}`;
+      }
+    }
+    if (!group.messages.some(isBusy)) {
+      row.querySelector(".loading-status-badge")?.remove();
+    }
+  }
+  if (msg.sender) {
+    const senderBusy = group.messages.some(
+      (m) =>
+        isBusy(m) &&
+        m.sender?.providerId === msg.sender!.providerId &&
+        m.sender?.uuid === msg.sender!.uuid
+    );
+    if (!senderBusy) {
+      document
+        .querySelectorAll<HTMLElement>(
+          `.group-settings-member-main.busy[data-jump-uuid="${CSS.escape(msg.sender.uuid)}"], .group-settings-member-main.busy[data-open-ext-agent-id="${CSS.escape(msg.sender.uuid)}"]`
+        )
+        .forEach((el) => el.classList.remove("busy"));
+    }
+  }
+}
+
 function tryUpdateStreamingBubblesInPlace(
   snap: ManagerSnapshot,
   plan: StreamingPatchPlan
@@ -22174,18 +22558,62 @@ function tryUpdateStreamingBubblesInPlace(
     streamBubbleElCache.set(cacheKey, { textEl, listEl });
     targets.push({ el: textEl, content: ch.content, listEl });
   }
+  // Tahap 2: resolve terminal rows before patching anything. A
+  // row that is on screen without a text node (collapsed review
+  // row) falls back to wholesale; a row off screen (list/settings
+  // surface) needs only the preview/badge patch below — the next
+  // render of the stage paints the done bubble from snapshot.
+  const terminalTargets: Array<{
+    gid: string;
+    msg: GroupChatMessage;
+    row: HTMLElement;
+    textEl: HTMLElement;
+    listEl: HTMLElement;
+  }> = [];
+  if (plan.terminal.length > 0) {
+    if (!listEl?.isConnected) {
+      listEl = document.querySelector<HTMLElement>(
+        `.group-messages[data-chat-scroll-key="${CSS.escape(groupChatScrollKey(activeGroup.id))}"]`
+      );
+    }
+    for (const term of plan.terminal) {
+      if (!listEl) break;
+      const row = listEl.querySelector<HTMLElement>(
+        `.group-msg[data-msg-id="${CSS.escape(term.msg.id)}"]`
+      );
+      if (!row) continue;
+      const textEl = row.querySelector<HTMLElement>(".group-msg-text");
+      if (!textEl) return false;
+      terminalTargets.push({
+        gid: term.gid,
+        msg: term.msg,
+        row,
+        textEl,
+        listEl,
+      });
+    }
+  }
   // Tahap 9: non-structural patches ride the same fast path.
   // A stage pill that cannot be patched downgrades to the
-  // deferred wholesale instead of cancelling the bubble patch.
+  // deferred wholesale instead of cancelling the bubble patch —
+  // tahap 2: only when the row is actually on screen; an absent
+  // row paints correctly on its next render.
   for (const st of plan.stage) {
-    if (!patchStagePillInPlace(st.msgId, st.label)) {
+    if (
+      !patchStagePillInPlace(st.msgId, st.label) &&
+      streamBubbleRowOnScreen(st.msgId)
+    ) {
       plan.needsDeferredWholesale = true;
     }
   }
   for (const acc of plan.volatileAccounts) {
     patchVolatileAccountInPlace(snap, acc);
   }
-  if (plan.stage.length > 0 || plan.volatileAccounts.length > 0) {
+  if (
+    plan.stage.length > 0 ||
+    plan.volatileAccounts.length > 0 ||
+    plan.terminal.length > 0
+  ) {
     perfCount("volatilePatch");
   }
   for (const t of targets) {
@@ -22194,6 +22622,18 @@ function tryUpdateStreamingBubblesInPlace(
     // Items 2+3: coalesced plain-text patch (see
     // queueStreamBubblePatch); aliases/atBottom resolve at flush.
     queueStreamBubblePatch(t.el, t.content, activeGroup.id, t.listEl);
+  }
+  for (const term of terminalTargets) {
+    patchTerminalBubbleInPlace(
+      term.gid,
+      term.msg,
+      term.row,
+      term.textEl,
+      term.listEl
+    );
+  }
+  for (const term of plan.terminal) {
+    patchGroupSurfacesAfterTerminal(snap, term.gid, term.msg);
   }
   return true;
 }
@@ -26280,7 +26720,35 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     groupSending = true;
     forceChatScrollBottomKeys.add(groupChatScrollKey(gid));
     clearComposerDraft(`group:${gid}`);
-    render();
+    // Stack v0.5.76 tahap 2: optimistic paint in place instead of
+    // a wholesale render — clearComposerDraft already emptied the
+    // textarea node; disable send/attach and drop composer menus
+    // here. The one wholesale render lands in the finally below
+    // (a backend snapshot event mid-invoke may paint first, so
+    // 1-2 total, was 3). Mid-composition keeps the old render:
+    // touching the composer DOM under Gboard is the double-typing
+    // mechanism.
+    const sendBtnEl =
+      document.querySelector<HTMLButtonElement>("#group-send-btn");
+    if (!isAnyInputComposing() && sendBtnEl) {
+      sendBtnEl.disabled = true;
+      if (!sendBtnEl.classList.contains("icon-only")) {
+        sendBtnEl.textContent = t("发送中…");
+      }
+      const attachBtnEl =
+        document.querySelector<HTMLButtonElement>("#group-attach-btn");
+      if (attachBtnEl) attachBtnEl.disabled = true;
+      for (const menuId of ["group-mention-menu", "group-slash-menu"]) {
+        const menuEl = document.getElementById(menuId);
+        if (menuEl) {
+          menuEl.hidden = true;
+          menuEl.innerHTML = "";
+        }
+        composerMenuOpenState.delete(menuId);
+      }
+    } else {
+      render();
+    }
     let ok = false;
     try {
       ok = await callCommand("send_group_message", {
@@ -32660,6 +33128,10 @@ async function bootstrap(): Promise<void> {
   // ever upgrades while a paint is pending and clears when a
   // wholesale render actually paints.
   let deferredSnapshotCritical = false;
+  // Stack v0.5.76 tahap 2: non-approval critical coalesce window
+  // (see criticalCoalesceDelayMs). Cleared whenever a wholesale
+  // paint lands, so the window always anchors to the last paint.
+  let criticalCoalesceUntilMs = 0;
   const scheduleDeferredSnapshotRender = (
     minDelayMs = 0,
     urgent = false
@@ -32716,6 +33188,7 @@ async function bootstrap(): Promise<void> {
       }
       chatScrollDeferStartedAt = 0;
       deferredSnapshotCritical = false;
+      criticalCoalesceUntilMs = 0;
       lastFullRenderAt = Date.now();
       render();
     }, delay);
@@ -32824,7 +33297,9 @@ async function bootstrap(): Promise<void> {
             ],
             stage: [],
             volatileAccounts: [],
+            terminal: [],
             needsDeferredWholesale: false,
+            volatileDeferredWholesale: false,
           });
       }
     } else if (chunk.scope === "direct") {
@@ -32947,13 +33422,23 @@ async function bootstrap(): Promise<void> {
         if (snapshot.activeAccount || !snapshot.switchingAccount) {
           optimisticSwitching = null;
         }
-        // Tahap 9: volatile quota/auth/stage changes patched in
-        // place above; one coalesced wholesale ~900 ms out paints
-        // the surfaces the patch does not cover, so no quota or
-        // auth state can stay stale. Same rate cap as the old
-        // streaming coalesce — typing is never rebuilt under.
+        // Tahap 9 + v0.5.76 tahap 2: hard deferred wholesale for
+        // what the patch does not cover (account errors, stage
+        // pill on a collapsed row). Volatile quota/auth changes
+        // patched in place schedule NO deferred wholesale while
+        // the group stage is on screen — that paint was a blink
+        // 900 ms after every quota tick. Off-stage (dashboard /
+        // drawer quota surfaces) the backstop stays.
         if (streamingPlan.needsDeferredWholesale) {
           scheduleDeferredSnapshotRender(900);
+        } else if (streamingPlan.volatileDeferredWholesale) {
+          const stageOnScreen = Boolean(
+            nextSnapshot.activeGroupId &&
+              document.querySelector(
+                `.group-messages[data-chat-scroll-key="${CSS.escape(groupChatScrollKey(nextSnapshot.activeGroupId))}"]`
+              )
+          );
+          if (!stageOnScreen) scheduleDeferredSnapshotRender(900);
         }
         return;
       }
@@ -32998,6 +33483,35 @@ async function bootstrap(): Promise<void> {
     }
     if (actionSheetOpen() && urgentChange) {
       logDiag("[sheet-gate] urgent approval paint under sheet");
+    }
+    // Stack v0.5.76 tahap 2: coalesce non-approval criticals
+    // (terminal error/media/new assistant bubble) for 400 ms
+    // while other members still stream — one wholesale paint for
+    // the burst instead of one per member. Approval, notice, own
+    // message and chat switch paint immediately (kinds check).
+    if (criticalChange) {
+      const coalesceMs = criticalCoalesceDelayMs(
+        snapshotCriticalKinds(prevSnapshot, nextSnapshot),
+        snapshotHasStreamingMessage(nextSnapshot),
+        urgentChange
+      );
+      if (coalesceMs > 0) {
+        const nowCoalesce = Date.now();
+        if (streamingRenderTimer !== null) {
+          window.clearTimeout(streamingRenderTimer);
+          streamingRenderTimer = null;
+        }
+        perfCount("wholesaleDeferred");
+        if (nowCoalesce < criticalCoalesceUntilMs) {
+          scheduleDeferredSnapshotRender(
+            criticalCoalesceUntilMs - nowCoalesce
+          );
+        } else {
+          criticalCoalesceUntilMs = nowCoalesce + coalesceMs;
+          scheduleDeferredSnapshotRender(coalesceMs);
+        }
+        return;
+      }
     }
     if (
       snapshotRenderDelayMs(Date.now(),
@@ -33057,9 +33571,12 @@ async function bootstrap(): Promise<void> {
       return;
     }
     const nowMs = Date.now();
-    if (nowMs - lastFullRenderAt >= 150) {
+    // Tahap 2: an urgent approval paints immediately — never held
+    // by the 150 ms burst rate limit or a coalesce window.
+    if (urgentChange || nowMs - lastFullRenderAt >= 150) {
       lastFullRenderAt = nowMs;
       deferredSnapshotCritical = false;
+      criticalCoalesceUntilMs = 0;
       // This paint carries the latest snapshot, so an older
       // deferred paint is superseded — cancel it instead of
       // painting the same state again at sheet close.
@@ -33091,6 +33608,7 @@ async function bootstrap(): Promise<void> {
           return;
         }
         deferredSnapshotCritical = false;
+        criticalCoalesceUntilMs = 0;
         lastFullRenderAt = Date.now();
         // Scroll positions are saved fresh here, right before the
         // rebuild — not at snapshot-arrival time — so a scroll the
