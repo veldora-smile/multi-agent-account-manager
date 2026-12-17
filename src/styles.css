@@ -13587,14 +13587,18 @@ body.wx-col-resizing * {
 .group-action-sheet-spotlight .group-bubble {
   animation: none;
 }
-/* Stack v0.5.70 (long-press bubble pendek): the clone's user column
-   must not shrink inside the spotlight box — a ~12-character user
-   bubble cloned narrower than the original and wrapped. Scoped to
-   the spotlight clones only; the live list keeps flex-shrink:1 so
-   long rows can still compress. */
+/* Stack v0.5.72 tahap 1 (clone bubble user kepotong): flex-shrink:0
+   (v0.5.70) made the user column max-content wide — for a wrapped
+   bubble the clone contents exceeded the spotlight box by the
+   avatar+gap (38px), justify-content:flex-end spilled it left and
+   overflow:hidden clipped it. flex:1 + min-width:0 (same as the
+   member column, which never clipped) sizes the column to exactly
+   box minus avatar+gap, so the bubble wraps at its original width;
+   short bubbles stay right-aligned via align-items:flex-end. */
 .group-action-sheet-spotlight .group-msg-user-col,
 .direct-action-sheet-spotlight .group-msg-user-col {
-  flex-shrink: 0;
+  flex: 1;
+  min-width: 0;
 }
 /* Stack v0.5.71 tahap 1 (clone "tes" kepotong kiri): the spotlight
    max-width:100% rules above (specificity 0,2,0) lose to
