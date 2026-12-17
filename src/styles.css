@@ -13615,12 +13615,21 @@ body.wx-col-resizing * {
   position: absolute;
   z-index: 1;
   pointer-events: none;
-  /* Stack v0.5.37 (U4a/U4b): a bad rect must never again produce a
-     full-height strip — the clone is clipped to its box and can never
-     grow wider than the viewport. The explicit height comes from the
-     validated rect's inline style. */
-  overflow: hidden;
   max-width: 100vw;
+}
+/* Stack v0.5.76 tahap 3: the bubble spotlight clips VERTICALLY
+   only. Horizontal overflow is the frozen-width clone being wider
+   than a (corrected) box — clipping it horizontally was the
+   menyempit/kepotong family; the box follows the clone instead
+   (geometry correction in main.ts). Height still clips to the
+   validated rect, so the v0.5.37 full-height strip stays dead.
+   Chat-row keeps full clip: its rect is the list row itself. */
+.group-action-sheet-spotlight {
+  overflow-x: visible;
+  overflow-y: hidden;
+}
+.chat-row-spotlight {
+  overflow: hidden;
 }
 /* Stack v0.5.48 (A): clone appears sharp at its final geometry —
    no scale/fade (scale shifted the text from its real position). */
@@ -13631,18 +13640,18 @@ body.wx-col-resizing * {
 .group-action-sheet-spotlight .group-bubble {
   animation: none;
 }
-/* Stack v0.5.72 tahap 1 (clone bubble user kepotong): flex-shrink:0
-   (v0.5.70) made the user column max-content wide — for a wrapped
-   bubble the clone contents exceeded the spotlight box by the
-   avatar+gap (38px), justify-content:flex-end spilled it left and
-   overflow:hidden clipped it. flex:1 + min-width:0 (same as the
-   member column, which never clipped) sizes the column to exactly
-   box minus avatar+gap, so the bubble wraps at its original width;
-   short bubbles stay right-aligned via align-items:flex-end. */
+/* Stack v0.5.76 tahap 3 (clone menyempit): flex:none + the inline
+   captured width from spotlightHtmlForRow. The v0.5.72 flex:1 /
+   min-width:0 sized the column to box-minus-avatar, so every
+   under-measured box reflowed the text (1 baris -> 3). Frozen at
+   the live column width the bubble wraps exactly as the original;
+   the box is corrected to the clone, and horizontal overflow is
+   visible instead of clipped. Without an inline width (no
+   capture) flex:none falls back to max-content — a short bubble
+   still never reflows. */
 .group-action-sheet-spotlight .group-msg-user-col,
 .direct-action-sheet-spotlight .group-msg-user-col {
-  flex: 1;
-  min-width: 0;
+  flex: none;
 }
 /* Stack v0.5.71 tahap 1 (clone "tes" kepotong kiri): the spotlight
    max-width:100% rules above (specificity 0,2,0) lose to
@@ -13778,6 +13787,59 @@ body.wx-col-resizing * {
     opacity: 0;
   }
 }
+/* Stack v0.5.76 tahap 3 (sheet sinkron): blur, scrim, clone and
+   menu share ONE clock per direction — enter 180ms ease-out,
+   exit 120ms ease-in, same negative-delay stamp on rebuild
+   (applyAnimationPhaseDelays). Before this the blur was instant
+   (snap on at open, snap off at unmount after the exit fade:
+   video menu hilang -> clone tertinggal -> blur kosong -> chat
+   snap), the scrim/menu faded 180 and the clone did not animate
+   at all. Clone enter is opacity only — scale shifted the text
+   from its real position (v0.5.48). */
+@keyframes sheet-blur-in {
+  from {
+    backdrop-filter: blur(0px);
+    -webkit-backdrop-filter: blur(0px);
+  }
+  to {
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+  }
+}
+@keyframes sheet-blur-out {
+  from {
+    backdrop-filter: blur(16px);
+    -webkit-backdrop-filter: blur(16px);
+  }
+  to {
+    backdrop-filter: blur(0px);
+    -webkit-backdrop-filter: blur(0px);
+  }
+}
+.group-action-sheet-overlay.animate-in,
+.chat-row-menu-overlay.animate-in,
+.direct-action-sheet-overlay.animate-in {
+  animation: sheet-blur-in var(--motion-base) var(--ease-out);
+}
+.group-action-sheet-overlay.group-action-sheet-closing,
+.direct-action-sheet-overlay.direct-action-sheet-closing,
+.chat-row-menu-overlay.chat-row-menu-closing {
+  animation: sheet-blur-out var(--motion-fast) var(--ease-in) forwards;
+}
+.group-action-sheet-spotlight.animate-in,
+.direct-action-sheet-spotlight.animate-in,
+.chat-row-spotlight.animate-in {
+  animation: maam-fade-in var(--motion-base) var(--ease-out);
+}
+/* Chat-row exit mirrors the bubble sheet exit (tahap 3). */
+.chat-row-menu-overlay.chat-row-menu-closing::before {
+  animation: held-overlay-out var(--motion-fast) var(--ease-in) forwards;
+  animation-delay: var(--scrim-anim-delay, 0ms);
+}
+.chat-row-menu-overlay.chat-row-menu-closing .chat-row-spotlight,
+.chat-row-menu.chat-row-menu-closing {
+  animation: held-out var(--motion-fast) var(--ease-in) forwards;
+}
 .group-action-sheet-title {
   padding: 4px 8px 8px;
   font-size: 13px;
@@ -13857,7 +13919,9 @@ body.wx-col-resizing * {
   position: absolute;
   z-index: 1;
   pointer-events: none;
-  overflow: hidden;
+  /* Tahap 3: vertical clip only (see group spotlight). */
+  overflow-x: visible;
+  overflow-y: hidden;
   max-width: 100vw;
 }
 /* Stack v0.5.48 (A): direct clone, same no-scale rule. */

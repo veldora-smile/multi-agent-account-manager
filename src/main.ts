@@ -1460,6 +1460,41 @@ function snapshotHasCriticalChange(
   return false;
 }
 
+/** Stack v0.5.76 tahap 3: the ONLY snapshot change that may paint
+ * under an open long-press sheet — a manual-approval card newly
+ * appearing in the ACTIVE group. Portal-ing the sheet out of #app
+ * was rejected as too invasive (shell-scoped CSS, bindEvents,
+ * text-select and refresh all assume the sheet rides the wholesale
+ * render); narrowing the gate is the safe half: terminal/media/
+ * new-message/notice paints wait for sheet close (flushed
+ * immediately then, tahap 1) instead of rebuilding #app under the
+ * blur/clone. The auto-allow resolver is backend-side and
+ * untouched — this only decides when state paints. Pure over the
+ * two snapshots, Node-tested. */
+function snapshotHasSheetUrgentChange(
+  prev: ManagerSnapshot | null,
+  next: ManagerSnapshot
+): boolean {
+  if (!prev || !next.activeGroupId) return false;
+  const nextGroup = next.groupChats.find((g) => g.id === next.activeGroupId);
+  if (!nextGroup) return false;
+  const isApproval = (m: GroupChatMessage) =>
+    m.status === "waiting_approval" && Boolean(m.pendingApproval);
+  if (prev.activeGroupId !== next.activeGroupId) {
+    // Switched into a group that already waits on approval: the
+    // card is newly on screen, paint it.
+    return nextGroup.messages.some(isApproval);
+  }
+  const prevGroup = prev.groupChats.find((g) => g.id === next.activeGroupId);
+  if (!prevGroup) return nextGroup.messages.some(isApproval);
+  const prevById = new Map(prevGroup.messages.map((m) => [m.id, m]));
+  return nextGroup.messages.some((m) => {
+    if (!isApproval(m)) return false;
+    const pm = prevById.get(m.id);
+    return !pm || !isApproval(pm);
+  });
+}
+
 /** Stack v0.5.72 tahap 3 (items 2+3): the one stream-bubble patch
  * scheduler for group + direct.
  *  - Coalesce: while the composer is focused with the keyboard
@@ -2664,6 +2699,22 @@ let groupActionSheet: {
 type HeldSpotlightRect = { left: number; top: number; width: number; height: number };
 let heldSpotlightRect: HeldSpotlightRect | null = null;
 let heldSpotlightHtml: string | null = null;
+/** Stack v0.5.76 tahap 3 (clone menyempit): intrinsic geometry
+ * captured from the LIVE row at open — column/bubble/avatar/gap
+ * widths, frozen for the whole sheet. The clone column is frozen
+ * at colWidth (spotlightHtmlForRow) and the spotlight box is
+ * corrected to intrinsicWidth (spotlightRectWithIntrinsicWidth),
+ * so an under-measured/clamped/drifted row rect can only move the
+ * clone, never reflow its text ("sekali lagi" 1 baris -> 3). */
+type SpotlightCapture = {
+  intrinsicWidth: number;
+  colWidth: number | null;
+  bubbleWidth: number | null;
+  avatarWidth: number;
+  gap: number;
+  isUser: boolean;
+};
+let heldSpotlightCapture: SpotlightCapture | null = null;
 /** Stack v0.5.38: the floating menu + spotlight animate in ONLY on the
  * render that opens the sheet. render() rebuilds #app wholesale, so a
  * plain CSS entry animation would replay on every later render (a new
@@ -2736,6 +2787,7 @@ let directActionSheet: {
 } | null = null;
 let directSpotlightRect: HeldSpotlightRect | null = null;
 let directSpotlightHtml: string | null = null;
+let directSpotlightCapture: SpotlightCapture | null = null;
 let directMenuAnimStartedAt = 0;
 let directMenuFinalPlacement: HeldMenuPlacement | null = null;
 let directSpotlightAppliedGeom: string | null = null;
@@ -2753,7 +2805,12 @@ let directMenuFallbackPoint: { x: number; y: number } | null = null;
  * status, notice — snapshotHasCriticalChange) still paint, and
  * in-place streaming patches are untouched. */
 function actionSheetOpen(): boolean {
-  return groupActionSheet !== null || directActionSheet !== null;
+  // Tahap 3: the chat-row menu is the same sheet pattern (blur +
+  // clone + menu) — non-critical paints gate under it too, and its
+  // close flushes them like the bubble sheets.
+  return (
+    groupActionSheet !== null || directActionSheet !== null || chatRowMenu !== null
+  );
 }
 let lastSheetGateLogAtMs = 0;
 function logSheetGateDefer(where: string): void {
@@ -2761,7 +2818,7 @@ function logSheetGateDefer(where: string): void {
   if (now - lastSheetGateLogAtMs < 2000) return;
   lastSheetGateLogAtMs = now;
   logDiag(
-    `[sheet-gate] defer non-critical render where=${where} sheet=${groupActionSheet ? "group" : "direct"}`
+    `[sheet-gate] defer non-critical render where=${where} sheet=${groupActionSheet ? "group" : directActionSheet ? "direct" : "chat-row"}`
   );
 }
 /** Stack v0.5.76 tahap 1: deferred paints flush IMMEDIATELY when a
@@ -2941,6 +2998,7 @@ function closeDirectActionSheet(): void {
   directActionSheet = null;
   directSpotlightRect = null;
   directSpotlightHtml = null;
+  directSpotlightCapture = null;
   directMenuAnimStartedAt = 0;
   directMenuFallbackPoint = null;
   directMenuFinalPlacement = null;
@@ -2948,13 +3006,16 @@ function closeDirectActionSheet(): void {
   flushDeferredPaintsOnSheetClose();
 }
 
-function dismissDirectActionSheetAnimated(): void {
+function dismissDirectActionSheetAnimated(afterClose?: () => void): void {
   // Stack v0.5.46 (motion): closing state in JS — a snapshot render in
   // the exit window re-renders WITH the closing class instead of
   // reviving the menu; a second tap finishes the close at once.
+  // Tahap 3: action buttons dismiss through here too (samakan
+  // Cancel) and run afterClose once the exit lands.
   if (!directActionSheet) return;
   beginSurfaceClose("direct-sheet", () => {
     closeDirectActionSheet();
+    afterClose?.();
   });
 }
 
@@ -2979,9 +3040,13 @@ function refreshDirectSpotlight(): void {
   if (row.style.visibility !== "hidden") row.style.visibility = "hidden";
   const r = row.getBoundingClientRect();
   const candidate: HeldSpotlightRect = { left: r.left, top: r.top, width: r.width, height: r.height };
-  const clamped = isValidSpotlightRect(candidate)
+  const clampedRaw = isValidSpotlightRect(candidate)
     ? candidate
     : clampSpotlightRectToViewport(candidate, window.innerWidth, window.innerHeight);
+  // Tahap 3: live position, frozen width.
+  const clamped = clampedRaw
+    ? spotlightRectWithIntrinsicWidth(clampedRaw, directSpotlightCapture, window.innerWidth)
+    : null;
   if (!clamped) {
     // Stack v0.5.70 (long-press bubble pendek): no clone — give the
     // original row its visibility back, or the held bubble simply
@@ -2991,7 +3056,15 @@ function refreshDirectSpotlight(): void {
     if (directSpotlightRect && spotEl) {
       // Stack v0.5.74: live row shifted out of view (scroll restore
       // drift) — keep the capture clone at its captured rect instead
-      // of vanishing; menu placed from that rect.
+      // of vanishing; menu placed from that rect. Tahap 3:
+      // keep-capture keeps only the POSITION — width is re-derived
+      // from the frozen capture, so a narrow captured rect can
+      // never stay locked in for the whole sheet.
+      directSpotlightRect = spotlightRectWithIntrinsicWidth(
+        directSpotlightRect,
+        directSpotlightCapture,
+        window.innerWidth
+      );
       spotEl.style.display = "";
       spotEl.style.left = `${directSpotlightRect.left}px`;
       spotEl.style.top = `${directSpotlightRect.top}px`;
@@ -3021,7 +3094,7 @@ function refreshDirectSpotlight(): void {
     return;
   }
   const contentHeight = spotEl ? spotEl.scrollHeight : clamped.height;
-  const layout = computeDirectSheetLayout(
+  let layout = computeDirectSheetLayout(
     clamped,
     contentHeight,
     directActionSheet.hasText,
@@ -3029,6 +3102,22 @@ function refreshDirectSpotlight(): void {
     window.innerWidth,
     window.innerHeight
   );
+  if (layout && spotEl) {
+    const menuSize: HeldMenuSize =
+      menuEl && menuEl.offsetWidth > 0 && menuEl.offsetHeight > 0
+        ? { width: menuEl.offsetWidth, height: menuEl.offsetHeight }
+        : estimateHeldMenuSize(
+            directSheetItemCount(directActionSheet.hasText, directActionSheet.canReply)
+          );
+    layout = widenSpotlightLayoutToContent(
+      layout,
+      spotEl.scrollWidth,
+      directSpotlightCapture,
+      menuSize,
+      window.innerWidth,
+      window.innerHeight
+    );
+  }
   if (!layout) {
     // Stack v0.5.70 (long-press bubble pendek): same restore as the
     // !clamped branch — never leave the original row hidden with no
@@ -3036,7 +3125,15 @@ function refreshDirectSpotlight(): void {
     if (directSpotlightRect && spotEl) {
       // Stack v0.5.74: live row shifted out of view (scroll restore
       // drift) — keep the capture clone at its captured rect instead
-      // of vanishing; menu placed from that rect.
+      // of vanishing; menu placed from that rect. Tahap 3:
+      // keep-capture keeps only the POSITION — width is re-derived
+      // from the frozen capture, so a narrow captured rect can
+      // never stay locked in for the whole sheet.
+      directSpotlightRect = spotlightRectWithIntrinsicWidth(
+        directSpotlightRect,
+        directSpotlightCapture,
+        window.innerWidth
+      );
       spotEl.style.display = "";
       spotEl.style.left = `${directSpotlightRect.left}px`;
       spotEl.style.top = `${directSpotlightRect.top}px`;
@@ -3100,6 +3197,7 @@ function closeGroupActionSheet(): void {
   groupActionSheet = null;
   heldSpotlightRect = null;
   heldSpotlightHtml = null;
+  heldSpotlightCapture = null;
   heldMenuAnimStartedAt = 0;
   heldMenuFallbackPoint = null;
   heldSpotlightLoggedGeom = null;
@@ -3109,17 +3207,20 @@ function closeGroupActionSheet(): void {
 }
 
 /** Stack v0.5.38: dismiss with the exit animation (tap-outside /
- * Cancel only) — the overlay gets .group-action-sheet-closing and is
+ * Cancel) — the overlay gets .group-action-sheet-closing and is
  * removed after the 120 ms fade/scale-out, so the menu does not just
- * vanish. Action buttons close instantly instead: their action runs
- * right away and provides its own feedback. */
-function dismissGroupActionSheetAnimated(): void {
+ * vanish. Tahap 3: action buttons take the same exit and run
+ * after it, instead of vanishing instantly. */
+function dismissGroupActionSheetAnimated(afterClose?: () => void): void {
   // Stack v0.5.46 (motion): closing state in JS (see the direct twin
   // above) — geometry/clone placement untouched, only the closing
   // class now comes from state on every render in the exit window.
+  // Tahap 3: action buttons dismiss through here too (samakan
+  // Cancel) and run afterClose once the exit lands.
   if (!groupActionSheet) return;
   beginSurfaceClose("group-sheet", () => {
     closeGroupActionSheet();
+    afterClose?.();
   });
 }
 
@@ -3190,6 +3291,73 @@ function clampSpotlightRectToViewport(r: HeldSpotlightRect, vw: number, vh: numb
   )
     return null;
   return { left, top, width, height };
+}
+
+/** Stack v0.5.76 tahap 3: measure the live row's intrinsic widths
+ * (column + avatar + gap) at sheet open. The user column's live
+ * width is max-content (the bubble as wrapped on screen); the
+ * member column is flex:1 inside the row, so its captured width
+ * is the width its text wrapped at. Either way colWidth is the
+ * one width at which the clone wraps identically to the original. */
+function captureSpotlightGeometry(row: HTMLElement): SpotlightCapture {
+  const rowWidth = row.getBoundingClientRect().width;
+  const col = row.querySelector<HTMLElement>(
+    ".group-msg-user-col, .group-msg-col, .group-msg-main"
+  );
+  const bubble = row.querySelector<HTMLElement>(".group-bubble");
+  const avatar = row.querySelector<HTMLElement>(
+    ".chat-user-avatar, .group-msg-avatar-btn, .group-msg-avatar"
+  );
+  const colWidth = col ? col.getBoundingClientRect().width : null;
+  const bubbleWidth = bubble ? bubble.getBoundingClientRect().width : null;
+  const avatarWidth = avatar ? avatar.getBoundingClientRect().width : 0;
+  const gap =
+    colWidth !== null && avatarWidth > 0
+      ? Math.max(0, rowWidth - colWidth - avatarWidth)
+      : 0;
+  const intrinsicWidth =
+    colWidth !== null ? colWidth + avatarWidth + gap : rowWidth;
+  return {
+    intrinsicWidth,
+    colWidth,
+    bubbleWidth,
+    avatarWidth,
+    gap,
+    isUser: row.classList.contains("user"),
+  };
+}
+
+/** Stack v0.5.76 tahap 3: correct a spotlight rect's WIDTH from
+ * the frozen capture — a rect narrower than bubble+avatar+gap is
+ * an under-measure (viewport clamp, scroll-restore drift, capture
+ * before final layout) and must widen, never squeeze the clone.
+ * Position anchors on the avatar side: user rows keep their right
+ * edge (avatar side), member rows their left edge; the result is
+ * clamped into the viewport with the width preserved (capped at
+ * vw-16, so a genuinely wider-than-viewport row still fits).
+ * Pure, Node-tested. */
+function spotlightRectWithIntrinsicWidth(
+  rect: HeldSpotlightRect,
+  capture: SpotlightCapture | null,
+  vw: number
+): HeldSpotlightRect {
+  if (
+    !capture ||
+    !Number.isFinite(capture.intrinsicWidth) ||
+    capture.intrinsicWidth <= 0 ||
+    !Number.isFinite(rect.width) ||
+    !Number.isFinite(vw)
+  ) {
+    return rect;
+  }
+  const width = Math.max(
+    rect.width,
+    Math.min(capture.intrinsicWidth, Math.max(40, vw - 16))
+  );
+  if (width <= rect.width + 0.5) return rect;
+  let left = capture.isUser ? rect.left + rect.width - width : rect.left;
+  left = Math.max(8, Math.min(left, Math.max(8, vw - 8 - width)));
+  return { left, top: rect.top, width, height: rect.height };
 }
 
 /** Stack v0.5.40 (L1): center a spotlight rect in the viewport when
@@ -3347,6 +3515,45 @@ function computeFinalSpotlightLayout(rowRect: HeldSpotlightRect, contentHeight: 
   return { spotRect: centered, menuTop: placed.top, menuLeft: placed.left };
 }
 
+/** Stack v0.5.76 tahap 3: the spotlight box follows the clone's
+ * measured content width (scrollWidth) when that is wider than
+ * the layout rect — capture is the anchor, this is the safety net
+ * for content wider than the column capture (media, cards). Menu
+ * is re-placed from the final box. Pure. */
+function widenSpotlightLayoutToContent(
+  layout: FinalSpotlightLayout,
+  contentWidth: number,
+  capture: SpotlightCapture | null,
+  menuSize: HeldMenuSize,
+  vw: number,
+  vh: number
+): FinalSpotlightLayout {
+  if (!Number.isFinite(contentWidth) || contentWidth <= layout.spotRect.width + 1) {
+    return layout;
+  }
+  const corrected = spotlightRectWithIntrinsicWidth(
+    layout.spotRect,
+    {
+      intrinsicWidth: contentWidth,
+      colWidth: capture?.colWidth ?? null,
+      bubbleWidth: capture?.bubbleWidth ?? null,
+      avatarWidth: capture?.avatarWidth ?? 0,
+      gap: capture?.gap ?? 0,
+      isUser: capture?.isUser ?? false,
+    },
+    vw
+  );
+  if (corrected.width <= layout.spotRect.width + 0.5) return layout;
+  const placed = computeHeldMenuPlacement(
+    corrected,
+    menuSize.width,
+    menuSize.height,
+    vw,
+    vh
+  );
+  return { spotRect: corrected, menuTop: placed.top, menuLeft: placed.left };
+}
+
 /** Stack v0.5.39 (B2): menu placement when there is NO row rect at
  * all — near the long-press point, or centered in the viewport when
  * there is no point. Clamped inside the viewport, never the CSS
@@ -3405,8 +3612,28 @@ function liveHeldRow(msgId: string): HTMLElement | null {
  * (src/autoplay/sources removed) so the clone never restarts at 0:00
  * or decodes twice — a plain <video> with no src keeps its box and
  * poster, if any. */
-function spotlightHtmlForRow(row: HTMLElement): string {
+function spotlightHtmlForRow(
+  row: HTMLElement,
+  capture?: SpotlightCapture | null
+): string {
   const clone = row.cloneNode(true) as HTMLElement;
+  // Stack v0.5.76 tahap 3: freeze the clone column at its captured
+  // live width (flex:none, not the old flex:1/min-width:0 that let
+  // a narrow spotlight box reflow the text) and let the clone row
+  // size to max-content — the box follows the clone (geometry
+  // correction + scrollWidth in refresh), never the other way.
+  if (capture && capture.colWidth !== null && capture.colWidth > 0) {
+    const cloneCol = clone.querySelector<HTMLElement>(
+      ".group-msg-user-col, .group-msg-col, .group-msg-main"
+    );
+    if (cloneCol) {
+      cloneCol.style.flex = "none";
+      cloneCol.style.width = `${capture.colWidth}px`;
+      cloneCol.style.maxWidth = "none";
+    }
+    clone.style.width = "max-content";
+    clone.style.maxWidth = "none";
+  }
   // Stack v0.5.42 (L1b-clone): the clone must NEVER inherit the live
   // row's hidden state — refreshHeldSpotlight hides the live row with
   // visibility:hidden while the sheet is open, and a second openSheet
@@ -3537,9 +3764,13 @@ function refreshHeldSpotlight(): void {
     width: r.width,
     height: r.height,
   };
-  const clamped = isValidSpotlightRect(candidate)
+  const clampedRaw = isValidSpotlightRect(candidate)
     ? candidate
     : clampSpotlightRectToViewport(candidate, window.innerWidth, window.innerHeight);
+  // Tahap 3: live position, frozen width.
+  const clamped = clampedRaw
+    ? spotlightRectWithIntrinsicWidth(clampedRaw, heldSpotlightCapture, window.innerWidth)
+    : null;
   if (!clamped) {
     // No usable visible part — hide only the clone; the menu goes
     // beside the press point (B2), never the 8,8 fallback.
@@ -3548,6 +3779,12 @@ function refreshHeldSpotlight(): void {
     // rejected short bubble disappears entirely with no clone.
     if (heldSpotlightRect && spotEl) {
       // Stack v0.5.74: keep capture clone (see direct twin).
+      // Tahap 3: position only — width re-derived from capture.
+      heldSpotlightRect = spotlightRectWithIntrinsicWidth(
+        heldSpotlightRect,
+        heldSpotlightCapture,
+        window.innerWidth
+      );
       spotEl.style.display = "";
       spotEl.style.left = `${heldSpotlightRect.left}px`;
       spotEl.style.top = `${heldSpotlightRect.top}px`;
@@ -3575,13 +3812,29 @@ function refreshHeldSpotlight(): void {
       ? { width: menuEl.offsetWidth, height: menuEl.offsetHeight }
       : estimateHeldMenuSize(heldMenuItemCount(groupActionSheet));
   const contentHeight = spotEl ? spotEl.scrollHeight : clamped.height;
-  const layout = computeFinalSpotlightLayout(clamped, contentHeight, menuSize, window.innerWidth, window.innerHeight);
+  let layout = computeFinalSpotlightLayout(clamped, contentHeight, menuSize, window.innerWidth, window.innerHeight);
+  if (layout && spotEl) {
+    layout = widenSpotlightLayoutToContent(
+      layout,
+      spotEl.scrollWidth,
+      heldSpotlightCapture,
+      menuSize,
+      window.innerWidth,
+      window.innerHeight
+    );
+  }
   if (!layout) {
     // Stack v0.5.70 (long-press bubble pendek): same restore as the
     // !clamped branch — never leave the original row hidden with no
     // clone to replace it.
     if (heldSpotlightRect && spotEl) {
       // Stack v0.5.74: keep capture clone (see direct twin).
+      // Tahap 3: position only — width re-derived from capture.
+      heldSpotlightRect = spotlightRectWithIntrinsicWidth(
+        heldSpotlightRect,
+        heldSpotlightCapture,
+        window.innerWidth
+      );
       spotEl.style.display = "";
       spotEl.style.left = `${heldSpotlightRect.left}px`;
       spotEl.style.top = `${heldSpotlightRect.top}px`;
@@ -4795,6 +5048,7 @@ type SurfaceMotionKey =
   | "drawer"
   | "group-sheet"
   | "direct-sheet"
+  | "chat-row-menu"
   | "reply-preview"
   | "attach-row";
 const SURFACE_EXIT_MS = 120;
@@ -4996,7 +5250,7 @@ function applyAnimationPhaseDelays(): void {
   stamp(".cue-direct-drawer.animate-in", cueDrawerAnimStartedAt);
   // Long-press sheets + chat-row menu + select bar (own timestamps).
   stamp(
-    ".group-action-sheet-overlay.animate-in, .group-action-menu.animate-in",
+    ".group-action-sheet-overlay.animate-in, .group-action-menu.animate-in, .group-action-sheet-spotlight.animate-in",
     heldMenuAnimStartedAt
   );
   // Stack v0.5.76 tahap 1: the spotlight clone's held-out exit
@@ -5007,7 +5261,7 @@ function applyAnimationPhaseDelays(): void {
     closing("group-sheet")
   );
   stamp(
-    ".direct-action-sheet-overlay.animate-in, .direct-action-menu.animate-in",
+    ".direct-action-sheet-overlay.animate-in, .direct-action-menu.animate-in, .direct-action-sheet-spotlight.animate-in",
     directMenuAnimStartedAt
   );
   stamp(
@@ -5015,8 +5269,12 @@ function applyAnimationPhaseDelays(): void {
     closing("direct-sheet")
   );
   stamp(
-    ".chat-row-menu-overlay.animate-in, .chat-row-menu.animate-in",
+    ".chat-row-menu-overlay.animate-in, .chat-row-menu.animate-in, .chat-row-spotlight.animate-in",
     chatRowMenuAnimStartedAt
+  );
+  stamp(
+    ".chat-row-menu-overlay.chat-row-menu-closing, .chat-row-menu.chat-row-menu-closing, .chat-row-menu-overlay.chat-row-menu-closing .chat-row-spotlight",
+    closing("chat-row-menu")
   );
   stamp(".wx-select-bar.animate-in", chatSelectAnimStartedAt);
   stamp(".wx-select-check.pop", lastCheckedChatAt);
@@ -7084,6 +7342,21 @@ async function runChatSelectAction(action: string): Promise<void> {
   }
 }
 
+/** Stack v0.5.76 tahap 3: chat-row menu exit mirrors the bubble
+ * sheet — blur/scrim/clone/menu fade out together (120 ms), then
+ * the state clears, deferred paints flush, and only then does a
+ * tapped action run (tombol aksi samakan Cancel: no more instant
+ * vanish for actions vs animated Cancel). A second tap while
+ * closing finishes the close at once (beginSurfaceClose). */
+function dismissChatRowMenuAnimated(afterClose?: () => void): void {
+  if (!chatRowMenu) return;
+  beginSurfaceClose("chat-row-menu", () => {
+    chatRowMenu = null;
+    flushDeferredPaintsOnSheetClose();
+    afterClose?.();
+  });
+}
+
 function renderChatRowMenu(): string {
   const menu = chatRowMenu;
   if (!menu) return "";
@@ -7107,12 +7380,18 @@ function renderChatRowMenu(): string {
   // at the end of every render() and hid this menu in the same render
   // that opened it (0.5.52 phone video: blur only, no menu). CSS rules
   // are shared, so the look is identical.
-  const animateClass = animWindowActive(chatRowMenuAnimStartedAt) ? " animate-in" : "";
+  const closingClass = surfaceClosingKeys.has("chat-row-menu")
+    ? " chat-row-menu-closing"
+    : "";
+  const animateClass =
+    !closingClass && animWindowActive(chatRowMenuAnimStartedAt)
+      ? " animate-in"
+      : "";
   return `
-    <div class="group-action-sheet-overlay chat-row-menu-overlay${animateClass}" id="chat-row-menu-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("会话操作")}">
+    <div class="group-action-sheet-overlay chat-row-menu-overlay${animateClass}${closingClass}" id="chat-row-menu-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("会话操作")}">
       <div class="chat-row-spotlight${animateClass}" style="left:${menu.rect.left}px;top:${menu.rect.top}px;width:${menu.rect.width}px;height:${menu.rect.height}px;" aria-hidden="true">${menu.cloneHtml}</div>
     </div>
-    <div class="chat-row-menu${animateClass}" role="menu" style="top:${placement.top}px;left:${placement.left}px;">
+    <div class="chat-row-menu${animateClass}${closingClass}" role="menu" style="top:${placement.top}px;left:${placement.left}px;">
       <div class="group-action-sheet-title">${escapeHtml(menu.title)}</div>
       ${item("pin", ICON_PIN, pinned ? t("取消置顶") : t("置顶会话"))}
       ${item("mute", ICON_MUTE, muted ? t("取消静音") : t("静音"))}
@@ -7126,9 +7405,19 @@ function renderChatRowMenu(): string {
 
 async function runChatRowAction(action: string): Promise<void> {
   const menu = chatRowMenu;
-  if (!menu) return;
+  if (!menu || surfaceClosingKeys.has("chat-row-menu")) return;
+  // Tahap 3: action buttons exit like Cancel; the action itself
+  // runs after the exit (menu captured above, state already null).
+  dismissChatRowMenuAnimated(() => {
+    void executeChatRowAction(action, menu);
+  });
+}
+
+async function executeChatRowAction(
+  action: string,
+  menu: ChatRowMenuState
+): Promise<void> {
   const id = menu.id;
-  chatRowMenu = null;
   if (action === "pin") {
     toggleDesktopPin(id);
     rerenderPreservingScroll();
@@ -7286,8 +7575,7 @@ function bindChatRowMenuOnce(): void {
       if (target.closest("#chat-row-menu-cancel-btn") || target.id === "chat-row-menu-overlay") {
         e.preventDefault();
         e.stopPropagation();
-        chatRowMenu = null;
-        rerenderPreservingScroll();
+        dismissChatRowMenuAnimated();
         return;
       }
       if (Date.now() < chatRowMenuSuppressClickUntil && target.closest(".wx-chat-row")) {
@@ -13528,6 +13816,10 @@ function bindSheetActionClickOnce(): void {
   document.addEventListener("click", async (e) => {
     const btn = (e.target as HTMLElement | null)?.closest?.("[data-sheet-action]") as HTMLElement | null;
     if (!btn || !groupActionSheet) return;
+    // Tahap 3: one committed action per sheet — taps during the
+    // exit window are ignored (Cancel/outside/back still finish
+    // the close, which runs the committed action at once).
+    if (surfaceClosingKeys.has("group-sheet")) return;
     const action = btn.dataset.sheetAction;
     const sheetMsgId = btn.dataset.sheetMsgId;
     // Stack v0.5.42 (S1): diagnostic — the first line that proves
@@ -13544,50 +13836,62 @@ function bindSheetActionClickOnce(): void {
     // Stack v0.5.27 (V4): capture the image ref before the sheet is
     // closed — the download/share actions need it.
     const sheetImageRef = groupActionSheet?.imageRef ?? null;
-    closeGroupActionSheet();
-    const state = snapshot;
-    if (!state) {
-      render();
-      return;
-    }
-    if (action === "download-image" && sheetImageRef) {
-      await saveOrShareImage(sheetImageRef, "save");
-      return;
-    }
-    if (action === "share-image" && sheetImageRef) {
-      await saveOrShareImage(sheetImageRef, "share");
-      return;
-    }
-    if (!sheetMsgId || !state.activeGroupId) {
-      render();
-      return;
-    }
-    const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
-    const msg = activeGroup?.messages.find((m) => m.id === sheetMsgId);
-    if (action === "reply" && msg) {
-      startGroupReply(state, msg);
-      return;
-    }
-    if (action === "copy" && msg?.content) {
-      await copyTextWithFlash(msg.content, null);
-      render();
-      return;
-    }
-    if (action === "sync") {
-      if (sheetActionSyncById) await sheetActionSyncById(sheetMsgId);
-      return;
-    }
-    if (action === "pin" && msg?.content.trim()) {
-      const prefix =
-        msg.role === "user" ? t("[用户]") : `[${resolveGroupMessageSenderName(state, msg)}]`;
-      await callCommand("append_group_shared_context", {
-        groupId: state.activeGroupId,
-        snippet: `${prefix}: ${msg.content.trim()}`,
-      });
-      return;
-    }
-    render();
+    // Tahap 3: exit like Cancel first, action after (state is read
+    // fresh inside, so a snapshot landing during the 120 ms exit
+    // is the one the action sees).
+    dismissGroupActionSheetAnimated(() => {
+      void executeGroupSheetAction(action, sheetMsgId, sheetImageRef);
+    });
   });
+}
+
+async function executeGroupSheetAction(
+  action: string | undefined,
+  sheetMsgId: string | undefined,
+  sheetImageRef: MediaRef | null
+): Promise<void> {
+  const state = snapshot;
+  if (!state) {
+    render();
+    return;
+  }
+  if (action === "download-image" && sheetImageRef) {
+    await saveOrShareImage(sheetImageRef, "save");
+    return;
+  }
+  if (action === "share-image" && sheetImageRef) {
+    await saveOrShareImage(sheetImageRef, "share");
+    return;
+  }
+  if (!sheetMsgId || !state.activeGroupId) {
+    render();
+    return;
+  }
+  const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
+  const msg = activeGroup?.messages.find((m) => m.id === sheetMsgId);
+  if (action === "reply" && msg) {
+    startGroupReply(state, msg);
+    return;
+  }
+  if (action === "copy" && msg?.content) {
+    await copyTextWithFlash(msg.content, null);
+    render();
+    return;
+  }
+  if (action === "sync") {
+    if (sheetActionSyncById) await sheetActionSyncById(sheetMsgId);
+    return;
+  }
+  if (action === "pin" && msg?.content.trim()) {
+    const prefix =
+      msg.role === "user" ? t("[用户]") : `[${resolveGroupMessageSenderName(state, msg)}]`;
+    await callCommand("append_group_shared_context", {
+      groupId: state.activeGroupId,
+      snippet: `${prefix}: ${msg.content.trim()}`,
+    });
+    return;
+  }
+  render();
 }
 
 /** Stack v0.5.42 (S1): diagnostic probes — touchstart / touchend /
@@ -13714,6 +14018,7 @@ function bindDirectSheetActionClickOnce(): void {
   document.addEventListener("click", async (e) => {
     const btn = (e.target as HTMLElement | null)?.closest?.("[data-direct-sheet-action]") as HTMLElement | null;
     if (!btn || !directActionSheet) return;
+    if (surfaceClosingKeys.has("direct-sheet")) return;
     const action = btn.dataset.directSheetAction;
     const sheetMsgId = btn.dataset.directSheetMsgId;
     const chatKey = directActionSheet.chatKey;
@@ -13723,23 +14028,32 @@ function bindDirectSheetActionClickOnce(): void {
       enterDirectTextSelect(null, "menu");
       return;
     }
-    closeDirectActionSheet();
-    if (!sheetMsgId) {
-      render();
-      return;
-    }
-    const msg = findDirectMessage(chatKey, sheetMsgId);
-    if (action === "reply" && msg) {
-      startDirectReply(chatKey, msg);
-      return;
-    }
-    if (action === "copy" && msg) {
-      await copyTextWithFlash(directMsgDisplayText(msg), null);
-      render();
-      return;
-    }
-    render();
+    dismissDirectActionSheetAnimated(() => {
+      void executeDirectSheetAction(action, sheetMsgId, chatKey);
+    });
   });
+}
+
+async function executeDirectSheetAction(
+  action: string | undefined,
+  sheetMsgId: string | undefined,
+  chatKey: string
+): Promise<void> {
+  if (!sheetMsgId) {
+    render();
+    return;
+  }
+  const msg = findDirectMessage(chatKey, sheetMsgId);
+  if (action === "reply" && msg) {
+    startDirectReply(chatKey, msg);
+    return;
+  }
+  if (action === "copy" && msg) {
+    await copyTextWithFlash(directMsgDisplayText(msg), null);
+    render();
+    return;
+  }
+  render();
 }
 
 /** Stack v0.5.48 (B): activate / maintain direct selection after a
@@ -23998,6 +24312,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       // contextmenu (the lpFired check there is only a shortcut).
       if (groupActionSheet && groupActionSheet.msgId === msgId) return;
       if (modal.kind !== "none" || !state.activeGroupId) return;
+      // Tahap 3: replacing a sheet mid-exit cancels the old exit —
+      // its timer must not close the new sheet 120 ms later.
+      cancelSurfaceClose("group-sheet");
       const activeGroup = state.groupChats.find((g) => g.id === state.activeGroupId);
       const msg = activeGroup?.messages.find((m) => m.id === msgId);
       if (!msg) return;
@@ -24060,7 +24377,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           width: heldRect.width,
           height: heldRect.height,
         };
-        heldSpotlightHtml = spotlightHtmlForRow(liveRow);
+        heldSpotlightCapture = captureSpotlightGeometry(liveRow);
+        heldSpotlightHtml = spotlightHtmlForRow(liveRow, heldSpotlightCapture);
         // Stack v0.5.42 (L1b-clone): prove the clone fix in the phone
         // log — the visibility of the live row at clone time (visible
         // on a first open; hidden only if a re-entry slipped past the
@@ -24072,11 +24390,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         // at the 8,8 fallback). The refresh after the rebuild
         // re-measures from the live row anyway.
         const valid = isValidSpotlightRect(candidate);
-        heldSpotlightRect = valid
+        const clampedRect = valid
           ? candidate
           : clampSpotlightRectToViewport(candidate, window.innerWidth, window.innerHeight);
+        // Tahap 3: width always from the frozen capture — a rect
+        // narrower than bubble+avatar+gap is corrected, not trusted.
+        heldSpotlightRect = clampedRect
+          ? spotlightRectWithIntrinsicWidth(
+              clampedRect,
+              heldSpotlightCapture,
+              window.innerWidth
+            )
+          : null;
         logDiag(
-          `[muse-longpress] open capture rect=${Math.round(candidate.left)},${Math.round(candidate.top)},${Math.round(candidate.width)}x${Math.round(candidate.height)} outcome=${valid ? "valid" : heldSpotlightRect ? "clamped" : "null"}`
+          `[muse-longpress] open capture rect=${Math.round(candidate.left)},${Math.round(candidate.top)},${Math.round(candidate.width)}x${Math.round(candidate.height)} outcome=${valid ? "valid" : heldSpotlightRect ? "clamped" : "null"} bubble=${Math.round(heldSpotlightCapture.bubbleWidth ?? 0)} col=${Math.round(heldSpotlightCapture.colWidth ?? 0)} avatar=${Math.round(heldSpotlightCapture.avatarWidth)} gap=${Math.round(heldSpotlightCapture.gap)} intrinsic=${Math.round(heldSpotlightCapture.intrinsicWidth)} finalWidth=${Math.round(heldSpotlightRect?.width ?? 0)}`
         );
         // Stack v0.5.41 (L1b): compute the FINAL layout BEFORE the first
         // render — grow + center + menu placement in one call — so the
@@ -24121,6 +24448,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       } else {
         heldSpotlightRect = null;
         heldSpotlightHtml = null;
+        heldSpotlightCapture = null;
         logDiag("[muse-longpress] open capture: no live row");
         // Stack v0.5.41 (L1b): no row rect — the menu still gets a
         // precomputed placement near the press point (never the 8,8
@@ -24286,6 +24614,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       resetSlide(false);
       row.classList.remove("lp-pressing");
       if (directActionSheet && directActionSheet.msgId === msgId) return;
+      cancelSurfaceClose("direct-sheet");
       const msg = findDirectMessage(chatKey, msgId);
       if (!msg) return;
       const hasText = directMsgDisplayText(msg).trim().length > 0;
@@ -24307,10 +24636,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           width: heldRect.width,
           height: heldRect.height,
         };
-        directSpotlightHtml = spotlightHtmlForRow(liveRow);
-        directSpotlightRect = isValidSpotlightRect(candidate)
+        directSpotlightCapture = captureSpotlightGeometry(liveRow);
+        directSpotlightHtml = spotlightHtmlForRow(liveRow, directSpotlightCapture);
+        const directClamped = isValidSpotlightRect(candidate)
           ? candidate
           : clampSpotlightRectToViewport(candidate, window.innerWidth, window.innerHeight);
+        directSpotlightRect = directClamped
+          ? spotlightRectWithIntrinsicWidth(
+              directClamped,
+              directSpotlightCapture,
+              window.innerWidth
+            )
+          : null;
+        logDiag(
+          `[direct-sheet] open capture rect=${Math.round(candidate.left)},${Math.round(candidate.top)},${Math.round(candidate.width)}x${Math.round(candidate.height)} bubble=${Math.round(directSpotlightCapture.bubbleWidth ?? 0)} col=${Math.round(directSpotlightCapture.colWidth ?? 0)} avatar=${Math.round(directSpotlightCapture.avatarWidth)} gap=${Math.round(directSpotlightCapture.gap)} intrinsic=${Math.round(directSpotlightCapture.intrinsicWidth)} finalWidth=${Math.round(directSpotlightRect?.width ?? 0)}`
+        );
         if (directSpotlightRect) {
           const openLayout = computeDirectSheetLayout(
             directSpotlightRect,
@@ -24337,6 +24677,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       } else {
         directSpotlightRect = null;
         directSpotlightHtml = null;
+        directSpotlightCapture = null;
         const estMenu = estimateHeldMenuSize(directSheetItemCount(hasText, directActionSheet.canReply));
         directMenuFinalPlacement = computeHeldMenuFallbackPlacement(
           estMenu.width,
@@ -32188,8 +32529,7 @@ function handleAndroidBackPress(): "handled" | "exit" {
       dismissGroupActionSheetAnimated();
       return "handled";
     case "chat-row-menu":
-      chatRowMenu = null;
-      render();
+      dismissChatRowMenuAnimated();
       return "handled";
     case "file-preview":
       closeFilePreview();
@@ -32312,17 +32652,19 @@ async function bootstrap(): Promise<void> {
     },
     { capture: true, passive: true }
   );
-  // Stack v0.5.75 tahap 2: a deferred paint that carries a critical
-  // change (approval/media/terminal/notice) must still land while a
-  // long-press sheet is open; a non-critical one waits for the sheet
-  // to close. The flag only ever upgrades while a paint is pending
-  // and clears when a wholesale render actually paints.
+  // Stack v0.5.75 tahap 2 + v0.5.76 tahap 3: a deferred paint may
+  // land under an open long-press sheet ONLY when it carries the
+  // urgent change (approval card in the active group —
+  // snapshotHasSheetUrgentChange); every other critical/non-
+  // critical paint waits for the sheet to close. The flag only
+  // ever upgrades while a paint is pending and clears when a
+  // wholesale render actually paints.
   let deferredSnapshotCritical = false;
   const scheduleDeferredSnapshotRender = (
     minDelayMs = 0,
-    critical = false
+    urgent = false
   ): void => {
-    if (critical) deferredSnapshotCritical = true;
+    if (urgent) deferredSnapshotCritical = true;
     if (pendingFullRenderTimer !== null) return;
     const now = Date.now();
     // Tahap 3 item 4: a defer start left over from an earlier cycle
@@ -32355,7 +32697,7 @@ async function bootstrap(): Promise<void> {
       // Tahap 2 sheet gate: recheck at fire time — this timer may
       // have been armed before the sheet opened (scroll/gesture/
       // typing deferral, streaming wholesale coalesce). Poll at
-      // 250 ms until the sheet closes; critical paints pass.
+      // 250 ms until the sheet closes; only urgent paints pass.
       if (actionSheetOpen() && !deferredSnapshotCritical) {
         logSheetGateDefer("deferred-timer");
         scheduleDeferredSnapshotRender(250);
@@ -32631,6 +32973,7 @@ async function bootstrap(): Promise<void> {
     // also flush any coalesced stream patch first so the final
     // text is never held back by the typing coalesce (item 2).
     const criticalChange = snapshotHasCriticalChange(prevSnapshot, nextSnapshot);
+    const urgentChange = snapshotHasSheetUrgentChange(prevSnapshot, nextSnapshot);
     if (criticalChange) {
       flushStreamBubblePatches();
     } else if (typingWholesaleDelayMs(Date.now(), 0) > 0) {
@@ -32638,19 +32981,23 @@ async function bootstrap(): Promise<void> {
       scheduleDeferredSnapshotRender();
       return;
     }
-    // Stack v0.5.75 tahap 2 (blink): while a long-press sheet is
-    // open, a NON-critical snapshot never rebuilds #app — it waits
-    // (250 ms poll in the deferred timer) until the sheet closes,
-    // however long that takes; the 650 ms gesture hold expiring
-    // mid-enter-animation was the second pulse. Critical changes
-    // (approval card, new media/message, terminal, notice) fall
-    // through and paint; streaming bubbles already patched in
-    // place above and keep patching while the sheet is open.
-    if (!criticalChange && actionSheetOpen()) {
+    // Stack v0.5.75 tahap 2 (blink) + v0.5.76 tahap 3: while a
+    // long-press sheet is open, a snapshot never rebuilds #app
+    // under it — it waits (250 ms poll in the deferred timer,
+    // flushed at sheet close) however long that takes. The single
+    // exception is the urgent change: an approval card newly
+    // appearing in the active group. Terminal/media/new-message/
+    // notice criticals wait like everything else; streaming
+    // bubbles already patched in place above and keep patching
+    // while the sheet is open.
+    if (actionSheetOpen() && !urgentChange) {
       perfCount("wholesaleDeferred");
       logSheetGateDefer("snapshot-listener");
       scheduleDeferredSnapshotRender(250);
       return;
+    }
+    if (actionSheetOpen() && urgentChange) {
+      logDiag("[sheet-gate] urgent approval paint under sheet");
     }
     if (
       snapshotRenderDelayMs(Date.now(),
@@ -32658,7 +33005,7 @@ async function bootstrap(): Promise<void> {
         gestureRenderHoldUntilMs, chatScrollDeferStartedAt
       ) > 0
     ) {
-      scheduleDeferredSnapshotRender(0, criticalChange);
+      scheduleDeferredSnapshotRender(0, urgentChange);
       return;
     }
     if (snapshotHasStreamingMessage(nextSnapshot) && !criticalChange) {
@@ -32706,18 +33053,26 @@ async function bootstrap(): Promise<void> {
     // Stack v0.5.70: never rebuild #app mid-IME-composition (any
     // field) — defer; the deferred timer rechecks until it ends.
     if (isAnyInputComposing()) {
-      scheduleDeferredSnapshotRender(0, criticalChange);
+      scheduleDeferredSnapshotRender(0, urgentChange);
       return;
     }
     const nowMs = Date.now();
     if (nowMs - lastFullRenderAt >= 150) {
       lastFullRenderAt = nowMs;
       deferredSnapshotCritical = false;
+      // This paint carries the latest snapshot, so an older
+      // deferred paint is superseded — cancel it instead of
+      // painting the same state again at sheet close.
+      if (pendingFullRenderTimer !== null) {
+        window.clearTimeout(pendingFullRenderTimer);
+        pendingFullRenderTimer = null;
+        chatScrollDeferStartedAt = 0;
+      }
       render();
     } else if (pendingFullRenderTimer === null) {
-      // Tahap 2: remember if this burst paint is critical, so the
+      // Tahap 2/3: remember if this burst paint is urgent, so the
       // sheet gate lets it through when the timer fires.
-      if (criticalChange) deferredSnapshotCritical = true;
+      if (urgentChange) deferredSnapshotCritical = true;
       pendingFullRenderTimer = window.setTimeout(() => {
         pendingFullRenderTimer = null;
         if (actionSheetOpen() && !deferredSnapshotCritical) {
