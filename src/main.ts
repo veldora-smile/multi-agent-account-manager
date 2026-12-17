@@ -3332,7 +3332,6 @@ let chatPlatformFilter: string = (() => {
     return "all";
   }
 })();
-let lastChatFilterBarScrollLeft = 0;
 
 function setChatPlatformFilter(next: string): void {
   chatPlatformFilter = next;
@@ -3418,12 +3417,6 @@ function resolveElementProviderId(el: HTMLElement | null, fallback: ProviderId):
     el?.closest<HTMLElement>("[data-provider-id]")?.dataset.providerId;
   return (pid as ProviderId) || fallback;
 }
-let lastGroupListScroll = 0;
-/** Stack v0.5.30 (D9): saved scrollTop of the mobile group-settings
- * drawer — secondary to the flex-shrink fix above; keeps the drawer
- * from snapping back to the top when render() rebuilds #app. Reset to
- * 0 while the drawer is closed so a fresh open starts at the top. */
-let mobileGroupDrawerScrollTop = 0;
 /** Stack v0.5.25 (F10): ids of group messages already painted, so only
  * newly arrived bubbles play the entrance animation — render() rebuilds
  * #app wholesale, so an animation on every bubble would replay on each
@@ -3843,22 +3836,6 @@ function attachRowIdentity(): string | null {
   return any ? "open" : null;
 }
 
-let modalOverlayScrollTop = 0;
-/** Stack v0.5.71 tahap 2: kind of the modal currently in the DOM
- * (set at the end of render()). render() compares it with the kind
- * it is about to draw: only a same-kind re-render restores the
- * .inline-modal scrollTop captured before innerHTML is replaced.
- * Comparing against modal.kind alone cannot work — setModal has
- * already swapped `modal` to the next kind before render() runs,
- * so the old overlay's scroll would leak into a freshly opened
- * modal that must start at the top. */
-let renderedModalKind: ModalMode["kind"] = "none";
-let groupMemberPickerScrollTop = 0;
-let modalCardScrollTop = 0;
-/** Stack v0.5.37 (D2): saved scrollTop of the dashboard list
- * (.dash-table-wrap) — re-renders (e.g. quota refresh) used to snap
- * it back to the top. */
-let dashTableScrollTop = 0;
 /** Stack v0.5.37 (X5) + v0.5.71 tahap 3: composer state captured
  * when a modal opened over a focused composer (group OR direct) —
  * focus + selection return to it when the modal closes.
@@ -4492,7 +4469,6 @@ async function stageGroupFile(gid: string, file: File): Promise<void> {
   };
   (groupStagedFiles[gid] ??= []).push(entry);
   render();
-  restoreScrollPosition();
   await runGroupFileUpload(entry);
   // Early heads-up (amendment): a binary file was just staged for a group
   // with Cue / Dot / Xiaodou members — they will never receive it.
@@ -4502,7 +4478,6 @@ async function stageGroupFile(gid: string, file: File): Promise<void> {
     ]);
   }
   render();
-  restoreScrollPosition();
 }
 
 /** Stack v0.5.12 (P0-3): retry a failed staged file from the same entry
@@ -4523,7 +4498,6 @@ async function retryGroupStagedFile(gid: string, entry: GroupStagedFile): Promis
   entry.errorDetail = undefined;
   entry.cancelled = false;
   render();
-  restoreScrollPosition();
   const uploadOk = await runGroupFileUpload(entry);
   if (uploadOk) {
     maybeWarnGroupBinaryLimit(gid, [
@@ -4531,7 +4505,6 @@ async function retryGroupStagedFile(gid: string, entry: GroupStagedFile): Promis
     ]);
   }
   render();
-  restoreScrollPosition();
 }
 
 /** Stack v0.5.14 (upload): write one line to the backend diagnostic
@@ -4765,7 +4738,6 @@ async function uploadGroupFileToGofile(gid: string, file: File): Promise<void> {
     }
   }
   render();
-  restoreScrollPosition();
 }
 
 async function appendGroupFiles(
@@ -4804,7 +4776,6 @@ function removeGroupStagedFile(gid: string, idx: number): void {
   }
   arr.splice(idx, 1);
   render();
-  restoreScrollPosition();
 }
 const copyingCookies = new Set<string>();
 let downloadToast: DownloadNoticeEvent | null = null;
@@ -4934,8 +4905,6 @@ function closeDownloadToastAnimated(): void {
     });
   }
 }
-
-const scrollOffsets: Record<string, number> = {};
 
 function toggleDesktopPin(itemId: string): void {
   if (desktopPinnedIds.has(itemId)) {
@@ -9572,111 +9541,291 @@ function restoreChatMessageScrollPositions(): void {
   }
 }
 
-function saveScrollPosition(): void {
-  if (!snapshot) return;
-  const listEl = document.querySelector<HTMLElement>(".account-list");
-  if (listEl) {
-    if (viewMode === "groups") {
-      lastGroupListScroll = listEl.scrollTop;
-    } else {
-      scrollOffsets[snapshot.selectedProviderId] = listEl.scrollTop;
-    }
-  }
-  const mobileScrollEl = document.querySelector<HTMLElement>(".mobile-im-scroll");
-  if (mobileScrollEl) {
-    scrollOffsets[`mobile:${mobileTab}`] = mobileScrollEl.scrollTop;
-  }
-  const desktopScrollEl = document.querySelector<HTMLElement>(".wx-list-scroll");
-  if (desktopScrollEl) {
-    scrollOffsets[`desktop:${desktopTab}`] = desktopScrollEl.scrollTop;
-  }
-  const chatFilterBarEl = document.querySelector<HTMLElement>(".wx-chat-filter-bar");
-  if (chatFilterBarEl) {
-    lastChatFilterBarScrollLeft = chatFilterBarEl.scrollLeft;
-  }
-  saveChatMessageScrollPositions();
-  const modalOverlayEl = document.querySelector<HTMLElement>(".inline-modal");
-  if (modalOverlayEl) {
-    modalOverlayScrollTop = modalOverlayEl.scrollTop;
-  }
-  const pickerEl = document.querySelector<HTMLElement>(".group-member-picker");
-  if (pickerEl) {
-    groupMemberPickerScrollTop = pickerEl.scrollTop;
-  }
-  const modalCardEl = document.querySelector<HTMLElement>(".modal-card");
-  if (modalCardEl) {
-    modalCardScrollTop = modalCardEl.scrollTop;
-  }
-  // Stack v0.5.37 (D2): save the dashboard list's scrollTop before
-  // render — a quota refresh used to snap it back to the top.
-  const dashTableEl = document.querySelector<HTMLElement>(".dash-table-wrap");
-  if (dashTableEl) {
-    dashTableScrollTop = dashTableEl.scrollTop;
-  }
-  // Stack v0.5.36 (R18): save the full-screen group-settings body's
-  // scrollTop (the fixed drawer is gone); no settings view on screen
-  // means the next open starts at the top.
-  const groupDrawerEl = document.querySelector<HTMLElement>(".wx-mob-settings-full-body");
-  if (groupDrawerEl) {
-    mobileGroupDrawerScrollTop = groupDrawerEl.scrollTop;
-  } else {
-    mobileGroupDrawerScrollTop = 0;
+/** Stack v0.5.72 tahap 2 (bounce registry): capture/restore scroll
+ * for EVERY scroller lives inside render() now. Before this, render()
+ * only restored chat + the modal overlay (v0.5.71 same-kind fix);
+ * every other surface survived only when its caller remembered
+ * rerenderPreservingScroll() (~197 plain-render handlers did not —
+ * Me tab background presets bounced to the top, theme did not,
+ * because theme happened to use the preserving wrapper).
+ *
+ * Each registry entry is a selector + a stable identity key for the
+ * surface it belongs to (mobile:me, modal:<kind>:<entity/tab/step>,
+ * drawer:<jenis>:<id>, chat bars keyed by chat, horizontal bars via
+ * scrollLeft — both axes are captured for every entry).
+ *
+ * Capture runs before innerHTML replaces #app and stores offsets
+ * under the key that was actually rendered last time
+ * (renderedScrollKeys) — state (mobileTab, snapshot, modal) may
+ * already have swapped to the next surface by render time, so
+ * recomputing the key at capture would file the old surface's offset
+ * under the new surface's name. Restore runs after bindEvents,
+ * before the modal error-box / pending-message scrollIntoView.
+ *
+ * Guard: a transient surface (modal, drawer, group settings, sheet,
+ * chat bars, nested modal lists) restores only when the same
+ * identity was rendered in the immediately previous render — a
+ * freshly opened modal/drawer/sheet starts at the top and a stale
+ * offset from an earlier session of the same surface never leaks
+ * back in. Persistent surfaces (mobile bottom tabs, desktop list
+ * tabs, filter/quick-task bars, tab-nested lists) restore whenever
+ * they return, so going back to a bottom tab keeps its position
+ * (WA-style, user decision 2026-12-17).
+ *
+ * Deliberate resets go through pendingScrollResets: capture would
+ * otherwise overwrite the reset with the old DOM offset before
+ * restore runs. The platform filter resets both chat lists this
+ * way; a new modal needs no reset (transient guard); chat
+ * force-bottom keeps its own exception keys (forceChatScrollBottomKeys)
+ * and chat atBottom/forceBottom behaviour is untouched.
+ *
+ * Written exclusions (overflow audit, styles.css): .group-messages
+ * (chat's own atBottom/forceBottom restore), .group-chat-input
+ * (composer capture/restore), .file-preview-body (its own
+ * filePreviewScrollTop) and .media-lightbox-stage (pinch/pan) —
+ * media pipeline untouched; .md-pre / .md-table-wrap are embedded
+ * in bubbles with no stable identity (index restore would misapply
+ * across streaming/new messages); .mobile-tabs, .group-member-bar,
+ * .group-workflow-bar, .rail-providers, .wx-mob-group-ops and
+ * .wx-mob-group-tools-drawer are dead CSS (no rendered element);
+ * action-sheet/header/quick/plus menus have no overflow rule (fit
+ * content). .about-modal-card / .proxy-pool-modal are the same
+ * element as .modal-card, and .account-list is the same element as
+ * .wx-list-scroll — one entry each, no double restore. */
+type ScrollRegistryEntry = {
+  id: string;
+  selector: string;
+  persistent?: boolean;
+  key: () => string | null;
+};
+
+const scrollRegistryOffsets = new Map<
+  string,
+  { top: number; left: number }[]
+>();
+const renderedScrollKeys = new Map<string, string>();
+const pendingScrollResets = new Set<string>();
+
+/** Deliberate scroll reset for one registry key, consumed by the
+ * next render that actually draws that surface. */
+function resetRegistryScroll(key: string): void {
+  pendingScrollResets.add(key);
+}
+
+function modalScrollIdentity(): string | null {
+  switch (modal.kind) {
+    case "none":
+      return null;
+    case "group-mode":
+    case "group-help":
+      return `modal:${modal.kind}:${modal.groupId}`;
+    case "add":
+      return `modal:add:${modal.providerId}`;
+    case "rename":
+    case "remove":
+      return `modal:${modal.kind}:${modal.account.providerId}:${modal.account.uuid}`;
+    case "proxy-pool":
+      // poolId excluded: picking another pool in the list is an
+      // in-place load in the same form — no bounce to the top.
+      return `modal:proxy-pool:${modal.sourceTab}`;
+    case "group":
+      return `modal:group:${modal.group?.id ?? "new"}`;
+    case "group-knowledge":
+      return `modal:group-knowledge:${modal.group.id}:${modal.tab}`;
+    case "external-agents":
+      // editingId/formKind excluded: edit picks and kind/preset
+      // toggles are in-place loads in the same form — no bounce.
+      return "modal:external-agents";
+    case "delete-group":
+      return `modal:delete-group:${modal.group.id}`;
+    case "sync":
+      return `modal:sync:${modal.tab}`;
+    case "cue-auth":
+      return `modal:cue-auth:${modal.providerId ?? ""}:${modal.uuid}`;
+    case "wizard":
+      // choice excluded: picking a card within a step is an
+      // in-place selection; only the step change is a new surface.
+      return `modal:wizard:${modal.step}`;
+    case "prompt-templates":
+      // editingId excluded: tapping edit in the template list loads
+      // the form in place — no bounce to the top.
+      return "modal:prompt-templates";
+    case "dashboard":
+      return `modal:dashboard:${modal.providerFilter}:${modal.statusFilter}`;
+    case "settings":
+    case "update":
+    case "community":
+    case "share-pick":
+    case "custom-provider":
+      return `modal:${modal.kind}`;
   }
 }
 
-function restoreScrollPosition(): void {
-  if (!snapshot) return;
+function modalRegistryKey(suffix: string): string | null {
+  const identity = modalScrollIdentity();
+  return identity ? `${identity}:${suffix}` : null;
+}
+
+function chatScrollSurfaceIdentity(): string {
+  if (viewMode === "groups" && snapshot?.activeGroupId) {
+    return `group:${snapshot.activeGroupId}`;
+  }
+  if (snapshot?.activeAccount) {
+    return `direct:${snapshot.activeAccount.providerId}:${snapshot.activeAccount.uuid}`;
+  }
+  return "none";
+}
+
+function drawerScrollIdentity(): string | null {
+  if (viewMode === "groups") {
+    return snapshot?.activeGroupId
+      ? `drawer:group:${snapshot.activeGroupId}`
+      : null;
+  }
+  const active = snapshot?.activeAccount;
+  if (!active) return null;
+  return isExternalProviderId(active.providerId)
+    ? `drawer:ext:${active.uuid}`
+    : `drawer:acc:${active.providerId}:${active.uuid}`;
+}
+
+const SCROLL_REGISTRY: ScrollRegistryEntry[] = [
+  // Persistent tab surfaces: returning keeps the position.
+  { id: "mobile-tab", selector: ".mobile-im-scroll", persistent: true, key: () => `mobile:${mobileTab}` },
+  { id: "desktop-list", selector: ".wx-list-scroll", persistent: true, key: () => `desktop:${desktopTab}` },
+  { id: "chat-filter-bar", selector: ".wx-chat-filter-bar", persistent: true, key: () => "chat-filter-bar" },
+  { id: "mobile-quick-tasks", selector: ".mobile-quick-tasks", persistent: true, key: () => "mobile:messages:quick-tasks" },
+  { id: "verify-banner-list", selector: ".verify-banner-list", persistent: true, key: () => "mobile:messages:verify-banners" },
+  { id: "me-reminder-list", selector: ".me-reminder-session-list", persistent: true, key: () => "mobile:me:reminders" },
+  { id: "diag-log", selector: ".diag-log-pre", persistent: true, key: () => "mobile:me:diag-log" },
+  // Transient surfaces: same identity as previous render or top.
+  { id: "select-bar", selector: ".wx-select-bar", key: () => "chat-select-bar" },
+  {
+    id: "group-settings",
+    selector: ".wx-mob-settings-full-body",
+    key: () =>
+      snapshot?.activeGroupId
+        ? `group-settings:${snapshot.activeGroupId}`
+        : null,
+  },
+  {
+    id: "drawer-body",
+    selector: ".wx-drawer-body",
+    key: () => {
+      const identity = drawerScrollIdentity();
+      return identity ? `${identity}:body` : null;
+    },
+  },
+  {
+    id: "drawer-context",
+    selector: ".wx-drawer-context-box",
+    key: () => {
+      const identity = drawerScrollIdentity();
+      return identity ? `${identity}:context` : null;
+    },
+  },
+  { id: "chat-header-actions", selector: ".group-header-actions", key: () => `chat:${chatScrollSurfaceIdentity()}:header-actions` },
+  { id: "chat-target-chips", selector: ".group-target-chips", key: () => `chat:${chatScrollSurfaceIdentity()}:target-chips` },
+  { id: "mention-menu", selector: ".group-mention-menu", key: () => `chat:${chatScrollSurfaceIdentity()}:mention-menu` },
+  { id: "topics-sheet-list", selector: ".direct-topics-sheet-list", key: () => `chat:${chatScrollSurfaceIdentity()}:topics` },
+  // Modal overlay/card + every nested modal scroller.
+  { id: "modal-overlay", selector: ".inline-modal", key: () => modalRegistryKey("overlay") },
+  { id: "modal-card", selector: ".modal-card", key: () => modalRegistryKey("card") },
+  { id: "modal-scroll-body", selector: ".modal-scroll-body", key: () => modalRegistryKey("scroll-body") },
+  { id: "about-scroll", selector: ".about-scroll", key: () => modalRegistryKey("about-scroll") },
+  { id: "update-notes", selector: ".update-notes", key: () => modalRegistryKey("update-notes") },
+  { id: "group-member-picker", selector: ".group-member-picker", key: () => modalRegistryKey("member-picker") },
+  { id: "knowledge-tabs", selector: ".knowledge-tabs", key: () => modalRegistryKey("knowledge-tabs") },
+  { id: "ext-agent-list", selector: ".ext-agent-list", key: () => modalRegistryKey("ext-agent-list") },
+  { id: "ext-model-list", selector: ".ext-model-list", key: () => modalRegistryKey("ext-model-list") },
+  { id: "sync-picker-list", selector: ".sync-account-picker-list", key: () => modalRegistryKey("sync-picker") },
+  { id: "pool-sub-list", selector: ".pool-sub-list", key: () => modalRegistryKey("pool-sub-list") },
+  { id: "pool-test-list", selector: ".pool-test-list", key: () => modalRegistryKey("pool-test-list") },
+  { id: "pool-account-list", selector: ".pool-account-list", key: () => modalRegistryKey("pool-account-list") },
+  { id: "tpl-list", selector: ".tpl-list", key: () => modalRegistryKey("tpl-list") },
+  { id: "dash-alerts-list", selector: ".dash-alerts-list", key: () => modalRegistryKey("dash-alerts") },
+  { id: "dash-table", selector: ".dash-table-wrap", key: () => modalRegistryKey("dash-table") },
+  { id: "wizard-choices", selector: ".wizard-choices", key: () => modalRegistryKey("wizard-choices") },
+  { id: "share-pick-preview", selector: ".share-pick-preview", key: () => modalRegistryKey("share-preview") },
+];
+
+const SCROLL_REGISTRY_SELECTOR = SCROLL_REGISTRY.map((e) => e.selector).join(",");
+
+/** One DOM scan, bucketed per entry in document order (multi-element
+ * entries restore by index). No element matches two entries. */
+function bucketRegistryScrollElements(): Map<string, HTMLElement[]> {
+  const buckets = new Map<string, HTMLElement[]>();
+  document
+    .querySelectorAll<HTMLElement>(SCROLL_REGISTRY_SELECTOR)
+    .forEach((el) => {
+      const entry = SCROLL_REGISTRY.find((e) => el.matches(e.selector));
+      if (!entry) return;
+      const bucket = buckets.get(entry.id);
+      if (bucket) bucket.push(el);
+      else buckets.set(entry.id, [el]);
+    });
+  return buckets;
+}
+
+/** Capture before innerHTML: offsets filed under the identity that
+ * was rendered last time, not the surface about to be drawn. */
+function captureRegistryScroll(): void {
+  bucketRegistryScrollElements().forEach((els, entryId) => {
+    const key = renderedScrollKeys.get(entryId);
+    if (!key) return;
+    scrollRegistryOffsets.set(
+      key,
+      els.map((el) => ({ top: el.scrollTop, left: el.scrollLeft }))
+    );
+  });
+}
+
+/** Restore after bindEvents, before error-box/pending scrollIntoView. */
+function restoreRegistryScroll(): void {
+  // Programmatic scrollTop writes must not trip the quota-strip
+  // scroll-hide (the old outer restore set this too).
   suppressQuotaScrollHideUntil = Date.now() + 180;
-  const listEl = document.querySelector<HTMLElement>(".account-list");
-  if (listEl) {
-    listEl.scrollTop =
-      viewMode === "groups"
-        ? lastGroupListScroll
-        : (scrollOffsets[snapshot.selectedProviderId] ?? 0);
-  }
-  const mobileScrollEl = document.querySelector<HTMLElement>(".mobile-im-scroll");
-  if (mobileScrollEl) {
-    mobileScrollEl.scrollTop = scrollOffsets[`mobile:${mobileTab}`] ?? 0;
-  }
-  const desktopScrollEl = document.querySelector<HTMLElement>(".wx-list-scroll");
-  if (desktopScrollEl) {
-    desktopScrollEl.scrollTop = scrollOffsets[`desktop:${desktopTab}`] ?? 0;
-  }
-  const chatFilterBarEl = document.querySelector<HTMLElement>(".wx-chat-filter-bar");
-  if (chatFilterBarEl) {
-    chatFilterBarEl.scrollLeft = lastChatFilterBarScrollLeft;
-  }
-  restoreChatMessageScrollPositions();
-  if (modal.kind !== "none") {
-    const modalOverlayEl = document.querySelector<HTMLElement>(".inline-modal");
-    if (modalOverlayEl) {
-      modalOverlayEl.scrollTop = modalOverlayScrollTop;
+  const buckets = bucketRegistryScrollElements();
+  for (const entry of SCROLL_REGISTRY) {
+    const els = buckets.get(entry.id);
+    const key = entry.key();
+    if (!key || !els || els.length === 0) {
+      renderedScrollKeys.delete(entry.id);
+      continue;
     }
-    const pickerEl = document.querySelector<HTMLElement>(".group-member-picker");
-    if (pickerEl) {
-      pickerEl.scrollTop = groupMemberPickerScrollTop;
+    const wasRendered = renderedScrollKeys.get(entry.id) === key;
+    renderedScrollKeys.set(entry.id, key);
+    if (pendingScrollResets.has(key)) {
+      pendingScrollResets.delete(key);
+      scrollRegistryOffsets.set(
+        key,
+        els.map(() => ({ top: 0, left: 0 }))
+      );
+      els.forEach((el) => {
+        el.scrollTop = 0;
+        el.scrollLeft = 0;
+      });
+      continue;
     }
-    const modalCardEl = document.querySelector<HTMLElement>(".modal-card");
-    if (modalCardEl) {
-      modalCardEl.scrollTop = modalCardScrollTop;
-    }
-  }
-  // Stack v0.5.37 (D2): restore the dashboard list's scroll position.
-  const dashTableEl = document.querySelector<HTMLElement>(".dash-table-wrap");
-  if (dashTableEl) {
-    dashTableEl.scrollTop = dashTableScrollTop;
-  }
-  // Stack v0.5.36 (R18): restore the full-screen group-settings body's scrollTop.
-  const groupDrawerEl = document.querySelector<HTMLElement>(".wx-mob-settings-full-body");
-  if (groupDrawerEl) {
-    groupDrawerEl.scrollTop = mobileGroupDrawerScrollTop;
+    // New transient surface starts at the top; never restore stale.
+    if (!entry.persistent && !wasRendered) continue;
+    const saved = scrollRegistryOffsets.get(key);
+    if (!saved) continue;
+    els.forEach((el, i) => {
+      const offset = saved[i];
+      if (!offset) return;
+      if (el.scrollTop !== offset.top) el.scrollTop = offset.top;
+      if (el.scrollLeft !== offset.left) el.scrollLeft = offset.left;
+    });
   }
 }
 
+/** Stack v0.5.72 tahap 2: no-op wrapper kept for the ~134 existing
+ * call sites — render() itself captures/restores every scroller
+ * now, and the old outer save/restore is disabled so it can never
+ * double-restore a stale offset over the registry's. */
 function rerenderPreservingScroll(): void {
-  saveScrollPosition();
   render();
-  restoreScrollPosition();
 }
 
 function formatBytes(bytes: number): string {
@@ -9727,9 +9876,8 @@ async function setModal(next: ModalMode): Promise<void> {
         void applyFrontendUiZoom(savedZoom, false);
       }
     }
-    modalOverlayScrollTop = 0;
-    groupMemberPickerScrollTop = 0;
-    modalCardScrollTop = 0;
+    // Stack v0.5.72 tahap 2: no manual scroll reset — the registry's
+    // transient guard starts a new/changed modal at the top.
   }
   modal = next;
   if (wasActive !== isActive) {
@@ -9779,13 +9927,13 @@ async function setModal(next: ModalMode): Promise<void> {
   if (next.kind === "add" || next.kind === "rename") {
     const input = document.querySelector<HTMLInputElement>("#modal-alias-input");
     if (input) {
-      input.focus();
+      input.focus({ preventScroll: true });
       input.select();
     }
   } else if (next.kind === "group") {
     const input = document.querySelector<HTMLInputElement>("#modal-group-name-input");
     if (input) {
-      input.focus();
+      input.focus({ preventScroll: true });
       input.select();
     }
   } else if (next.kind === "group-knowledge") {
@@ -9796,7 +9944,7 @@ async function setModal(next: ModalMode): Promise<void> {
       .querySelector<HTMLInputElement>("#modal-shortcut-input")
       ?.focus({ preventScroll: true });
   } else if (next.kind === "remove" || next.kind === "delete-group") {
-    document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.focus();
+    document.querySelector<HTMLButtonElement>("#modal-confirm-btn")?.focus({ preventScroll: true });
   }
 }
 
@@ -9812,14 +9960,12 @@ async function callCommand(
   const isGroupSendCmd = cmd === "send_group_message";
   if (isNavCmd) {
     const myGen = ++navSwitchGen;
-    saveScrollPosition();
     if (optimisticTarget) {
       optimisticSwitching = optimisticTarget;
       if (snapshot) {
         snapshot = { ...snapshot, activeAccount: null };
       }
       render();
-      restoreScrollPosition();
     }
     try {
       const nextSnap = await invoke<ManagerSnapshot>(cmd, args);
@@ -9838,12 +9984,10 @@ async function callCommand(
         // Stack v0.5.46 (motion): opening a group/direct chat slides
         // in — armed here so only the settling render animates.
         render();
-        restoreScrollPosition();
       }
     }
   }
   if (isGroupSendCmd) {
-    saveScrollPosition();
     try {
       snapshot = await invoke<ManagerSnapshot>(cmd, args);
       syncViewModeFromSnapshot(snapshot);
@@ -9855,7 +9999,6 @@ async function callCommand(
       return false;
     } finally {
       render();
-      restoreScrollPosition();
     }
   }
   // Stack v0.5.51: light edits (rename/settings/rules/reorder) run
@@ -9889,7 +10032,6 @@ async function callCommand(
       snapshot = { ...snapshot, notice: t("上一个命令仍在执行，请稍后再试") };
     }
     render();
-    restoreScrollPosition();
     return false;
   }
   if (isLightCmd) {
@@ -9897,14 +10039,12 @@ async function callCommand(
   } else {
     busy = true;
   }
-  saveScrollPosition();
   if (optimisticTarget) {
     optimisticSwitching = optimisticTarget;
     if (snapshot) {
       snapshot = { ...snapshot, activeAccount: null };
     }
     render();
-    restoreScrollPosition();
   }
   // Stack v0.5.26 (W4/A1): loose 120 s timeout (same bound as
   // SYNC_MSG_TIMEOUT_MS, the F7 0.5.25 pattern) so one hung invoke can
@@ -9941,14 +10081,12 @@ async function callCommand(
         .then((nextSnap) => {
           applyCommandResult(nextSnap);
           render();
-          restoreScrollPosition();
         })
         .catch((lateErr) => {
           if (snapshot) {
             snapshot = { ...snapshot, notice: String(lateErr) };
           }
           render();
-          restoreScrollPosition();
         });
       if (snapshot) {
         snapshot = { ...snapshot, notice: t("上一个命令执行超时，已自动放行，请重试") };
@@ -9990,7 +10128,6 @@ async function callCommand(
       busy = false;
     }
     render();
-    restoreScrollPosition();
   }
 }
 
@@ -19033,6 +19170,9 @@ function render(): void {
     logDiag(`[muse-sheet-action] render while sheet open msgId=${groupActionSheet.msgId} t=${Date.now()}`);
   }
   saveChatMessageScrollPositions();
+  // Stack v0.5.72 tahap 2: capture every registry scroller before
+  // innerHTML destroys it (chat keeps its own capture above).
+  captureRegistryScroll();
   // Stack v0.5.46 (C): remember the text selection before the rebuild
   // destroys its DOM node (restored in sync*TextSelectMode).
   captureTextSelectSelections();
@@ -19123,22 +19263,18 @@ function render(): void {
         }
       : null;
 
-  // Stack v0.5.71 tahap 2 (Settings bounce): capture the modal
-  // overlay's scrollTop before innerHTML destroys it. Plain render()
-  // callers (sound preset, choose audio, Save, ...) used to land the
-  // rebuilt overlay at scrollTop 0 — the modal jumped to the top.
-  // Only same-kind re-renders restore (see renderedModalKind); a
-  // modal that just opened or changed kind starts at the top, as
-  // setModal's scroll reset intends. The previous error-box text is
-  // captured too so a newly appearing Save error can be scrolled
-  // into view after the rebuild instead of hiding at the bottom.
-  const prevRenderedModalKind = renderedModalKind;
-  const modalSameKindRerender =
-    modal.kind !== "none" && prevRenderedModalKind === modal.kind;
-  const modalScrollCapture = modalSameKindRerender
-    ? (document.querySelector<HTMLElement>(".inline-modal")?.scrollTop ?? null)
-    : null;
-  const prevModalErrorText = modalSameKindRerender
+  // Stack v0.5.71 tahap 2 + v0.5.72 tahap 2: the modal overlay's
+  // scroll is the registry's job now (same identity restores, a
+  // newly opened/changed modal starts at the top). The previous
+  // error-box text is still captured here so a newly appearing Save
+  // error can be scrolled into view after the rebuild instead of
+  // hiding at the bottom; identity = the registry's modal identity
+  // (kind + entity/tab/step), compared against what was rendered.
+  const currentModalIdentity = modalScrollIdentity();
+  const modalSameSurfaceRerender =
+    currentModalIdentity !== null &&
+    renderedScrollKeys.get("modal-overlay") === `${currentModalIdentity}:overlay`;
+  const prevModalErrorText = modalSameSurfaceRerender
     ? (document.querySelector<HTMLElement>("#modal-error-box")?.textContent ?? null)
     : null;
 
@@ -19238,27 +19374,22 @@ function render(): void {
   const cueDrawerEl = document.querySelector(".cue-direct-drawer");
   if (cueDrawerEl && !cueDrawerWasOpen) cueDrawerEl.classList.add("animate-in");
   bindEvents(snapshot, provider);
-  // Stack v0.5.71 tahap 2: restore the modal overlay scroll captured
-  // above (same-kind re-render only), keeping the shared
-  // modalOverlayScrollTop in sync for rerenderPreservingScroll /
-  // callCommand. If a modal error box just appeared or changed —
-  // e.g. Settings Save failed and the box sits at the very bottom —
-  // scroll it into view; an unchanged error on a snapshot re-render
-  // must not yank the user back to it.
-  if (modalScrollCapture !== null) {
-    const modalOverlayEl = document.querySelector<HTMLElement>(".inline-modal");
-    if (modalOverlayEl) {
-      modalOverlayEl.scrollTop = modalScrollCapture;
-      modalOverlayScrollTop = modalScrollCapture;
-    }
-  }
-  if (modalSameKindRerender) {
+  // Stack v0.5.72 tahap 2: restore every registry scroller after
+  // bindEvents, before the error-box scrollIntoView below and the
+  // pending-message scrollIntoView inside
+  // restoreChatMessageScrollPositions() — those deliberate jumps
+  // must win over the restored position.
+  restoreRegistryScroll();
+  // Stack v0.5.71 tahap 2: if a modal error box just appeared or
+  // changed — e.g. Settings Save failed and the box sits at the
+  // very bottom — scroll it into view; an unchanged error on a
+  // snapshot re-render must not yank the user back to it.
+  if (modalSameSurfaceRerender) {
     const modalErrorBoxEl = document.querySelector<HTMLElement>("#modal-error-box");
     if (modalErrorBoxEl && modalErrorBoxEl.textContent !== prevModalErrorText) {
       modalErrorBoxEl.scrollIntoView({ block: "nearest" });
     }
   }
-  renderedModalKind = modal.kind;
   if (composerCapture) {
     // Stack v0.5.35 (R12) + v0.5.71 tahap 3: on mobile, do NOT
     // re-focus a composer when the soft keyboard is closed —
@@ -19935,14 +20066,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       // by the filtered count, an empty list with no way out.
       showArchivedChats = false;
       exitChatSelectMode();
-      saveScrollPosition();
-      const bar = btn.closest<HTMLElement>(".wx-chat-filter-bar");
-      if (bar) lastChatFilterBarScrollLeft = bar.scrollLeft;
       setChatPlatformFilter(next);
-      scrollOffsets["desktop:chats"] = 0;
-      scrollOffsets["mobile:messages"] = 0;
+      // Stack v0.5.72 tahap 2: deliberate reset — the filtered list
+      // starts at the top on both shells (the filter bar's own
+      // scrollLeft is preserved by the registry).
+      resetRegistryScroll("desktop:chats");
+      resetRegistryScroll("mobile:messages");
       render();
-      restoreScrollPosition();
     });
   });
 
@@ -20442,7 +20572,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       render();
       const input = document.querySelector<HTMLTextAreaElement>("#group-chat-input");
       if (input) {
-        input.focus();
+        input.focus({ preventScroll: true });
         autoGrowComposerInput(input);
       }
     });
@@ -22361,7 +22491,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
     rerenderPreservingScroll();
     if (groupSearchOpen) {
-      document.querySelector<HTMLInputElement>("#group-search-input")?.focus();
+      document.querySelector<HTMLInputElement>("#group-search-input")?.focus({ preventScroll: true });
     }
   });
 
@@ -22804,7 +22934,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     forceChatScrollBottomKeys.add(`group:${gid}`);
     clearComposerDraft(`group:${gid}`);
     render();
-    restoreScrollPosition();
     let ok = false;
     try {
       ok = await callCommand("send_group_message", {
@@ -22842,7 +22971,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         );
       }
       render();
-      restoreScrollPosition();
     }
   };
 
@@ -25171,7 +25299,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       rerenderPreservingScroll();
       if (directSearchOpen) {
-        document.querySelector<HTMLInputElement>("#direct-search-input")?.focus();
+        document.querySelector<HTMLInputElement>("#direct-search-input")?.focus({ preventScroll: true });
       }
     });
     bindDebouncedSearchInput(
@@ -26007,7 +26135,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         directTopicsError = "";
         rerenderPreservingScroll();
         const input = document.querySelector<HTMLInputElement>("#direct-topic-rename-input");
-        input?.focus();
+        input?.focus({ preventScroll: true });
         input?.select();
       });
     });
@@ -27898,7 +28026,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       form.modelDropdownOpen = !form.modelDropdownOpen;
       render();
       if (form.modelDropdownOpen) {
-        document.querySelector<HTMLInputElement>("#ext-agent-model-search")?.focus();
+        document.querySelector<HTMLInputElement>("#ext-agent-model-search")?.focus({ preventScroll: true });
       }
     });
   bindModelDropdownOutsideOnce();
@@ -29012,9 +29140,7 @@ async function bootstrap(): Promise<void> {
       }
       chatScrollDeferStartedAt = 0;
       lastFullRenderAt = Date.now();
-      saveScrollPosition();
       render();
-      restoreScrollPosition();
     }, delay);
   };
 
@@ -29163,7 +29289,6 @@ async function bootstrap(): Promise<void> {
         return;
       }
     }
-    saveScrollPosition();
     snapshot = nextSnapshot;
     syncAndroidDocumentZoom(clampUiZoomPercent(snapshot.settings.uiZoomPercent));
     syncViewModeFromSnapshot(snapshot);
@@ -29197,9 +29322,7 @@ async function bootstrap(): Promise<void> {
         // render, like the 150 ms path below — a scroll made during
         // the 900 ms wait must not snap back. atBottom/forceBottom
         // logic is untouched.
-        saveScrollPosition();
         render();
-        restoreScrollPosition();
       }, 900);
       return;
     }
@@ -29224,7 +29347,6 @@ async function bootstrap(): Promise<void> {
     if (nowMs - lastFullRenderAt >= 150) {
       lastFullRenderAt = nowMs;
       render();
-      restoreScrollPosition();
     } else if (pendingFullRenderTimer === null) {
       pendingFullRenderTimer = window.setTimeout(() => {
         pendingFullRenderTimer = null;
@@ -29242,9 +29364,7 @@ async function bootstrap(): Promise<void> {
         // Scroll positions are saved fresh here, right before the
         // rebuild — not at snapshot-arrival time — so a scroll the
         // user made while waiting is not snapped back.
-        saveScrollPosition();
         render();
-        restoreScrollPosition();
       }, 150 - (nowMs - lastFullRenderAt));
     }
   });
