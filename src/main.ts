@@ -834,9 +834,41 @@ function isSoftKeyboardOpen(): boolean {
  * deferred — 150 ms debounce, coalesced into one rAF, suppressed
  * while composing and flushed once on compositionend. render()
  * itself restores focus + caret for these input ids, captured fresh
- * from the live node at render time. */
+ * from the live node at render time.
+ *
+ * Stack v0.5.71 tahap 4 (search Enter tidak memunculkan hasil):
+ * Gboard holds the last word as a composing region while the
+ * keyboard stays open, so a one-word query never produced a
+ * compositionend and the old binding never scheduled a render —
+ * results only appeared after closing the keyboard. Fixes here:
+ *  - Enter (and the type=search "search" event) flushes at once:
+ *    preventDefault, apply the live value, cancel the timer, render
+ *    immediately, bypassing the composing check — Enter is the
+ *    user's explicit commit intent.
+ *  - schedule() landing mid-composition re-arms a short timer
+ *    instead of dropping the flush on the floor (the old code
+ *    relied on a compositionend on this very node; if another
+ *    render destroyed it first, the flush was lost for good).
+ *  - blur schedules a flush as a safety net.
+ *  - Surfaces with a partial results updater (opts.renderResults,
+ *    modal member picker + pool sub list — the diag-log /
+ *    model-search pattern) update live even mid-composition: the
+ *    input node is never touched, so composition stays intact.
+ *  - The other surfaces (Messages, Contacts, desktop, group,
+ *    direct) still render wholesale; their row/message handlers
+ *    are bound per-node all over bindEvents, so swapping only the
+ *    results container would leave dead rows without extracting
+ *    many binders (group/direct would touch media-adjacent
+ *    bindings). Bridge, NOT full live: after 550 ms with no input
+ *    event the held composing query flushes through one full
+ *    render (focus + caret restored by render()). That destroys
+ *    the input node mid-composition once per pause — the
+ *    double-typing risk the v0.5.70 guard exists to prevent — so
+ *    it only fires when the value actually changed since the last
+ *    rendered flush, and never while the user is still typing. */
 const searchInputDebounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
 const searchInputComposing = new Set<string>();
+const SEARCH_IDLE_FLUSH_MS = 550;
 function cancelDebouncedSearchInput(key: string): void {
   const timer = searchInputDebounceTimers.get(key);
   if (timer !== undefined) {
@@ -852,30 +884,87 @@ function bindDebouncedSearchInput(
     current: () => string;
     render?: () => void;
     canRender?: () => boolean;
+    /** Partial results update that leaves the input node untouched.
+     * Return true when it handled the update; false falls back to
+     * the full render. Partial surfaces may flush mid-composition. */
+    renderResults?: () => boolean;
   }
 ): void {
   if (!input) return;
+  const partial = Boolean(opts.renderResults);
+  // Value the on-screen results already reflect (this binding is
+  // recreated by bindEvents after every full render, with the
+  // query state already rendered). Flushes of an unchanged value
+  // are no-ops — that keeps blur / compositionend / idle re-arms
+  // from destroying the input node for nothing.
+  let lastRenderedValue = opts.current();
+  let lastInputAt = 0;
+  const composingNow = (): boolean =>
+    searchInputComposing.has(key) || isAnyInputComposing();
+  const flush = (force: boolean): void => {
+    if (!input.isConnected) return;
+    if (opts.canRender && !opts.canRender()) return;
+    if (!force && input.value === lastRenderedValue) return;
+    if (!partial && !force && composingNow()) {
+      schedule(150);
+      return;
+    }
+    lastRenderedValue = input.value;
+    if (opts.renderResults && opts.renderResults()) return;
+    (opts.render ?? rerenderPreservingScroll)();
+  };
   const schedule = (delayMs = 150): void => {
     cancelDebouncedSearchInput(key);
     searchInputDebounceTimers.set(
       key,
       setTimeout(() => {
         searchInputDebounceTimers.delete(key);
-        // Composition started after scheduling: compositionend
-        // flushes. Checked globally (not just this key) so a stale
-        // per-key flag from a node destroyed mid-composition can
-        // never suppress this search's renders forever — the global
-        // tracker prunes disconnected elements.
-        if (isAnyInputComposing()) return;
+        if (!input.isConnected) return;
         if (opts.canRender && !opts.canRender()) return;
-        requestAnimationFrame(() => {
-          if (isAnyInputComposing()) return;
-          if (opts.canRender && !opts.canRender()) return;
-          (opts.render ?? rerenderPreservingScroll)();
-        });
+        if (!partial && composingNow()) {
+          // Composition still held (Gboard last word). Re-arm
+          // instead of dropping; once the user has paused for
+          // SEARCH_IDLE_FLUSH_MS, flush through one full render
+          // as the bridge described above. Checked globally (not
+          // just this key) so a stale per-key flag from a node
+          // destroyed mid-composition can never suppress this
+          // search's renders forever — the global tracker prunes
+          // disconnected elements.
+          const idleMs = Date.now() - lastInputAt;
+          if (input.value === lastRenderedValue) return;
+          if (lastInputAt > 0 && idleMs >= SEARCH_IDLE_FLUSH_MS) {
+            requestAnimationFrame(() => flush(true));
+          } else {
+            schedule(lastInputAt > 0 ? Math.min(150, Math.max(30, SEARCH_IDLE_FLUSH_MS - idleMs)) : 150);
+          }
+          return;
+        }
+        requestAnimationFrame(() => flush(false));
       }, delayMs)
     );
   };
+  const flushFromEnter = (): void => {
+    if (!input.isConnected) return;
+    cancelDebouncedSearchInput(key);
+    opts.apply(input.value);
+    // Already showing exactly this value mid-composition: a second
+    // node-destroying render buys nothing and only adds IME
+    // re-commit risk. Non-composing Enter always renders.
+    if (!partial && composingNow() && input.value === lastRenderedValue) return;
+    lastRenderedValue = input.value;
+    if (opts.renderResults && opts.renderResults()) return;
+    (opts.render ?? rerenderPreservingScroll)();
+  };
+  input.addEventListener("keydown", (ev) => {
+    if (ev.key !== "Enter") return;
+    ev.preventDefault();
+    flushFromEnter();
+  });
+  // type=search: some IMEs/browsers report the search key as a
+  // "search" event instead of (or besides) an Enter keydown.
+  input.addEventListener("search", () => {
+    flushFromEnter();
+  });
   input.addEventListener("compositionstart", () => {
     searchInputComposing.add(key);
   });
@@ -884,13 +973,21 @@ function bindDebouncedSearchInput(
     if (input.value !== opts.current()) opts.apply(input.value);
     // Flush once with the committed text (renders were suppressed
     // while composing). A duplicate input event with the same value
-    // afterwards is skipped by the unchanged check below.
+    // afterwards is skipped by the unchanged check below, and the
+    // flush itself no-ops if Enter/idle already rendered this value.
     schedule(0);
   });
   input.addEventListener("blur", () => {
     searchInputComposing.delete(key);
+    // Safety net: a held composing value that never committed
+    // still reaches the results when focus leaves. No-ops when
+    // the value is already rendered, so tapping a result row
+    // after a normal search is not destroyed under the tap.
+    if (input.value !== opts.current()) opts.apply(input.value);
+    schedule(0);
   });
   input.addEventListener("input", (ev) => {
+    lastInputAt = Date.now();
     // A plain (non-composing) input event proves no composition is
     // active on this node, whatever a stale flag says.
     if ((ev as InputEvent).isComposing === false) searchInputComposing.delete(key);
@@ -898,7 +995,12 @@ function bindDebouncedSearchInput(
       searchInputComposing.has(key) || (ev as InputEvent).isComposing === true;
     if (!composing && input.value === opts.current()) return;
     opts.apply(input.value);
-    if (composing) return;
+    if (composing && !partial) {
+      // Bridge: arm the idle flush; every further keystroke
+      // re-arms it, so it only fires after a real pause.
+      schedule(SEARCH_IDLE_FLUSH_MS);
+      return;
+    }
     schedule();
   });
 }
@@ -6196,7 +6298,7 @@ function renderDesktopMiddleColumn(state: ManagerSnapshot, provider: ProviderInf
       <div class="wx-search-bar" data-wx-drag="1">
         <div class="wx-search-box">
           <span class="wx-search-icon">${ICON_SEARCH}</span>
-          <input id="desktop-search-input" class="wx-search-input" type="text" placeholder="${placeholder}" value="${escapeHtml(desktopSearchQuery)}" autocomplete="off" />
+          <input id="desktop-search-input" type="search" enterkeyhint="search" class="wx-search-input" placeholder="${placeholder}" value="${escapeHtml(desktopSearchQuery)}" autocomplete="off" />
           ${desktopSearchQuery ? `<button id="desktop-search-clear" class="wx-search-clear" title="${tHtml("清除搜索")}" type="button">×</button>` : ""}
         </div>
         <button id="desktop-quick-plus-btn" class="wx-plus-btn ${desktopQuickMenuOpen ? "active" : ""}" title="${tHtml("快速新建 / 管理")}" type="button">${ICON_PLUS}</button>
@@ -11018,6 +11120,188 @@ function renderVideoFullscreenOverlay(): string {
     </div>`;
 }
 
+/** Stack v0.5.71 tahap 4: group member picker contents, extracted
+ * from renderModal so the member search can update only the
+ * .group-member-picker container in place (input node untouched,
+ * live even mid-composition — the diag-log / model-search
+ * pattern). Full render and partial update share this builder, so
+ * the two can never diverge. Empty string = show the empty state. */
+function renderGroupMemberPickerContent(
+  state: ManagerSnapshot,
+  gModal: Extract<ModalMode, { kind: "group" }>
+): string {
+  const editing = Boolean(gModal.group);
+  const saving = Boolean(gModal.saving);
+  const extAgents = state.externalAgents ?? [];
+  /** Stack v0.5.5: member search inside the create/edit group modal. */
+  const memberQuery = groupMemberSearchQuery.trim().toLowerCase();
+  const memberMatchesQuery = (hay: string): boolean =>
+    !memberQuery || hay.toLowerCase().includes(memberQuery);
+
+  const providerGroupsHtml = state.providers
+    .filter((p) => p.enabled)
+    .map((p) => {
+      const accs = state.accounts.filter((a) => {
+        if (a.providerId !== p.id) return false;
+        if (!memberMatchesQuery(a.alias)) return false;
+        if (isAccountGroupEligible(state, a)) return true;
+        return Boolean(
+          editing &&
+            a.authState !== "logged_out" &&
+            gModal.selectedMembers.some((m) => m.providerId === a.providerId && m.uuid === a.uuid)
+        );
+      });
+      if (accs.length === 0) return "";
+      return `
+        <div class="group-picker-section">
+          <div class="group-picker-provider">${renderProviderLogo(p, "group-picker-plogo")}<span>${escapeHtml(t(p.shortName))}</span></div>
+          <div class="group-member-list">
+            ${accs
+              .map((acc) => {
+                const checked = gModal.selectedMembers.some(
+                  (m) => m.providerId === acc.providerId && m.uuid === acc.uuid
+                );
+                const cookieHint = formatCookieExpiry(acc);
+                const shortName = shortMemberDisplayName(acc.alias);
+                const fullName = displayAccountAlias(acc.alias);
+                return `
+                  <button
+                    class="group-member-option ${checked ? "selected" : ""}"
+                    data-toggle-group-member="1"
+                    data-member-provider="${escapeHtml(acc.providerId)}"
+                    data-member-uuid="${escapeHtml(acc.uuid)}"
+                    type="button"
+                    ${saving ? "disabled" : ""}
+                  >
+                    <span class="group-check-box">${checked ? "✓" : ""}</span>
+                    ${renderMemberAvatarNode(state, acc, fullName, "mini")}
+                    <span class="group-option-meta">
+                      <span class="group-option-name">${escapeHtml(shortName)}</span>
+                      ${shortName !== fullName ? `<span class="group-option-sub">${escapeHtml(fullName)}</span>` : ""}
+                      ${isDeepSeekWebMember(state, { providerId: acc.providerId, uuid: acc.uuid }) ? `<span class="group-option-sub ds-disabled-tag">${escapeHtml(t("已停用"))}</span>` : ""}
+                      ${cookieHint ? `<span class="group-option-sub">${escapeHtml(cookieHint.shortText)}</span>` : ""}
+                    </span>
+                  </button>
+                `;
+              })
+              .join("")}
+          </div>
+        </div>
+      `;
+    })
+    .filter(Boolean)
+    .join("");
+
+  const extKindGroups: Array<{ kind: ExternalAgentKind; title: string; pid: "api" | "cli" }> = [
+    { kind: "openai_api", title: "OpenAI API", pid: "api" },
+    { kind: "local_cli", title: t("本地 CLI"), pid: "cli" },
+  ];
+  const externalGroupHtml = extKindGroups
+    .map(({ kind, title, pid }) => {
+      const list = extAgents.filter(
+        (e) => e.kind === kind && memberMatchesQuery(`${e.name} ${e.model ?? ""} ${e.command ?? ""}`)
+      );
+      if (list.length === 0) return "";
+      return `
+        <div class="group-picker-section">
+          <div class="group-picker-provider"><span>${escapeHtml(title)}</span><span class="group-provider-tag">${tHtml("直连")}</span></div>
+          <div class="group-member-list">
+            ${list
+              .map((ext) => {
+                const checked = gModal.selectedMembers.some(
+                  (m) => m.providerId === pid && m.uuid === ext.id
+                );
+                const cliBlocked =
+                  ext.kind === "local_cli" && isMobilePlatform(state.platform);
+                const sub = cliBlocked
+                  ? `${ext.command} · ${t("Desktop only")}`
+                  : ext.kind === "openai_api"
+                    ? ext.model
+                    : ext.command;
+                return `
+                  <button
+                    class="group-member-option ${checked ? "selected" : ""}"
+                    data-toggle-group-member="1"
+                    data-member-provider="${pid}"
+                    data-member-uuid="${escapeHtml(ext.id)}"
+                    type="button"
+                    ${saving || (cliBlocked && !checked) ? "disabled" : ""}
+                  >
+                    <span class="group-check-box">${checked ? "✓" : ""}</span>
+                    ${renderMemberAvatarNode(state, undefined, ext.name, "mini", ext.kind, ext.avatar)}
+                    <span class="group-option-meta">
+                      <span class="group-option-name">${escapeHtml(ext.name)}</span>
+                      <span class="group-option-sub">${escapeHtml(sub)}</span>
+                    </span>
+                  </button>
+                `;
+              })
+              .join("")}
+          </div>
+        </div>
+      `;
+    })
+    .filter(Boolean)
+    .join("");
+
+  return `${providerGroupsHtml}${externalGroupHtml}`;
+}
+
+/** Stack v0.5.71 tahap 4: pool subscription node list, extracted
+ * from renderModal so the sub-filter search can update only the
+ * .pool-sub-list container in place (input node untouched, live
+ * even mid-composition). Full render and partial update share
+ * this builder, so the two can never diverge. */
+function renderPoolSubListHtml(
+  ppModal: Extract<ModalMode, { kind: "proxy-pool" }>,
+  busyPool: boolean
+): string {
+  const filterTerms = ppModal.subFilterDraft
+    .split(/[|,，\s]+/)
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  const matchesSubFilter = (name: string) =>
+    filterTerms.length === 0 || filterTerms.some((term) => name.toLowerCase().includes(term));
+  const visibleSubNodes = ppModal.subNodes.filter((n) => matchesSubFilter(n.name));
+  const testing = Boolean(ppModal.testing);
+  const renderSubLatency = (n: SubscriptionNode) => {
+    if (testing && n.enabled) {
+      return `<span class="pool-sub-latency pending">${tHtml("测速中")}</span>`;
+    }
+    const result = ppModal.subTestMap?.[n.id];
+    if (!result) return "";
+    if (result.ok) {
+      const cls = result.latencyMs < 300 ? "fast" : result.latencyMs <= 1000 ? "medium" : "slow";
+      return `<span class="pool-sub-latency ${cls}" title="${escapeHtml(result.message || `${result.latencyMs}ms`)}">${result.latencyMs}ms</span>`;
+    }
+    const shortErr = /403|451|受限|封锁|拦截/.test(result.message)
+      ? t("受限")
+      : /429|限流/.test(result.message)
+        ? t("限流")
+        : /407|鉴权/.test(result.message)
+          ? t("鉴权")
+          : /timeout|超时/i.test(result.message)
+            ? t("超时")
+            : t("失败");
+    return `<span class="pool-sub-latency err" title="${escapeHtml(result.message)}">${shortErr}</span>`;
+  };
+  if (visibleSubNodes.length === 0) {
+    return `<div class="modal-hint">${tHtml("无匹配「{0}」的节点", escapeHtml(ppModal.subFilterDraft))}</div>`;
+  }
+  return visibleSubNodes
+    .map(
+      (n) => `
+        <label class="pool-sub-item ${n.enabled ? "checked" : ""}">
+          <input type="checkbox" data-sub-node-id="${escapeHtml(n.id)}" ${n.enabled ? "checked" : ""} ${busyPool ? "disabled" : ""} />
+          <span class="pool-proto-tag">${escapeHtml(n.protocol.toUpperCase())}</span>
+          <span class="pool-sub-name" title="${escapeHtml(`${n.server}:${n.port}`)}">${escapeHtml(n.name)}</span>
+          ${renderSubLatency(n)}
+        </label>
+      `
+    )
+    .join("");
+}
+
 function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
   const platform = state.platform;
   if (modal.kind === "none") return "";
@@ -11731,118 +12015,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       state.accounts.filter((a) => isAccountGroupEligible(state, a)).length + extAgents.length;
     const ineligibleCount = state.accounts.length + extAgents.length - eligibleCount;
 
-    /** Stack v0.5.5: member search inside the create/edit group modal. */
-    const memberQuery = groupMemberSearchQuery.trim().toLowerCase();
-    const memberMatchesQuery = (hay: string): boolean =>
-      !memberQuery || hay.toLowerCase().includes(memberQuery);
-
-    const providerGroupsHtml = state.providers
-      .filter((p) => p.enabled)
-      .map((p) => {
-        const accs = state.accounts.filter((a) => {
-          if (a.providerId !== p.id) return false;
-          if (!memberMatchesQuery(a.alias)) return false;
-          if (isAccountGroupEligible(state, a)) return true;
-          return Boolean(
-            editing &&
-              a.authState !== "logged_out" &&
-              gModal.selectedMembers.some((m) => m.providerId === a.providerId && m.uuid === a.uuid)
-          );
-        });
-        if (accs.length === 0) return "";
-        return `
-          <div class="group-picker-section">
-            <div class="group-picker-provider">${renderProviderLogo(p, "group-picker-plogo")}<span>${escapeHtml(t(p.shortName))}</span></div>
-            <div class="group-member-list">
-              ${accs
-                .map((acc) => {
-                  const checked = gModal.selectedMembers.some(
-                    (m) => m.providerId === acc.providerId && m.uuid === acc.uuid
-                  );
-                  const cookieHint = formatCookieExpiry(acc);
-                  const shortName = shortMemberDisplayName(acc.alias);
-                  const fullName = displayAccountAlias(acc.alias);
-                  return `
-                    <button
-                      class="group-member-option ${checked ? "selected" : ""}"
-                      data-toggle-group-member="1"
-                      data-member-provider="${escapeHtml(acc.providerId)}"
-                      data-member-uuid="${escapeHtml(acc.uuid)}"
-                      type="button"
-                      ${saving ? "disabled" : ""}
-                    >
-                      <span class="group-check-box">${checked ? "✓" : ""}</span>
-                      ${renderMemberAvatarNode(state, acc, fullName, "mini")}
-                      <span class="group-option-meta">
-                        <span class="group-option-name">${escapeHtml(shortName)}</span>
-                        ${shortName !== fullName ? `<span class="group-option-sub">${escapeHtml(fullName)}</span>` : ""}
-                        ${isDeepSeekWebMember(state, { providerId: acc.providerId, uuid: acc.uuid }) ? `<span class="group-option-sub ds-disabled-tag">${escapeHtml(t("已停用"))}</span>` : ""}
-                        ${cookieHint ? `<span class="group-option-sub">${escapeHtml(cookieHint.shortText)}</span>` : ""}
-                      </span>
-                    </button>
-                  `;
-                })
-                .join("")}
-            </div>
-          </div>
-        `;
-      })
-      .filter(Boolean)
-      .join("");
-
-    const extKindGroups: Array<{ kind: ExternalAgentKind; title: string; pid: "api" | "cli" }> = [
-      { kind: "openai_api", title: "OpenAI API", pid: "api" },
-      { kind: "local_cli", title: t("本地 CLI"), pid: "cli" },
-    ];
-    const externalGroupHtml = extKindGroups
-      .map(({ kind, title, pid }) => {
-        const list = extAgents.filter(
-          (e) => e.kind === kind && memberMatchesQuery(`${e.name} ${e.model ?? ""} ${e.command ?? ""}`)
-        );
-        if (list.length === 0) return "";
-        return `
-          <div class="group-picker-section">
-            <div class="group-picker-provider"><span>${escapeHtml(title)}</span><span class="group-provider-tag">${tHtml("直连")}</span></div>
-            <div class="group-member-list">
-              ${list
-                .map((ext) => {
-                  const checked = gModal.selectedMembers.some(
-                    (m) => m.providerId === pid && m.uuid === ext.id
-                  );
-                  const cliBlocked =
-                    ext.kind === "local_cli" && isMobilePlatform(state.platform);
-                  const sub = cliBlocked
-                    ? `${ext.command} · ${t("Desktop only")}`
-                    : ext.kind === "openai_api"
-                      ? ext.model
-                      : ext.command;
-                  return `
-                    <button
-                      class="group-member-option ${checked ? "selected" : ""}"
-                      data-toggle-group-member="1"
-                      data-member-provider="${pid}"
-                      data-member-uuid="${escapeHtml(ext.id)}"
-                      type="button"
-                      ${saving || (cliBlocked && !checked) ? "disabled" : ""}
-                    >
-                      <span class="group-check-box">${checked ? "✓" : ""}</span>
-                      ${renderMemberAvatarNode(state, undefined, ext.name, "mini", ext.kind, ext.avatar)}
-                      <span class="group-option-meta">
-                        <span class="group-option-name">${escapeHtml(ext.name)}</span>
-                        <span class="group-option-sub">${escapeHtml(sub)}</span>
-                      </span>
-                    </button>
-                  `;
-                })
-                .join("")}
-            </div>
-          </div>
-        `;
-      })
-      .filter(Boolean)
-      .join("");
-
-    const pickerContent = `${providerGroupsHtml}${externalGroupHtml}`;
+    const pickerContent = renderGroupMemberPickerContent(state, gModal);
     const hintText = formatGroupPickerHint(
       eligibleCount,
       ineligibleCount,
@@ -11871,7 +12044,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               ${avatarGroup.avatar ? `<button id="group-avatar-remove-btn" class="btn" type="button" ${saving ? "disabled" : ""}>${tHtml("移除群头像")}</button>` : ""}
             </div>
           </div>` : ""}
-          <input id="modal-group-search-input" class="modal-input" maxlength="80" placeholder="${tHtml("搜索成员姓名或账号…")}" aria-label="${tHtml("搜索成员姓名或账号…")}" value="${escapeHtml(groupMemberSearchQuery)}" autocomplete="off" ${saving ? "disabled" : ""} />
+          <input id="modal-group-search-input" type="search" enterkeyhint="search" class="modal-input" maxlength="80" placeholder="${tHtml("搜索成员姓名或账号…")}" aria-label="${tHtml("搜索成员姓名或账号…")}" value="${escapeHtml(groupMemberSearchQuery)}" autocomplete="off" ${saving ? "disabled" : ""} />
           <div class="group-picker-head-row">
             <div class="modal-desc">${tHtml("选择参与群聊的网页账号或 API / CLI 成员")}</div>
             <button id="open-external-agents-from-group-btn" class="mini-btn primary-text" type="button" ${saving ? "disabled" : ""}>${tHtml("+ 管理 API/CLI")}</button>
@@ -12236,37 +12409,8 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       .split(/\r?\n/)
       .map((s) => s.trim())
       .filter((s) => s && !s.startsWith("#")).length;
-    const filterTerms = ppModal.subFilterDraft
-      .split(/[|,，\s]+/)
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean);
-    const matchesSubFilter = (name: string) =>
-      filterTerms.length === 0 || filterTerms.some((term) => name.toLowerCase().includes(term));
-    const visibleSubNodes = ppModal.subNodes.filter((n) => matchesSubFilter(n.name));
     const enabledSubCount = ppModal.subNodes.filter((n) => n.enabled).length;
     const hasSubLatencies = Object.keys(ppModal.subTestMap ?? {}).length > 0;
-    const renderSubLatency = (n: SubscriptionNode) => {
-      if (testing && n.enabled) {
-        return `<span class="pool-sub-latency pending">${tHtml("测速中")}</span>`;
-      }
-      const result = ppModal.subTestMap?.[n.id];
-      if (!result) return "";
-      if (result.ok) {
-        const cls = result.latencyMs < 300 ? "fast" : result.latencyMs <= 1000 ? "medium" : "slow";
-        return `<span class="pool-sub-latency ${cls}" title="${escapeHtml(result.message || `${result.latencyMs}ms`)}">${result.latencyMs}ms</span>`;
-      }
-      const shortErr = /403|451|受限|封锁|拦截/.test(result.message)
-        ? t("受限")
-        : /429|限流/.test(result.message)
-          ? t("限流")
-          : /407|鉴权/.test(result.message)
-            ? t("鉴权")
-            : /timeout|超时/i.test(result.message)
-              ? t("超时")
-              : t("失败");
-      return `<span class="pool-sub-latency err" title="${escapeHtml(result.message)}">${shortErr}</span>`;
-    };
-
     const relayPool = ppModal.relayPoolIdDraft
       ? pools.find((p) => p.id === ppModal.relayPoolIdDraft) ?? null
       : null;
@@ -12409,30 +12553,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
                         ppModal.subNodes.length > 0
                           ? `
                             <div class="sync-inline-row pool-sub-filter-row">
-                              <input id="pool-sub-filter-input" class="modal-input" maxlength="80" placeholder="${tHtml("按地区/关键词过滤，如：美国|日本|新加坡")}" value="${escapeHtml(ppModal.subFilterDraft)}" ${busyPool ? "disabled" : ""} />
+                              <input id="pool-sub-filter-input" type="search" enterkeyhint="search" class="modal-input" maxlength="80" placeholder="${tHtml("按地区/关键词过滤，如：美国|日本|新加坡")}" value="${escapeHtml(ppModal.subFilterDraft)}" ${busyPool ? "disabled" : ""} />
                               <button id="pool-sub-select-matched-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("仅选匹配")}</button>
                               <button id="pool-sub-select-all-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("全选")}</button>
                               <button id="pool-sub-clear-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("清空")}</button>
                               ${hasSubLatencies ? `<button id="pool-sub-keep-ok-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("仅留可用")}</button><button id="pool-sub-sort-btn" class="mini-link-btn" type="button" ${busyPool ? "disabled" : ""}>${tHtml("按延迟")}</button>` : ""}
                             </div>
-                            <div class="pool-sub-list">
-                              ${
-                                visibleSubNodes.length === 0
-                                  ? `<div class="modal-hint">${tHtml("无匹配「{0}」的节点", escapeHtml(ppModal.subFilterDraft))}</div>`
-                                  : visibleSubNodes
-                                      .map(
-                                        (n) => `
-                                      <label class="pool-sub-item ${n.enabled ? "checked" : ""}">
-                                        <input type="checkbox" data-sub-node-id="${escapeHtml(n.id)}" ${n.enabled ? "checked" : ""} ${busyPool ? "disabled" : ""} />
-                                        <span class="pool-proto-tag">${escapeHtml(n.protocol.toUpperCase())}</span>
-                                        <span class="pool-sub-name" title="${escapeHtml(`${n.server}:${n.port}`)}">${escapeHtml(n.name)}</span>
-                                        ${renderSubLatency(n)}
-                                      </label>
-                                    `
-                                      )
-                                      .join("")
-                              }
-                            </div>
+                            <div class="pool-sub-list">${renderPoolSubListHtml(ppModal, busyPool)}</div>
                           `
                           : `<div class="modal-hint">${tHtml("支持 vmess / vless / ss / trojan / hysteria2 / tuic。仅监听本机随机端口供绑定账号使用，不改系统代理。")}</div>`
                       }
@@ -13607,7 +13734,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     </div>
     <div class="mobile-search-bar wx-mob-search-bar">
       <span class="mobile-search-icon">${ICON_SEARCH}</span>
-      <input id="mobile-messages-search" class="mobile-search-input" type="search" placeholder="${tHtml("搜索对话、账号或群聊")}" value="${escapeHtml(mobileMessagesQuery)}" />
+      <input id="mobile-messages-search" type="search" enterkeyhint="search" class="mobile-search-input" placeholder="${tHtml("搜索对话、账号或群聊")}" value="${escapeHtml(mobileMessagesQuery)}" />
       ${mobileMessagesQuery ? `<button id="mobile-messages-search-clear" class="mini-link-btn" type="button">${tHtml("清空")}</button>` : ""}
     </div>
     ${renderChatPlatformFilterBar(state, "mobile")}
@@ -13817,7 +13944,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
     </div>
     <div class="mobile-search-bar wx-mob-search-bar">
       <span class="mobile-search-icon">${ICON_SEARCH}</span>
-      <input id="mobile-contact-search" class="mobile-search-input" type="search" placeholder="${tHtml("搜索账号或群聊")}" value="${escapeHtml(mobileContactQuery)}" />
+      <input id="mobile-contact-search" type="search" enterkeyhint="search" class="mobile-search-input" placeholder="${tHtml("搜索账号或群聊")}" value="${escapeHtml(mobileContactQuery)}" />
       ${mobileContactQuery ? `<button id="mobile-contact-search-clear" class="mini-link-btn" type="button">${tHtml("清空")}</button>` : ""}
     </div>
     ${conflictsHtml}
@@ -14662,7 +14789,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       ${
         directSearchOpen
           ? `<div class="chat-search-bar">
-              <input id="direct-search-input" class="chat-search-input" placeholder="${tHtml("搜索当前对话消息内容…")}" value="${escapeHtml(directSearchQuery)}" />
+              <input id="direct-search-input" type="search" enterkeyhint="search" class="chat-search-input" placeholder="${tHtml("搜索当前对话消息内容…")}" value="${escapeHtml(directSearchQuery)}" />
               ${q ? `<span class="chat-search-count">${tHtml("匹配 {0} / {1}", messages.length, allMessages.length)}</span>` : ""}
               <button id="direct-search-clear-btn" class="mini-link-btn" type="button">${tHtml("关闭")}</button>
             </div>`
@@ -17910,7 +18037,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             ? `
           <div class="wx-mob-group-search">
             <span class="wx-mob-group-search-icon">${ICON_SEARCH}</span>
-            <input id="group-search-input" class="wx-mob-group-search-input" placeholder="${tHtml("搜索当前群聊消息内容或成员名称…")}" value="${escapeHtml(groupSearchQuery)}" />
+            <input id="group-search-input" type="search" enterkeyhint="search" class="wx-mob-group-search-input" placeholder="${tHtml("搜索当前群聊消息内容或成员名称…")}" value="${escapeHtml(groupSearchQuery)}" />
             ${groupQ ? `<span class="chat-search-count">${tHtml("匹配 {0} / {1}", visibleGroupMessages.length, activeGroup.messages.length)}</span>` : ""}
             <button id="group-search-clear-btn" class="wx-mob-group-search-close" type="button" aria-label="${tHtml("关闭")}">×</button>
           </div>
@@ -17997,7 +18124,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
       ${
         groupSearchOpen && !isMobile
           ? `<div class="chat-search-bar">
-              <input id="group-search-input" class="chat-search-input" placeholder="${tHtml("搜索当前群聊消息内容或成员名称…")}" value="${escapeHtml(groupSearchQuery)}" />
+              <input id="group-search-input" type="search" enterkeyhint="search" class="chat-search-input" placeholder="${tHtml("搜索当前群聊消息内容或成员名称…")}" value="${escapeHtml(groupSearchQuery)}" />
               ${groupQ ? `<span class="chat-search-count">${tHtml("匹配 {0} / {1}", visibleGroupMessages.length, activeGroup.messages.length)}</span>` : ""}
               <button id="group-search-clear-btn" class="mini-link-btn" type="button">${tHtml("关闭")}</button>
             </div>`
@@ -18681,6 +18808,94 @@ function bindModelDropdownOutsideOnce(): void {
     form.modelDropdownOpen = false;
     render();
   }, true);
+}
+
+/** Stack v0.5.71 tahap 4: member toggle binding, extracted from
+ * bindEvents so the partial member-search update can rebind only
+ * the freshly swapped picker rows (root = .group-member-picker)
+ * without double-binding surviving nodes. Full render passes
+ * document, exactly as before. */
+function bindGroupMemberToggleButtons(state: ManagerSnapshot, root: ParentNode): void {
+root.querySelectorAll<HTMLButtonElement>("[data-toggle-group-member]").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    if (modal.kind !== "group" || modal.saving) return;
+    const pid = btn.dataset.memberProvider;
+    const uuid = btn.dataset.memberUuid;
+    if (!pid || !uuid) return;
+    const idx = modal.selectedMembers.findIndex(
+      (m) => m.providerId === pid && m.uuid === uuid
+    );
+    let nowChecked = false;
+    if (idx >= 0) {
+      modal.selectedMembers.splice(idx, 1);
+      nowChecked = false;
+    } else {
+      if (modal.selectedMembers.length >= 30) {
+        modal.error = t("单个群聊最多支持 30 个成员");
+        rerenderPreservingScroll();
+        return;
+      }
+      modal.selectedMembers.push({ providerId: pid, uuid });
+      nowChecked = true;
+    }
+    modal.error = undefined;
+    btn.classList.toggle("selected", nowChecked);
+    const checkBoxEl = btn.querySelector<HTMLElement>(".group-check-box");
+    if (checkBoxEl) {
+      checkBoxEl.textContent = nowChecked ? "✓" : "";
+    }
+    const hintEl = document.querySelector<HTMLElement>("#modal-group-hint");
+    if (hintEl) {
+      const extCount = (state.externalAgents ?? []).length;
+      const eligibleCount =
+        state.accounts.filter((a) => isAccountGroupEligible(state, a)).length + extCount;
+      const ineligibleCount = state.accounts.length + extCount - eligibleCount;
+      hintEl.textContent = formatGroupPickerHint(
+        eligibleCount,
+        ineligibleCount,
+        modal.selectedMembers.length,
+        true
+      );
+    }
+    const confirmBtn = document.querySelector<HTMLButtonElement>("#modal-confirm-btn");
+    if (confirmBtn) {
+      confirmBtn.disabled = modal.selectedMembers.length === 0;
+    }
+    document.querySelector("#modal-error-box")?.remove();
+    // Stack v0.5.9 (F-1/F-2): a deselected member loses its roles.
+    if (idx >= 0) {
+      if (modal.leaderDraft && modal.leaderDraft.providerId === pid && modal.leaderDraft.uuid === uuid) {
+        modal.leaderDraft = null;
+      }
+      modal.summarizersDraft = (modal.summarizersDraft ?? []).filter(
+        (s) => !(s.providerId === pid && s.uuid === uuid)
+      );
+    }
+    refreshGroupRolesSection(state);
+    // Stack v0.5.15 (§13b): the side/main chat rows are conditional
+    // on the selection too — refresh them in place as well, or the
+    // option never appears after picking a Muse/Dot member.
+    refreshGroupSideChatRows(state);
+  });
+});
+}
+
+/** Stack v0.5.71 tahap 4: pool sub-node checkbox binding,
+ * extracted from bindEvents so the partial sub-filter update can
+ * rebind only the freshly swapped list rows. Full render passes
+ * document, exactly as before. */
+function bindPoolSubNodeCheckboxes(root: ParentNode): void {
+  root.querySelectorAll<HTMLInputElement>("[data-sub-node-id]").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      if (modal.kind !== "proxy-pool") return;
+      const nid = cb.dataset.subNodeId;
+      const node = modal.subNodes.find((n) => n.id === nid);
+      if (node) {
+        node.enabled = cb.checked;
+      }
+      render();
+    });
+  });
 }
 
 function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
@@ -23913,6 +24128,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         current: () => (modal.kind === "proxy-pool" ? modal.subFilterDraft : ""),
         render: () => render(),
         canRender: () => modal.kind === "proxy-pool",
+        // v0.5.71 tahap 4: partial — swap only .pool-sub-list,
+        // input untouched, live mid-composition.
+        renderResults: () => {
+          if (modal.kind !== "proxy-pool") return false;
+          const listEl = document.querySelector<HTMLElement>(".pool-sub-list");
+          if (!listEl) return false;
+          const busyPool = Boolean(modal.saving || modal.testing || modal.subFetching);
+          const scrollTop = listEl.scrollTop;
+          listEl.innerHTML = renderPoolSubListHtml(modal, busyPool);
+          listEl.scrollTop = scrollTop;
+          bindPoolSubNodeCheckboxes(listEl);
+          return true;
+        },
       }
     );
     document.querySelector("#pool-sub-fetch-btn")?.addEventListener("click", async () => {
@@ -23998,18 +24226,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.subNodes = [...modal.subNodes].sort((a, b) => rank(a) - rank(b));
       render();
     });
-    document.querySelectorAll<HTMLInputElement>("[data-sub-node-id]").forEach((cb) => {
-      cb.addEventListener("change", () => {
-        if (modal.kind !== "proxy-pool") return;
-        const nid = cb.dataset.subNodeId;
-        const node = modal.subNodes.find((n) => n.id === nid);
-        if (node) {
-          node.enabled = cb.checked;
-        }
-        render();
-      });
-    });
-
+    bindPoolSubNodeCheckboxes(document);
     document.querySelector<HTMLInputElement>("#pool-name-input")?.addEventListener("input", (e) => {
       if (modal.kind === "proxy-pool") {
         modal.nameDraft = (e.currentTarget as HTMLInputElement).value;
@@ -26379,68 +26596,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
-  document.querySelectorAll<HTMLButtonElement>("[data-toggle-group-member]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (modal.kind !== "group" || modal.saving) return;
-      const pid = btn.dataset.memberProvider;
-      const uuid = btn.dataset.memberUuid;
-      if (!pid || !uuid) return;
-      const idx = modal.selectedMembers.findIndex(
-        (m) => m.providerId === pid && m.uuid === uuid
-      );
-      let nowChecked = false;
-      if (idx >= 0) {
-        modal.selectedMembers.splice(idx, 1);
-        nowChecked = false;
-      } else {
-        if (modal.selectedMembers.length >= 30) {
-          modal.error = t("单个群聊最多支持 30 个成员");
-          rerenderPreservingScroll();
-          return;
-        }
-        modal.selectedMembers.push({ providerId: pid, uuid });
-        nowChecked = true;
-      }
-      modal.error = undefined;
-      btn.classList.toggle("selected", nowChecked);
-      const checkBoxEl = btn.querySelector<HTMLElement>(".group-check-box");
-      if (checkBoxEl) {
-        checkBoxEl.textContent = nowChecked ? "✓" : "";
-      }
-      const hintEl = document.querySelector<HTMLElement>("#modal-group-hint");
-      if (hintEl) {
-        const extCount = (state.externalAgents ?? []).length;
-        const eligibleCount =
-          state.accounts.filter((a) => isAccountGroupEligible(state, a)).length + extCount;
-        const ineligibleCount = state.accounts.length + extCount - eligibleCount;
-        hintEl.textContent = formatGroupPickerHint(
-          eligibleCount,
-          ineligibleCount,
-          modal.selectedMembers.length,
-          true
-        );
-      }
-      const confirmBtn = document.querySelector<HTMLButtonElement>("#modal-confirm-btn");
-      if (confirmBtn) {
-        confirmBtn.disabled = modal.selectedMembers.length === 0;
-      }
-      document.querySelector("#modal-error-box")?.remove();
-      // Stack v0.5.9 (F-1/F-2): a deselected member loses its roles.
-      if (idx >= 0) {
-        if (modal.leaderDraft && modal.leaderDraft.providerId === pid && modal.leaderDraft.uuid === uuid) {
-          modal.leaderDraft = null;
-        }
-        modal.summarizersDraft = (modal.summarizersDraft ?? []).filter(
-          (s) => !(s.providerId === pid && s.uuid === uuid)
-        );
-      }
-      refreshGroupRolesSection(state);
-      // Stack v0.5.15 (§13b): the side/main chat rows are conditional
-      // on the selection too — refresh them in place as well, or the
-      // option never appears after picking a Muse/Dot member.
-      refreshGroupSideChatRows(state);
-    });
-  });
+  bindGroupMemberToggleButtons(state, document);
   bindGroupRoleButtons(state);
 
   const commitKnowledgeSkillDraft = (
@@ -27203,7 +27359,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   /** Stack v0.5.5: live member filter inside the create/edit group
    * modal. v0.5.70: shared debounced + IME-guarded binding like every
-   * other search (was debounce-only, manual refocus). */
+   * other search (was debounce-only, manual refocus).
+   * v0.5.71 tahap 4: partial — swap only .group-member-picker (+
+   * hint), input untouched, live mid-composition. */
   bindDebouncedSearchInput(
     "modal-group-search-input",
     document.querySelector<HTMLInputElement>("#modal-group-search-input"),
@@ -27212,6 +27370,32 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         groupMemberSearchQuery = value;
       },
       current: () => groupMemberSearchQuery,
+      renderResults: () => {
+        if (modal.kind !== "group") return false;
+        const pickerEl = document.querySelector<HTMLElement>(".group-member-picker");
+        if (!pickerEl) return false;
+        const content = renderGroupMemberPickerContent(state, modal);
+        const scrollTop = pickerEl.scrollTop;
+        pickerEl.innerHTML =
+          content ||
+          `<div class="group-picker-empty">${tHtml("当前没有可用成员，可登录网页或点击右上角添加 API / CLI")}</div>`;
+        pickerEl.scrollTop = scrollTop;
+        bindGroupMemberToggleButtons(state, pickerEl);
+        const hintEl = document.querySelector<HTMLElement>("#modal-group-hint");
+        if (hintEl) {
+          const extCount = (state.externalAgents ?? []).length;
+          const eligibleCount =
+            state.accounts.filter((a) => isAccountGroupEligible(state, a)).length + extCount;
+          const ineligibleCount = state.accounts.length + extCount - eligibleCount;
+          hintEl.textContent = formatGroupPickerHint(
+            eligibleCount,
+            ineligibleCount,
+            modal.selectedMembers.length,
+            Boolean(content)
+          );
+        }
+        return true;
+      },
     }
   );
 

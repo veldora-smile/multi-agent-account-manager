@@ -6853,6 +6853,15 @@ body {
   flex-shrink: 0;
 }
 
+/* Stack v0.5.71 tahap 4: search inputs are type=search (search key
+   on the IME); hide the native clear button — surfaces that want
+   one render their own, the rest must not grow a second. */
+input[type="search"]::-webkit-search-cancel-button,
+input[type="search"]::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
 .mobile-search-input {
   flex: 1;
   min-width: 0;
