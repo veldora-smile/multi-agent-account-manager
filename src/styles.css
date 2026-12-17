@@ -13527,6 +13527,15 @@ body.wx-col-resizing * {
 .group-action-sheet-spotlight .group-bubble {
   animation: none;
 }
+/* Stack v0.5.70 (long-press bubble pendek): the clone's user column
+   must not shrink inside the spotlight box — a ~12-character user
+   bubble cloned narrower than the original and wrapped. Scoped to
+   the spotlight clones only; the live list keeps flex-shrink:1 so
+   long rows can still compress. */
+.group-action-sheet-spotlight .group-msg-user-col,
+.direct-action-sheet-spotlight .group-msg-user-col {
+  flex-shrink: 0;
+}
 /* Stack v0.5.38: WA-iPhone floating menu — replaces the bottom sheet
    (.group-action-sheet, deleted: it covered the bottom-most message).
    A compact menu floating next to the held row, positioned from the

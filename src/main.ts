@@ -1519,6 +1519,12 @@ function refreshDirectSpotlight(): void {
     ? candidate
     : clampSpotlightRectToViewport(candidate, window.innerWidth, window.innerHeight);
   if (!clamped) {
+    // Stack v0.5.70 (long-press bubble pendek): no clone — give the
+    // original row its visibility back, or the held bubble simply
+    // vanishes under the backdrop (the row was hidden above before
+    // validation). Worst case is now: no clone, bubble visible,
+    // menu beside the press point.
+    row.style.visibility = "";
     if (spotEl) spotEl.style.display = "none";
     directSpotlightRect = null;
     if (menuEl && menuEl.offsetWidth > 0 && menuEl.offsetHeight > 0) {
@@ -1543,7 +1549,26 @@ function refreshDirectSpotlight(): void {
     window.innerWidth,
     window.innerHeight
   );
-  if (!layout) return;
+  if (!layout) {
+    // Stack v0.5.70 (long-press bubble pendek): same restore as the
+    // !clamped branch — never leave the original row hidden with no
+    // clone to replace it; the menu falls back beside the point.
+    row.style.visibility = "";
+    if (spotEl) spotEl.style.display = "none";
+    directSpotlightRect = null;
+    if (menuEl && menuEl.offsetWidth > 0 && menuEl.offsetHeight > 0) {
+      const placed = computeHeldMenuFallbackPlacement(
+        menuEl.offsetWidth,
+        menuEl.offsetHeight,
+        window.innerWidth,
+        window.innerHeight,
+        directMenuFallbackPoint
+      );
+      menuEl.style.top = `${placed.top}px`;
+      menuEl.style.left = `${placed.left}px`;
+    }
+    return;
+  }
   directSpotlightRect = layout.spotRect;
   directMenuFinalPlacement = { top: layout.menuTop, left: layout.menuLeft };
   const geomKey = `${Math.round(layout.spotRect.left)},${Math.round(layout.spotRect.top)},${Math.round(layout.spotRect.width)}x${Math.round(layout.spotRect.height)}|menu ${Math.round(layout.menuTop)},${Math.round(layout.menuLeft)}`;
@@ -1615,7 +1640,13 @@ function isValidSpotlightRect(r: HeldSpotlightRect): boolean {
     Number.isFinite(r.top) &&
     Number.isFinite(r.width) &&
     Number.isFinite(r.height) &&
-    r.width >= 80 &&
+    // Stack v0.5.70 (long-press bubble pendek): a short user row
+    // ("tes" + gap + avatar, no name head) can legitimately be
+    // 40–79 px wide — accept it when it is also SHORT (<= 160 px).
+    // The detached-clone strip this floor guards against is narrow
+    // AND screen-tall, so it stays rejected; do not lower the flat
+    // floor to 40.
+    (r.width >= 80 || (r.width >= 40 && r.height <= 160)) &&
     r.height >= 20 &&
     r.left >= 0 &&
     r.top >= 0 &&
@@ -1639,9 +1670,10 @@ let heldSpotlightLoggedGeom: string | null = null;
  * a row clipped by the viewport keeps its VISIBLE part as the clone
  * instead of losing the clone entirely (SS1: the old code returned
  * null for any out-of-viewport rect, so the sheet rendered blur +
- * menu only). Null only when the visible part is a sliver (width
- * < 80 or height < 20) or the numbers are not finite. Pure, so the
- * Node geometry test reads it verbatim from this file. */
+ * menu only). Null only when the visible part is a sliver (height
+ * < 20, or narrow without being short — see the v0.5.70 floor in
+ * the body) or the numbers are not finite. Pure, so the Node
+ * geometry test reads it verbatim from this file. */
 function clampSpotlightRectToViewport(r: HeldSpotlightRect, vw: number, vh: number): HeldSpotlightRect | null {
   const left = Math.max(0, r.left);
   const top = Math.max(0, r.top);
@@ -1649,7 +1681,17 @@ function clampSpotlightRectToViewport(r: HeldSpotlightRect, vw: number, vh: numb
   const bottom = Math.min(vh, r.top + r.height);
   const width = right - left;
   const height = bottom - top;
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 80 || height < 20) return null;
+  // Stack v0.5.70 (long-press bubble pendek): same height-aware
+  // floor as isValidSpotlightRect, judged on the CLAMPED size — a
+  // narrow-but-short visible part is a real short row; a narrow
+  // tall strip is the detached clone and stays null.
+  if (
+    !Number.isFinite(width) ||
+    !Number.isFinite(height) ||
+    !(width >= 80 || (width >= 40 && height <= 160)) ||
+    height < 20
+  )
+    return null;
   return { left, top, width, height };
 }
 
@@ -1809,12 +1851,24 @@ function computeFinalSpotlightLayout(rowRect: HeldSpotlightRect, contentHeight: 
 }
 
 /** Stack v0.5.39 (B2): menu placement when there is NO row rect at
- * all — centered on the long-press point, or centered in the viewport
- * when there is no point. Clamped inside the viewport, never the CSS
- * fallback (top:8px; left:8px). Pure, Node-tested like the others. */
+ * all — near the long-press point, or centered in the viewport when
+ * there is no point. Clamped inside the viewport, never the CSS
+ * fallback (top:8px; left:8px). Pure, Node-tested like the others.
+ * Stack v0.5.70 (long-press bubble pendek): the menu no longer
+ * CENTERS on the press point — that put it exactly over the held
+ * bubble when the clone was rejected (user video 2026-12-17). It
+ * goes BELOW the point (point.y + 16); when that does not fit it
+ * goes above the point; the clamp is only the last resort. */
 function computeHeldMenuFallbackPlacement(mw: number, mh: number, vw: number, vh: number, point: { x: number; y: number } | null): HeldMenuPlacement {
   const gap = 8;
-  const top = point ? point.y - mh / 2 : (vh - mh) / 2;
+  let top: number;
+  if (!point) {
+    top = (vh - mh) / 2;
+  } else if (point.y + 16 + mh <= vh - gap) {
+    top = point.y + 16;
+  } else {
+    top = point.y - 16 - mh;
+  }
   const left = point ? point.x - mw / 2 : (vw - mw) / 2;
   return {
     top: Math.max(gap, Math.min(top, vh - mh - gap)),
@@ -1967,8 +2021,12 @@ function refreshHeldSpotlight(): void {
     ? candidate
     : clampSpotlightRectToViewport(candidate, window.innerWidth, window.innerHeight);
   if (!clamped) {
-    // No usable visible part — hide only the clone; the menu goes to
-    // the press point (B2), never the 8,8 fallback.
+    // No usable visible part — hide only the clone; the menu goes
+    // beside the press point (B2), never the 8,8 fallback.
+    // Stack v0.5.70 (long-press bubble pendek): the original row was
+    // hidden above BEFORE validation — restore it here, or a
+    // rejected short bubble disappears entirely with no clone.
+    row.style.visibility = "";
     if (spotEl) spotEl.style.display = "none";
     heldSpotlightRect = null;
     positionHeldMenu();
@@ -1988,6 +2046,12 @@ function refreshHeldSpotlight(): void {
   const contentHeight = spotEl ? spotEl.scrollHeight : clamped.height;
   const layout = computeFinalSpotlightLayout(clamped, contentHeight, menuSize, window.innerWidth, window.innerHeight);
   if (!layout) {
+    // Stack v0.5.70 (long-press bubble pendek): same restore as the
+    // !clamped branch — never leave the original row hidden with no
+    // clone to replace it.
+    row.style.visibility = "";
+    if (spotEl) spotEl.style.display = "none";
+    heldSpotlightRect = null;
     positionHeldMenu();
     logHeldSpotlightGeom("refresh-no-layout");
     return;
@@ -19841,6 +19905,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             heldSpotlightRect = openLayout.spotRect;
             heldMenuFinalPlacement = { top: openLayout.menuTop, left: openLayout.menuLeft };
           }
+        }
+        // Stack v0.5.70 (long-press bubble pendek): a live row whose
+        // rect was rejected (or whose layout failed) still needs a
+        // precomputed menu placement beside the press point for the
+        // opening render — the direct twin already does this; group
+        // only did it for the no-live-row branch below.
+        if (!heldSpotlightRect && groupActionSheet) {
+          const estMenu = estimateHeldMenuSize(heldMenuItemCount(groupActionSheet));
+          heldMenuFinalPlacement = computeHeldMenuFallbackPlacement(
+            estMenu.width,
+            estMenu.height,
+            window.innerWidth,
+            window.innerHeight,
+            heldMenuFallbackPoint
+          );
         }
       } else {
         heldSpotlightRect = null;
