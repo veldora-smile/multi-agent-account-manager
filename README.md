@@ -6,7 +6,7 @@
 
 **Multi-agent group chat for your AI accounts — Parallel · Review · Relay · Discussion**
 
-[![Version](https://img.shields.io/badge/version-v0.5.69-5e7a63)](https://github.com/veldora-smile/multi-agent-account-manager/releases)
+[![Version](https://img.shields.io/badge/version-v0.5.70-5e7a63)](https://github.com/veldora-smile/multi-agent-account-manager/releases)
 [![Platform](https://img.shields.io/badge/platform-Android%20arm64-5e7a63)](#download)
 [![Languages](https://img.shields.io/badge/languages-EN%20·%20ID%20·%20中文-5e7a63)](#features)
 [![Community](https://img.shields.io/badge/Telegram-%40A__FROOGIES-5e7a63)](https://t.me/A_FROOGIES)
@@ -29,7 +29,7 @@ conversation, and every group can live in a **Side chat** or the **Main chat**
 Get the latest APK from
 [**GitHub Releases**](https://github.com/veldora-smile/multi-agent-account-manager/releases).
 
-> Current version: **v0.5.69** (Android, arm64) · optimized build, smaller size.
+> Current version: **v0.5.70** (Android, arm64) · optimized build, smaller size.
 > Every release APK is scanned on VirusTotal — the result link is shared with
 > each release announcement in the [Telegram community](https://t.me/A_FROOGIES).
 
