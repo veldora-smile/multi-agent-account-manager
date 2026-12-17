@@ -5,6 +5,8 @@ import android.content.ActivityNotFoundException
 import android.content.ClipData
 import android.content.ClipDescription
 import android.content.ClipboardManager
+import android.content.Context
+import android.content.res.Configuration
 import android.content.ContentValues
 import android.content.Intent
 import android.net.Uri
@@ -18,6 +20,7 @@ import android.webkit.WebView
 import androidx.browser.customtabs.CustomTabsClient
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.content.FileProvider
+import androidx.core.view.WindowCompat
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewFeature
 import app.tauri.annotation.Command
@@ -57,6 +60,53 @@ internal object AccountSessionLanguage {
         // Android/Java report Indonesian as "in" on some devices, "id" on others.
         return if (lang == "id" || lang == "in") indonesian else english
     }
+}
+
+// Stack v0.5.73 tahap 4: effective app theme for the native shells.
+// The frontend owns the theme choice; setAppTheme mirrors the
+// resolved dark/light here and persists it, so MainActivity (cold
+// start, before JS) and AccountWebActivity paint status/navigation
+// bar icons that match the app instead of a forced light appearance.
+// MainActivity reads the same SharedPreferences keys directly (it
+// lives in the app module, this object in the plugin module) —
+// keep PREFS_NAME / KEY_EFFECTIVE_DARK in sync with it.
+internal object AccountSessionTheme {
+    const val PREFS_NAME = "stack_theme"
+    const val KEY_EFFECTIVE_DARK = "effective_dark"
+
+    @Volatile
+    var effectiveDark: Boolean? = null
+
+    fun store(context: Context, dark: Boolean) {
+        effectiveDark = dark
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_EFFECTIVE_DARK, dark)
+            .apply()
+    }
+
+    /** Stored choice, or the system night mode before the first sync. */
+    fun resolveDark(context: Context): Boolean {
+        effectiveDark?.let { return it }
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        if (prefs.contains(KEY_EFFECTIVE_DARK)) {
+            return prefs.getBoolean(KEY_EFFECTIVE_DARK, false)
+        }
+        val night = context.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        return night == Configuration.UI_MODE_NIGHT_YES
+    }
+
+    fun applyTo(activity: Activity, dark: Boolean) {
+        WindowCompat.getInsetsController(activity.window, activity.window.decorView).apply {
+            isAppearanceLightStatusBars = !dark
+            isAppearanceLightNavigationBars = !dark
+        }
+    }
+}
+
+@InvokeArg
+class AppThemeArgs {
+    var effectiveDark: Boolean = false
 }
 
 @InvokeArg
@@ -237,6 +287,19 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         val args = invoke.parseArgs(UiLanguageArgs::class.java)
         AccountSessionLanguage.english = args.english
         args.language?.takeIf { it.isNotBlank() }?.let { AccountSessionLanguage.language = it }
+        invoke.resolve(JSObject())
+    }
+
+    // Stack v0.5.73 tahap 4: mirror the resolved app theme natively
+    // (status/navigation bar icon appearance on the main activity,
+    // persisted for AccountWebActivity and cold starts).
+    @Command
+    fun setAppTheme(invoke: Invoke) {
+        val args = invoke.parseArgs(AppThemeArgs::class.java)
+        AccountSessionTheme.store(activity, args.effectiveDark)
+        activity.runOnUiThread {
+            AccountSessionTheme.applyTo(activity, args.effectiveDark)
+        }
         invoke.resolve(JSObject())
     }
 

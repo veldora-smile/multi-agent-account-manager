@@ -19852,7 +19852,17 @@ impl SessionManager {
       }
     }
     #[cfg(not(desktop))]
-    let _ = (app, mode);
+    let _ = mode;
+    // Stack v0.5.73 tahap 4: on Android the native shells follow the
+    // resolved theme (bar icons). The lock is dropped first — the
+    // plugin call must not hold the store lock across an await.
+    #[cfg(target_os = "android")]
+    {
+      drop(locked);
+      let _ = crate::platform::mobile::set_app_theme(app, effective_dark).await;
+    }
+    #[cfg(not(any(desktop, target_os = "android")))]
+    let _ = app;
     Ok(())
   }
 

@@ -52,7 +52,6 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.Lifecycle
 import androidx.webkit.ProxyConfig
@@ -1080,10 +1079,12 @@ class AccountWebActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         AccountSessionCoordinator.attachActivity(this)
         buildNativeHierarchy()
-        WindowCompat.getInsetsController(window, window.decorView).apply {
-            isAppearanceLightStatusBars = true
-            isAppearanceLightNavigationBars = true
-        }
+        // Stack v0.5.73 tahap 4: bar icons follow the app theme
+        // (mirrored by setAppTheme), not a forced light appearance —
+        // in dark mode the old `= true` painted dark icons on the
+        // dark shell. Before the first sync this falls back to the
+        // system night mode.
+        AccountSessionTheme.applyTo(this, AccountSessionTheme.resolveDark(this))
 
         onBackPressedDispatcher.addCallback(
             this,

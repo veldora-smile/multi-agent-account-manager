@@ -5,6 +5,28 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
     <link rel="icon" type="image/svg+xml" href="/logos/app-logo.svg" />
     <title>Stack</title>
+    <script>
+      // Stack v0.5.73 tahap 4 (anti kilatan): resolve the theme
+      // before first paint. Without this the page painted light
+      // (default tokens, white background) and flipped dark once
+      // main.ts ran applyTheme(). Mirrors loadSavedThemeMode() +
+      // effectiveTheme() in main.ts; keep the storage key in sync.
+      (function () {
+        var mode = "system";
+        try {
+          var raw = localStorage.getItem("maam_theme_mode");
+          if (raw === "light" || raw === "dark" || raw === "system") mode = raw;
+        } catch (e) {}
+        var dark =
+          mode === "dark" ||
+          (mode === "system" &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches);
+        var root = document.documentElement;
+        root.dataset.theme = dark ? "dark" : "light";
+        root.style.colorScheme = dark ? "dark" : "light";
+        root.style.background = dark ? "#12170f" : "#eef2ea";
+      })();
+    </script>
   </head>
   <body>
     <div id="app"></div>

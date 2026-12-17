@@ -1,4 +1,5 @@
 :root {
+  color-scheme: light;
   --rail-bg: #f6f6f4;
   --rail-hover: #ececea;
   --rail-active: #e6ebe4;
@@ -12,13 +13,13 @@
   --border-strong: #d6d6d2;
   --text-main: #111827;
   --text-sub: #6b7280;
-  --text-muted: #9ca3af;
+  --text-muted: #6b7280; /* v0.5.73 tahap 4: 2,54:1 -> 4,83:1 on white */
   --primary: #5e7a63;
   --primary-hover: #4c6852;
   --primary-soft: rgba(94, 122, 99, 0.12);
-  --online: #10b981;
-  --danger: #ef4444;
-  --danger-hover: #dc2626;
+  --online: #047857; /* 2,54:1 -> 5,48:1 on white */
+  --danger: #dc2626; /* 3,76:1 -> 4,83:1 on white */
+  --danger-hover: #b91c1c;
   --danger-soft: #fef2f2;
   --warn-bg: #fffbeb;
   --warn-border: #fde68a;
@@ -3011,23 +3012,26 @@ body {
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --rail-bg: #111622;
-  --rail-hover: #1b2234;
+  /* Stack v0.5.73 tahap 4: one dark identity — the mobile green
+     palette is the reference; desktop navy (#151b28 family) is
+     gone. Muted #64748b was 3,62:1 on the old panel. */
+  --rail-bg: #10150e;
+  --rail-hover: #1c241c;
   --rail-active: #223028;
-  --list-bg: #151b28;
-  --bg-panel: #1a2233;
-  --stage-bg: #0f141f;
-  --card-hover: #1b2334;
+  --list-bg: #12170f;
+  --bg-panel: #1c241c;
+  --stage-bg: #0f140d;
+  --card-hover: #232d23;
   --card-active: #223028;
   --card-active-border: #3d5244;
-  --border: #252f44;
-  --border-strong: #33415c;
-  --text-main: #f1f5f9;
-  --text-sub: #94a3b8;
-  --text-muted: #64748b;
-  --primary: #8fb398;
+  --border: #28332a;
+  --border-strong: #3d4f3f;
+  --text-main: #e9f0e9;
+  --text-sub: #a9b8aa;
+  --text-muted: #8a9c8c;
+  --primary: #8fae94;
   --primary-hover: #7ba183;
-  --primary-soft: rgba(143, 179, 152, 0.22);
+  --primary-soft: rgba(143, 174, 148, 0.22);
   --online: #10b981;
   --danger: #f87171;
   --danger-hover: #ef4444;
@@ -3039,7 +3043,7 @@ body {
 
 :root[data-theme="dark"] .rail-logo-box,
 :root[data-theme="dark"] .stage-logo-tile {
-  background: #1f293d;
+  background: #232d23;
   border-color: var(--border-strong);
 }
 
@@ -3053,7 +3057,7 @@ body {
 :root[data-theme="dark"] .status-pill,
 :root[data-theme="dark"] .empty-icon-circle,
 :root[data-theme="dark"] .shortcut-status-pill {
-  background: #232d42;
+  background: #2a362a;
   color: var(--text-sub);
 }
 
@@ -3062,23 +3066,23 @@ body {
 :root[data-theme="dark"] .icon-btn:not(.primary),
 :root[data-theme="dark"] .mini-btn,
 :root[data-theme="dark"] .btn:not(.primary):not(.danger):not(.danger-outline) {
-  background: #1c2436;
+  background: #232d23;
   border-color: var(--border-strong);
   color: var(--text-main);
 }
 
 :root[data-theme="dark"] .btn:not(.primary):not(.danger):not(.danger-outline):hover,
 :root[data-theme="dark"] .ghost-icon-btn:hover {
-  background: #252f46;
+  background: #2a362a;
 }
 
 :root[data-theme="dark"] .account-row {
-  background: #1a2130;
+  background: #1c241c;
   border-color: var(--border);
 }
 
 :root[data-theme="dark"] .account-row:hover {
-  background: #20293b;
+  background: #232d23;
   border-color: var(--border-strong);
 }
 
@@ -3118,12 +3122,12 @@ body {
 }
 
 :root[data-theme="dark"] .account-row.logged-out {
-  background: #131926;
-  border-color: #33415c;
+  background: #12170f;
+  border-color: #3d4f3f;
 }
 
 :root[data-theme="dark"] .account-row.logged-out:hover {
-  background: #1b2335;
+  background: #1c241c;
 }
 
 :root[data-theme="dark"] .account-row.logged-out.active {
@@ -3520,16 +3524,16 @@ body {
 }
 
 :root[data-theme="dark"] .avatar.pending-identity {
-  background: #232d42;
-  color: #94a3b8;
+  background: #2a362a;
+  color: #a9b8aa;
 }
 
 :root[data-theme="dark"] .status-dot {
-  border-color: #1a2130;
+  border-color: #1c241c;
 }
 
 :root[data-theme="dark"] .shortcut-pill {
-  background: #232d42;
+  background: #2a362a;
   border-color: var(--border-strong);
   color: var(--text-sub);
 }
@@ -3603,7 +3607,7 @@ body {
 }
 
 :root[data-theme="dark"] .quota-plan-label {
-  color: #cbd5e1;
+  color: #c3d2c2;
 }
 
 :root[data-theme="dark"] .quota-sub-text {
@@ -3626,28 +3630,28 @@ body {
 }
 
 :root[data-theme="dark"] .inline-modal {
-  background: rgba(15, 20, 31, 0.84);
+  background: rgba(10, 14, 10, 0.84);
 }
 
 :root[data-theme="dark"] .modal-card {
-  background: #182030;
+  background: #1c241c;
   border-color: var(--border-strong);
   box-shadow: 0 14px 34px rgba(0, 0, 0, 0.45);
 }
 
 :root[data-theme="dark"] .modal-input,
 :root[data-theme="dark"] .update-notes {
-  background: #101624;
+  background: #12170f;
   border-color: var(--border-strong);
   color: var(--text-main);
 }
 
 :root[data-theme="dark"] .modal-input:focus {
-  background: #0d121d;
+  background: #0f140d;
 }
 
 :root[data-theme="dark"] .update-version-pill {
-  background: #232d42;
+  background: #2a362a;
   color: var(--text-main);
 }
 
@@ -5087,8 +5091,8 @@ body {
 
 :root[data-theme="dark"] .group-count-pill,
 :root[data-theme="dark"] .group-provider-tag {
-  background: rgba(148, 163, 184, 0.16);
-  color: #cbd5e1;
+  background: rgba(169, 184, 170, 0.16);
+  color: #c3d2c2;
 }
 
 :root[data-theme="dark"] .group-member-chip.warn {
@@ -5493,8 +5497,8 @@ body {
 }
 
 :root[data-theme="dark"] .group-status-pill.queued {
-  background: rgba(148, 163, 184, 0.18);
-  color: #cbd5e1;
+  background: rgba(169, 184, 170, 0.18);
+  color: #c3d2c2;
 }
 
 :root[data-theme="dark"] .modal-textarea {
@@ -5810,9 +5814,9 @@ body {
 :root[data-theme="dark"] .workflow-mode-btn,
 :root[data-theme="dark"] .workflow-hop-btn,
 :root[data-theme="dark"] .adapter-chip {
-  background: rgba(15, 23, 42, 0.72);
-  border-color: rgba(148, 163, 184, 0.22);
-  color: #cbd5e1;
+  background: rgba(18, 23, 15, 0.72);
+  border-color: rgba(169, 184, 170, 0.22);
+  color: #c3d2c2;
 }
 
 :root[data-theme="dark"] .workflow-mode-btn.active,
@@ -7305,7 +7309,7 @@ input[type="search"]::-webkit-search-decoration {
 
 :root[data-theme="dark"] .qq-head-add-btn,
 :root[data-theme="dark"] .qq-head-manage-btn {
-  background: #1e293b;
+  background: #232d23;
 }
 
 .desktop-shell.wx-desktop {
@@ -7323,16 +7327,17 @@ input[type="search"]::-webkit-search-decoration {
   --wx-drawer-bg: #f7f7f7;
   --wx-composer-bg: #f5f5f5;
   --wx-card-bg: #ffffff;
-  --wx-input-bg: #eaeaea;
+  --wx-input-bg: #eeeeee;
   --wx-border: #e5e5e5;
   --wx-bubble-user: #95ec69;
   --wx-bubble-user-text: #111111;
   --wx-bubble-ai: #ffffff;
   --wx-accent: #07c160;
   --wx-accent-hover: #06ad56;
+  --wx-accent-text: #062b16;
   --wx-text: #111111;
   --wx-text-sub: #6b6b6b;
-  --wx-text-muted: #999999;
+  --wx-text-muted: #6b6b6b;
 
   display: flex;
   width: 100vw;
@@ -7343,30 +7348,33 @@ input[type="search"]::-webkit-search-decoration {
 }
 
 :root[data-theme="dark"] .desktop-shell.wx-desktop {
-  --wx-rail-bg: #1c1c1c;
-  --wx-rail-icon: #8f8f8f;
+  /* Stack v0.5.73 tahap 4: same green dark as mobile (was neutral
+     gray here, navy in the generic tokens). Muted was 3,91:1. */
+  --wx-rail-bg: #10150e;
+  --wx-rail-icon: #8a9c8c;
   --wx-rail-hover: rgba(255, 255, 255, 0.07);
   --wx-rail-hover-text: #ffffff;
   --wx-rail-active: #07c160;
   --wx-rail-divider: rgba(255, 255, 255, 0.08);
-  --wx-list-bg: #1e1e1e;
-  --wx-list-hover: #282828;
-  --wx-list-active: #313131;
-  --wx-stage-bg: #111111;
-  --wx-header-bg: #191919;
-  --wx-drawer-bg: #191919;
-  --wx-composer-bg: #161616;
-  --wx-card-bg: #242424;
-  --wx-input-bg: #2a2a2a;
-  --wx-border: #2b2b2b;
+  --wx-list-bg: #12170f;
+  --wx-list-hover: #232d23;
+  --wx-list-active: #2a362a;
+  --wx-stage-bg: #0f140d;
+  --wx-header-bg: #161d15;
+  --wx-drawer-bg: #161d15;
+  --wx-composer-bg: #12170f;
+  --wx-card-bg: #1c241c;
+  --wx-input-bg: #232d23;
+  --wx-border: #28332a;
   --wx-bubble-user: #2b6e3f;
   --wx-bubble-user-text: #f3f4f6;
-  --wx-bubble-ai: #262626;
+  --wx-bubble-ai: #232d23;
   --wx-accent: #07c160;
   --wx-accent-hover: #09d169;
-  --wx-text: #e8e8e8;
-  --wx-text-sub: #9ca3af;
-  --wx-text-muted: #6b7280;
+  --wx-accent-text: #062b16;
+  --wx-text: #e9f0e9;
+  --wx-text-sub: #a9b8aa;
+  --wx-text-muted: #8a9c8c;
 }
 
 .wx-rail {
@@ -10104,7 +10112,7 @@ input[type="search"]::-webkit-search-decoration {
 .wx-desktop .group-send-btn {
   background: var(--wx-accent);
   border-color: var(--wx-accent);
-  color: #ffffff;
+  color: var(--wx-accent-text, #062b16);
 }
 
 .wx-desktop .group-send-btn:hover:not(:disabled) {
@@ -10242,10 +10250,10 @@ input[type="search"]::-webkit-search-decoration {
   --wx-mob-hover: #eef2ea;
   --wx-mob-active: #e2eadf;
   --wx-mob-divider: rgba(28, 43, 30, 0.08);
-  --wx-mob-search-bg: #e2e8de;
+  --wx-mob-search-bg: #e8eee4;
   --wx-mob-text: #1d2b1f;
   --wx-mob-sub: #5d6f5f;
-  --wx-mob-muted: #93a094;
+  --wx-mob-muted: #5f7161; /* v0.5.73 tahap 4: 2,41:1 -> 4,61:1 on bg */
   --wx-mob-accent: #5e7a63;
   --wx-mob-accent-deep: #47604b;
   --wx-mob-accent-soft: #e6eee3;
@@ -10291,7 +10299,7 @@ input[type="search"]::-webkit-search-decoration {
   --wx-mob-search-bg: #232d23;
   --wx-mob-text: #e9f0e9;
   --wx-mob-sub: #a9b8aa;
-  --wx-mob-muted: #6f7f71;
+  --wx-mob-muted: #82967f; /* 4,29:1 -> 5,73:1 on bg, 5,02:1 on surface */
   --wx-mob-accent: #8fae94;
   --wx-mob-accent-deep: #7ba183;
   --wx-mob-accent-soft: rgba(143, 174, 148, 0.16);
@@ -13187,7 +13195,7 @@ body.wx-col-resizing * {
   border-radius: 0 0 16px 16px;
 }
 :root[data-theme="dark"] .proxy-pool-modal .modal-footer {
-  background: #182030;
+  background: #1c241c;
 }
 .wx-mobile .proxy-pool-modal .modal-footer {
   border-radius: 0 0 26px 26px;
@@ -14969,7 +14977,10 @@ button.direct-msg-quote {
   flex-direction: column;
   align-items: center;
   justify-content: center;
-  background: #2b2b2b;
+  /* Stack v0.5.73 tahap 4: splash follows the app theme (the
+     index.html inline script sets data-theme before first paint,
+     so these tokens are already correct on cold start). */
+  background: var(--stage-bg);
   opacity: 1;
   transition: opacity 200ms var(--ease-out);
 }
@@ -14985,14 +14996,14 @@ button.direct-msg-quote {
   animation: launch-splash-wave-in 1.15s ease both;
 }
 .launch-splash-name {
-  color: #dfe6dd;
+  color: var(--text-main);
   font-size: 24px;
   font-weight: 700;
   margin-top: 14px;
   animation: launch-splash-fade-up 0.6s 0.45s ease both;
 }
 .launch-splash-tagline {
-  color: #9fb3a4;
+  color: var(--text-sub);
   font-size: 12px;
   letter-spacing: 0.6px;
   margin-top: 4px;
@@ -15731,7 +15742,7 @@ button.direct-msg-quote {
 /* ===== Stack v0.5.69: API/CLI shell colors truly match chat bg =====
    Root cause v0.5.68: .mobile-shell .inline-modal.direct-fullscreen-
    overlay .cue-direct-modal (stage-bg navy) and :root[data-theme=dark]
-   .ghost-icon-btn (#1c2436) out-specified the pill rules, so the API
+   .ghost-icon-btn (#232d23) out-specified the pill rules, so the API
    shell stayed navy and the back button stayed navy. Scoped to the
    direct fullscreen overlay only; group/Muse direct untouched.
    Like the group chat: the chosen chat background fills the whole

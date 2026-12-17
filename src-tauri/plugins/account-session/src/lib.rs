@@ -192,6 +192,24 @@ pub async fn set_ui_language(app: &AppHandle, english: bool, language: &str) -> 
     .map_err(|err| err.to_string())
 }
 
+/// Stack v0.5.73 tahap 4: mirror the resolved app theme to the
+/// Android shells (status/navigation bar icon appearance). Android
+/// only — iOS has no equivalent shell here, and calling an
+/// unimplemented plugin command there would just error.
+#[cfg(target_os = "android")]
+pub async fn set_app_theme(app: &AppHandle, effective_dark: bool) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>(
+      "setAppTheme",
+      serde_json::json!({ "effectiveDark": effective_dark }),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|err| err.to_string())
+}
+
 #[cfg(mobile)]
 pub async fn check_capabilities(app: &AppHandle) -> Result<MobileCapabilitiesResponse, String> {
   let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
