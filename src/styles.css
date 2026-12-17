@@ -166,17 +166,6 @@ body {
   }
 }
 
-@keyframes maam-modal-card-out {
-  from {
-    opacity: 1;
-    transform: scale(1) translateY(0);
-  }
-  to {
-    opacity: 0;
-    transform: scale(0.98) translateY(4px);
-  }
-}
-
 @keyframes maam-drawer-out {
   from {
     opacity: 1;
@@ -2410,8 +2399,23 @@ body {
   *::after {
     animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
+    /* Tahap 6: a surviving delay (splash name 0.45s, phase stamps)
+       would keep elements invisible / offset after the collapsed
+       duration already finished. */
+    animation-delay: 0ms !important;
     transition-duration: 0.01ms !important;
+    transition-delay: 0ms !important;
     scroll-behavior: auto !important;
+  }
+  /* Tahap 6: spinners keep turning, slowly — a frozen spinner
+     reads as a hung app, which is worse than gentle motion. */
+  .avatar-spinner,
+  .stage-orbit-ring,
+  .ptr-spinner,
+  .ghost-icon-btn.spinning svg,
+  .action-icon-btn.spinning svg {
+    animation-duration: 2.4s !important;
+    animation-iteration-count: infinite !important;
   }
 }
 
@@ -13544,7 +13548,11 @@ body.wx-col-resizing * {
   position: fixed;
   inset: 0;
   z-index: 70;
-  background: rgba(15, 23, 42, 0.60);
+  /* Tahap 6: the dark scrim moved to ::before below so only it
+     fades; the backdrop blur itself is instant. Fading the whole
+     overlay animated opacity over a 16px backdrop-filter — the
+     most expensive paint on the phone — and pulsed the blur. */
+  background: transparent;
   /* Stack v0.5.36 (R21): same backdrop blur as the Chat mode popup —
      the chat behind blurs/dims on long-press, while the held message
      (the spotlight clone, a child of this overlay) stays sharp.
@@ -13554,21 +13562,31 @@ body.wx-col-resizing * {
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
 }
-/* Stack v0.5.38: the overlay fades in only on the opening render
+.group-action-sheet-overlay::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.60);
+}
+/* Stack v0.5.38: the scrim fades in only on the opening render
    (the .animate-in class comes from renderGroupActionSheet) — render()
    rebuilds #app wholesale, so an unconditional animation would replay
-   on every later render and the backdrop would pulse. */
-.group-action-sheet-overlay.animate-in,
-.chat-row-menu-overlay.animate-in {
+   on every later render and the backdrop would pulse. Tahap 6: the
+   phase delay arrives via --scrim-anim-delay (pseudo-elements
+   cannot take the inline animation-delay stamp). */
+.group-action-sheet-overlay.animate-in::before,
+.chat-row-menu-overlay.animate-in::before {
   animation: maam-fade-in var(--motion-base) var(--ease-out);
+  animation-delay: var(--scrim-anim-delay, 0ms);
 }
 /* Stack v0.5.38: exit animation — the overlay fades out and the menu
    + spotlight scale/fade out with it. Applied by
    dismissGroupActionSheetAnimated; the sheet is removed 120 ms later.
    The overlay keeps intercepting taps while closing, so a second tap
    just re-arms the same (harmless) dismiss. */
-.group-action-sheet-overlay.group-action-sheet-closing {
+.group-action-sheet-overlay.group-action-sheet-closing::before {
   animation: held-overlay-out var(--motion-fast) var(--ease-in) forwards;
+  animation-delay: var(--scrim-anim-delay, 0ms);
 }
 .group-action-sheet-overlay.group-action-sheet-closing .group-action-sheet-spotlight,
 .group-action-menu.group-action-sheet-closing {
@@ -13722,16 +13740,6 @@ body.wx-col-resizing * {
   outline: 2px solid var(--wx-accent, #7a9b76);
   outline-offset: 2px;
 }
-@keyframes held-spotlight-in {
-  from {
-    opacity: 0;
-    transform: scale(0.96);
-  }
-  to {
-    opacity: 1;
-    transform: scale(1);
-  }
-}
 @keyframes held-menu-in {
   from {
     opacity: 0;
@@ -13811,15 +13819,25 @@ body.wx-col-resizing * {
   position: fixed;
   inset: 0;
   z-index: 82;
-  background: rgba(15, 23, 42, 0.60);
+  /* Tahap 6: same split as the group overlay — blur instant,
+     scrim on ::before fades. */
+  background: transparent;
   backdrop-filter: blur(16px);
   -webkit-backdrop-filter: blur(16px);
 }
-.direct-action-sheet-overlay.animate-in {
-  animation: maam-fade-in var(--motion-base) var(--ease-out);
+.direct-action-sheet-overlay::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: rgba(15, 23, 42, 0.60);
 }
-.direct-action-sheet-overlay.direct-action-sheet-closing {
+.direct-action-sheet-overlay.animate-in::before {
+  animation: maam-fade-in var(--motion-base) var(--ease-out);
+  animation-delay: var(--scrim-anim-delay, 0ms);
+}
+.direct-action-sheet-overlay.direct-action-sheet-closing::before {
   animation: held-overlay-out var(--motion-fast) var(--ease-in) forwards;
+  animation-delay: var(--scrim-anim-delay, 0ms);
 }
 .direct-action-sheet-overlay.direct-action-sheet-closing .direct-action-sheet-spotlight,
 .direct-action-menu.direct-action-sheet-closing {
@@ -14993,21 +15011,21 @@ button.direct-msg-quote {
   height: 200px;
   object-fit: contain;
   transform-origin: 50% 85%;
-  animation: launch-splash-wave-in 1.15s ease both;
+  animation: launch-splash-wave-in 0.95s ease both;
 }
 .launch-splash-name {
   color: var(--text-main);
   font-size: 24px;
   font-weight: 700;
   margin-top: 14px;
-  animation: launch-splash-fade-up 0.6s 0.45s ease both;
+  animation: launch-splash-fade-up 0.5s 0.35s ease both;
 }
 .launch-splash-tagline {
   color: var(--text-sub);
   font-size: 12px;
   letter-spacing: 0.6px;
   margin-top: 4px;
-  animation: launch-splash-fade-up 0.6s 0.6s ease both;
+  animation: launch-splash-fade-up 0.5s 0.45s ease both;
 }
 @keyframes launch-splash-wave-in {
   0% { opacity: 0; transform: rotate(-14deg) scale(0.7); }
@@ -15067,7 +15085,7 @@ button.direct-msg-quote {
 }
 @media (prefers-reduced-motion: reduce) {
   .wx-mobile .wx-select-bar.animate-in,
-  .wx-mobile .wx-select-check.on,
+  .wx-mobile .wx-select-check.on.pop,
   .wx-mobile .wx-archived-header .wx-archived-chev {
     animation: none;
     transition: none;
@@ -15349,6 +15367,10 @@ button.direct-msg-quote {
 .wx-select-check.on {
   background: var(--wx-mob-accent, var(--primary));
   border-color: var(--wx-mob-accent, var(--primary));
+}
+/* Tahap 6: pop only the just-checked row (main.ts adds .pop inside
+   its phase window); .on alone replayed on every wholesale render. */
+.wx-select-check.on.pop {
   animation: maam-check-pop var(--motion-base) var(--ease-spring);
 }
 .wx-chat-row.is-selecting {

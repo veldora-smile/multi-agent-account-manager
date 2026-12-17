@@ -2093,7 +2093,7 @@ let heldSpotlightHtml: string | null = null;
  * message, a streaming tick) and the menu would keep sliding in.
  * openSheet sets this before its rebuild; render() clears it after
  * refreshHeldSpotlight(). */
-let heldMenuAnimateIn = false;
+let heldMenuAnimStartedAt = 0;
 /** Stack v0.5.41 (L1b): final menu placement computed BEFORE the opening
  * render (see computeFinalSpotlightLayout) — renderGroupActionSheet
  * inlines it, so the menu never flashes at the CSS fallback top:8px;
@@ -2159,7 +2159,7 @@ let directActionSheet: {
 } | null = null;
 let directSpotlightRect: HeldSpotlightRect | null = null;
 let directSpotlightHtml: string | null = null;
-let directMenuAnimateIn = false;
+let directMenuAnimStartedAt = 0;
 let directMenuFinalPlacement: HeldMenuPlacement | null = null;
 let directSpotlightAppliedGeom: string | null = null;
 let directMenuFallbackPoint: { x: number; y: number } | null = null;
@@ -2273,7 +2273,7 @@ function closeDirectActionSheet(): void {
   directActionSheet = null;
   directSpotlightRect = null;
   directSpotlightHtml = null;
-  directMenuAnimateIn = false;
+  directMenuAnimStartedAt = 0;
   directMenuFallbackPoint = null;
   directMenuFinalPlacement = null;
   directSpotlightAppliedGeom = null;
@@ -2399,7 +2399,7 @@ function closeGroupActionSheet(): void {
   groupActionSheet = null;
   heldSpotlightRect = null;
   heldSpotlightHtml = null;
-  heldMenuAnimateIn = false;
+  heldMenuAnimStartedAt = 0;
   heldMenuFallbackPoint = null;
   heldSpotlightLoggedGeom = null;
   heldMenuFinalPlacement = null;
@@ -3476,6 +3476,11 @@ function setMobileHeaderMenuOpen(open: boolean): void {
     void menuEl.offsetWidth;
     menuEl.classList.add("animate-in");
     scrimEl?.classList.add("animate-in");
+    // Tahap 6: record the phase so a wholesale render mid-slide
+    // re-renders WITH animate-in + negative delay (syncSurfaceMotion
+    // cannot see this DOM-only open; prevIdentity is already set).
+    surfaceAnimateInKeys.add("group-menu");
+    surfaceAnimStartedAt.set("group-menu", Date.now());
   }
   document
     .querySelector("#mobile-group-tools-toggle-btn")
@@ -3932,7 +3937,13 @@ let showArchivedChats = false;
 // Stack v0.5.59: multi-select on the chat list (hold row -> Select).
 let chatSelectMode = false;
 const selectedChatIds = new Set<string>();
-let chatSelectAnimateIn = false;
+let chatSelectAnimStartedAt = 0;
+/** Stack v0.5.73 tahap 6: check-pop only for the row just checked
+ * (the .on animation replayed for every checked row on every
+ * wholesale render). Timestamped so a rebuild mid-pop resumes at
+ * the same phase via negative animation-delay. */
+let lastCheckedChatId: string | null = null;
+let lastCheckedChatAt = 0;
 type ChatRowMenuState = {
   id: string;
   title: string;
@@ -3941,9 +3952,9 @@ type ChatRowMenuState = {
 };
 let chatRowMenu: ChatRowMenuState | null = null;
 /** Stack v0.5.53: animate-in only on the opening render (same gate as
- * heldMenuAnimateIn) — render() rebuilds #app wholesale, so an
+ * heldMenuAnimStartedAt) — render() rebuilds #app wholesale, so an
  * unconditional class would pulse the menu on every snapshot render. */
-let chatRowMenuAnimateIn = false;
+let chatRowMenuAnimStartedAt = 0;
 let chatRowMenuSuppressClickUntil = 0;
 
 function canShowDesktopDrawer(): boolean {
@@ -4038,6 +4049,205 @@ type SurfaceMotionKey =
 const SURFACE_EXIT_MS = 120;
 const surfacePrevIdentity = new Map<string, string | null>();
 const surfaceAnimateInKeys = new Set<string>();
+/** Stack v0.5.73 tahap 6 (animasi anti-terpotong): entrance/exit
+ * start timestamps per surface. render() rebuilds #app wholesale;
+ * before this, .animate-in was cleared after the opening render, so
+ * a snapshot render landing mid-animation (streaming tick 50 ms
+ * after a menu opened) rebuilt the node WITHOUT the class and the
+ * animation snapped to its final state. Now the class stays for
+ * the whole motion window and applyAnimationPhaseDelays() stamps a
+ * negative animation-delay (= elapsed) on the rebuilt node, the
+ * thinking-dots pattern, so it resumes at the same phase. Window
+ * covers the longest token (--motion-slow 240 ms) plus margin. */
+const ANIM_PHASE_WINDOW_MS = 260;
+const surfaceAnimStartedAt = new Map<string, number>();
+const surfaceCloseStartedAt = new Map<string, number>();
+let detailDrawerAnimStartedAt = 0;
+let cueDrawerAnimStartedAt = 0;
+/** Bottom-nav pill slide state (FLIP in applyNavPillAnimation). */
+let navPillAnim: { from: number; to: number; startedAt: number } | null =
+  null;
+
+function prefersReducedMotion(): boolean {
+  return prefersReducedMotion();
+}
+
+/** Tahap 6: every smooth scrollIntoView goes through here so
+ * reduced-motion users get instant jumps. */
+function scrollBehavior(): ScrollBehavior {
+  return prefersReducedMotion() ? "auto" : "smooth";
+}
+
+/** Pure: negative delay resuming an animation started at startedAt,
+ * or null once it has finished (or never started). */
+function animPhaseDelayMs(
+  startedAt: number | undefined,
+  nowMs: number
+): number | null {
+  if (!startedAt) return null;
+  const elapsed = nowMs - startedAt;
+  if (elapsed < 0 || elapsed >= ANIM_PHASE_WINDOW_MS) return null;
+  return -elapsed;
+}
+
+function animWindowActive(startedAt: number): boolean {
+  return animPhaseDelayMs(startedAt, Date.now()) !== null;
+}
+
+/** Stamp phase delays on every animated node the last wholesale
+ * render rebuilt. Runs synchronously at the end of render(), before
+ * paint, so the delay applies from the node's first frame. */
+function applyAnimationPhaseDelays(): void {
+  const now = Date.now();
+  const stamp = (selector: string, startedAt: number | undefined) => {
+    const delay = animPhaseDelayMs(startedAt, now);
+    if (delay === null) return;
+    document.querySelectorAll<HTMLElement>(selector).forEach((el) => {
+      el.style.animationDelay = `${delay}ms`;
+      // Long-press scrim lives on ::before (blur stays instant);
+      // pseudo-elements take the delay through this variable.
+      el.style.setProperty("--scrim-anim-delay", `${delay}ms`);
+    });
+  };
+  const open = (key: string) => surfaceAnimStartedAt.get(key);
+  const closing = (key: string) => surfaceCloseStartedAt.get(key);
+  stamp(".inline-modal.animate-in .modal-card", open("modal"));
+  stamp(".wx-top-toast.animate-in", open("notice-toast"));
+  stamp(".wx-top-toast.is-closing", closing("notice-toast"));
+  stamp(".download-toast.animate-in", open("download-toast"));
+  stamp(".download-toast.is-closing", closing("download-toast"));
+  stamp(".mobile-quick-menu.animate-in", open("quick-menu"));
+  stamp(".mobile-quick-menu.is-closing", closing("quick-menu"));
+  stamp(".direct-header-menu.animate-in", open("direct-menu"));
+  stamp(".direct-header-menu.is-closing", closing("direct-menu"));
+  stamp(
+    ".header-menu-scrim.animate-in, .wx-mob-header-menu.animate-in",
+    open("group-menu")
+  );
+  stamp(
+    ".header-menu-scrim.is-closing, .wx-mob-header-menu.is-closing",
+    closing("group-menu")
+  );
+  stamp(
+    ".direct-topics-sheet-overlay.animate-in, .direct-topics-sheet-overlay.animate-in .direct-topics-sheet",
+    open("topics-sheet")
+  );
+  stamp(
+    ".direct-topics-sheet-overlay.is-closing, .direct-topics-sheet-overlay.is-closing .direct-topics-sheet",
+    closing("topics-sheet")
+  );
+  stamp(
+    ".file-preview-overlay.animate-in, .file-preview-overlay.animate-in .file-preview-sheet",
+    open("file-preview")
+  );
+  stamp(
+    ".file-preview-overlay.is-closing, .file-preview-overlay.is-closing .file-preview-sheet",
+    closing("file-preview")
+  );
+  stamp(".media-lightbox-overlay.animate-in", open("lightbox"));
+  stamp(".media-lightbox-overlay.is-closing", closing("lightbox"));
+  stamp(".media-video-fullscreen-overlay.animate-in", open("video"));
+  stamp(".media-video-fullscreen-overlay.is-closing", closing("video"));
+  stamp(".group-reply-preview.animate-in", open("reply-preview"));
+  stamp(".direct-attach-row.animate-in", open("attach-row"));
+  stamp(".wx-detail-drawer.animate-in", detailDrawerAnimStartedAt);
+  stamp(".wx-detail-drawer.is-closing", closing("drawer"));
+  stamp(".cue-direct-drawer.animate-in", cueDrawerAnimStartedAt);
+  // Long-press sheets + chat-row menu + select bar (own timestamps).
+  stamp(
+    ".group-action-sheet-overlay.animate-in, .group-action-menu.animate-in",
+    heldMenuAnimStartedAt
+  );
+  stamp(
+    ".group-action-sheet-overlay.group-action-sheet-closing, .group-action-menu.group-action-sheet-closing",
+    closing("group-sheet")
+  );
+  stamp(
+    ".direct-action-sheet-overlay.animate-in, .direct-action-menu.animate-in",
+    directMenuAnimStartedAt
+  );
+  stamp(
+    ".direct-action-sheet-overlay.direct-action-sheet-closing, .direct-action-menu.direct-action-sheet-closing",
+    closing("direct-sheet")
+  );
+  stamp(
+    ".chat-row-menu-overlay.animate-in, .chat-row-menu.animate-in",
+    chatRowMenuAnimStartedAt
+  );
+  stamp(".wx-select-bar.animate-in", chatSelectAnimStartedAt);
+  stamp(".wx-select-check.pop", lastCheckedChatAt);
+  // Bubbles: per-message start (is-new / is-stream-in).
+  let bubbleActive = false;
+  newBubbleAnimStartedAt.forEach((startedAt) => {
+    if (animPhaseDelayMs(startedAt, now) !== null) bubbleActive = true;
+  });
+  if (!bubbleActive) return;
+  document
+    .querySelectorAll<HTMLElement>(".group-msg.is-new[data-msg-id]")
+    .forEach((el) => {
+      const delay = animPhaseDelayMs(
+        newBubbleAnimStartedAt.get(el.dataset.msgId ?? ""),
+        now
+      );
+      if (delay !== null) el.style.animationDelay = `${delay}ms`;
+    });
+  document
+    .querySelectorAll<HTMLElement>(".group-msg-text.is-stream-in")
+    .forEach((el) => {
+      const msgId =
+        el.closest<HTMLElement>(".group-msg[data-msg-id]")?.dataset.msgId ??
+        "";
+      const delay = animPhaseDelayMs(
+        newBubbleAnimStartedAt.get(`stream:${msgId}`),
+        now
+      );
+      if (delay !== null) el.style.animationDelay = `${delay}ms`;
+    });
+}
+
+/** Tahap 6: bottom-nav pill FLIP, replayable across wholesale
+ * renders. The tab tap records {from,to,startedAt}; every render
+ * inside the slide window re-pins the fresh indicator at the old
+ * slot and releases it with a negative transition-delay, so a
+ * snapshot render mid-slide resumes at the same phase instead of
+ * snapping to the target slot. */
+function applyNavPillAnimation(): void {
+  if (!navPillAnim) return;
+  const elapsed = Date.now() - navPillAnim.startedAt;
+  if (elapsed >= 240 || mobileTabIndex(mobileTab) !== navPillAnim.to) {
+    navPillAnim = null;
+    return;
+  }
+  if (prefersReducedMotion()) {
+    navPillAnim = null;
+    return;
+  }
+  const indicator = document.querySelector<HTMLElement>(
+    ".mobile-nav-indicator"
+  );
+  if (indicator) {
+    indicator.style.transition = "none";
+    indicator.style.transform = `translateX(calc(${navPillAnim.from} * (100% + 6px)))`;
+    void indicator.offsetWidth;
+    indicator.style.transition = "";
+    indicator.style.transitionDelay = `${-elapsed}ms`;
+    indicator.style.transform = "";
+  }
+  const activeItem = document.querySelector<HTMLElement>(
+    ".mobile-nav-item.active"
+  );
+  if (activeItem) {
+    activeItem.style.transition = "none";
+    activeItem.style.color = "var(--wx-mob-muted)";
+    void activeItem.offsetWidth;
+    activeItem.style.transition = "";
+    activeItem.style.transitionDelay = `${-elapsed}ms`;
+    activeItem.style.color = "";
+    activeItem.classList.add("mobile-nav-item-pop");
+    const icon = activeItem.querySelector<HTMLElement>(".mobile-nav-icon");
+    if (icon) icon.style.animationDelay = `${-elapsed}ms`;
+  }
+}
 const surfaceClosingKeys = new Set<string>();
 const surfaceClosingIdentity = new Map<string, string | null>();
 const surfaceCloseTimers = new Map<string, number>();
@@ -4108,6 +4318,7 @@ function cancelSurfaceClose(key: SurfaceMotionKey): void {
   if (timer !== undefined) window.clearTimeout(timer);
   surfaceCloseTimers.delete(key);
   surfaceClosingKeys.delete(key);
+  surfaceCloseStartedAt.delete(key);
   surfaceClosingIdentity.delete(key);
   surfaceCloseApply.delete(key);
 }
@@ -4131,6 +4342,7 @@ function beginSurfaceClose(key: SurfaceMotionKey, applyClose: () => void): void 
     return;
   }
   surfaceClosingKeys.add(key);
+  surfaceCloseStartedAt.set(key, Date.now());
   surfaceClosingIdentity.set(key, surfacePrevIdentity.get(key) ?? "open");
   surfaceCloseApply.set(key, applyClose);
   render();
@@ -4145,6 +4357,7 @@ function beginSurfaceClose(key: SurfaceMotionKey, applyClose: () => void): void 
       surfaceClosingKeys.delete(key);
       surfaceClosingIdentity.delete(key);
       surfaceCloseApply.delete(key);
+      surfaceCloseStartedAt.delete(key);
       applyClose();
       render();
     };
@@ -4174,13 +4387,24 @@ function surfaceMotionClass(key: SurfaceMotionKey): string {
  * the re-show after a rebuild: no pop-in replay for it. */
 const composerMenuOpenState = new Map<
   string,
-  { caret: number; idx: number; restore: boolean }
+  { caret: number; idx: number; restore: boolean; animStartedAt?: number }
 >();
 function showComposerMenu(el: HTMLElement): void {
   const wasHidden = el.hidden;
   el.hidden = false;
   const st = composerMenuOpenState.get(el.id);
-  el.classList.toggle("animate-in", wasHidden && !st?.restore);
+  // Tahap 6: a wholesale rebuild mid-pop re-shows the menu with
+  // restore=true; resume the pop at its phase instead of dropping
+  // it, and stamp the start on a genuinely fresh open.
+  if (wasHidden && !st?.restore) {
+    if (st) st.animStartedAt = Date.now();
+    el.classList.add("animate-in");
+    el.style.animationDelay = "";
+  } else if (wasHidden && st?.animStartedAt) {
+    const delay = animPhaseDelayMs(st.animStartedAt, Date.now());
+    el.classList.toggle("animate-in", delay !== null);
+    el.style.animationDelay = delay !== null ? `${delay}ms` : "";
+  }
   if (st) st.restore = false;
 }
 
@@ -4203,11 +4427,25 @@ function syncSurfaceMotion(next: Record<string, string | null>): void {
   surfacePrevIdentity.forEach((v, k) => {
     prev[k] = v;
   });
+  const now = Date.now();
   for (const key of surfaceAnimateKeys(prev, next)) {
-    if (!surfaceClosingKeys.has(key)) surfaceAnimateInKeys.add(key);
+    if (!surfaceClosingKeys.has(key)) {
+      surfaceAnimateInKeys.add(key);
+      surfaceAnimStartedAt.set(key, now);
+    }
   }
   for (const key of Object.keys(next)) {
     surfacePrevIdentity.set(key, next[key]);
+    // Tahap 6: the animate-in class lives for the whole motion
+    // window (phase-resumed on rebuild), then is pruned here —
+    // render() no longer clears it after the opening frame.
+    if (
+      next[key] === null ||
+      animPhaseDelayMs(surfaceAnimStartedAt.get(key), now) === null
+    ) {
+      surfaceAnimateInKeys.delete(key);
+      if (next[key] === null) surfaceAnimStartedAt.delete(key);
+    }
   }
 }
 
@@ -4286,6 +4524,24 @@ function thinkingDotsHtml(): string {
 }
 
 const pendingBubbleMsgIds = new Set<string>();
+/** Tahap 6: first-appearance timestamp per bubble (is-new) and per
+ * stream-in text (`stream:<id>`), so a wholesale rebuild inside
+ * the 180 ms entrance resumes it instead of snapping to final. */
+const newBubbleAnimStartedAt = new Map<string, number>();
+function bubbleAnimActive(msgId: string, firstSeenNew: boolean): boolean {
+  if (firstSeenNew && !newBubbleAnimStartedAt.has(msgId)) {
+    newBubbleAnimStartedAt.set(msgId, Date.now());
+    if (newBubbleAnimStartedAt.size > 300) {
+      const now = Date.now();
+      newBubbleAnimStartedAt.forEach((startedAt, id) => {
+        if (animPhaseDelayMs(startedAt, now) === null) {
+          newBubbleAnimStartedAt.delete(id);
+        }
+      });
+    }
+  }
+  return animWindowActive(newBubbleAnimStartedAt.get(msgId) ?? 0);
+}
 /** Stack v0.5.46 (motion): first content after a pending/Thinking
  * bubble fades in once instead of swapping abruptly. */
 function streamInClass(msg: {
@@ -4305,9 +4561,14 @@ function streamInClass(msg: {
   }
   if (pendingBubbleMsgIds.has(msg.id)) {
     pendingBubbleMsgIds.delete(msg.id);
+    newBubbleAnimStartedAt.set(`stream:${msg.id}`, Date.now());
     return " is-stream-in";
   }
-  return "";
+  // Tahap 6: keep the class for the whole window so a rebuild
+  // mid-fade resumes at phase (applyAnimationPhaseDelays).
+  return animWindowActive(newBubbleAnimStartedAt.get(`stream:${msg.id}`) ?? 0)
+    ? " is-stream-in"
+    : "";
 }
 
 const seenDirectMsgIds = new Set<string>();
@@ -5640,12 +5901,16 @@ function chatSelectRowClass(id: string): string {
 function chatSelectCheckHtml(id: string): string {
   if (!chatSelectMode) return "";
   const on = selectedChatIds.has(id);
-  return `<span class="wx-select-check${on ? " on" : ""}" aria-hidden="true">${on ? "✓" : ""}</span>`;
+  // Tahap 6: pop only the just-checked row, only inside its window.
+  const pop =
+    on && id === lastCheckedChatId && animWindowActive(lastCheckedChatAt);
+  return `<span class="wx-select-check${on ? " on" : ""}${pop ? " pop" : ""}" aria-hidden="true">${on ? "✓" : ""}</span>`;
 }
 
 function exitChatSelectMode(): void {
   chatSelectMode = false;
   selectedChatIds.clear();
+  lastCheckedChatId = null;
 }
 
 /** Stack v0.5.59: multi-select action bar. Pure render from module
@@ -5665,7 +5930,7 @@ function renderChatSelectBar(): string {
   const allArchived = n > 0 && selIds.every((id) => archivedChatIds.has(id));
   const btn = (action: string, icon: string, label: string, danger = false) =>
     `<button class="wx-select-action${danger ? " danger" : ""}" data-chat-select-action="${action}" type="button"${dis}><span aria-hidden="true">${icon}</span><span>${escapeHtml(label)}</span></button>`;
-  return `<div class="wx-select-bar${chatSelectAnimateIn ? " animate-in" : ""}" role="toolbar" aria-label="${tHtml("选择")}">
+  return `<div class="wx-select-bar${animWindowActive(chatSelectAnimStartedAt) ? " animate-in" : ""}" role="toolbar" aria-label="${tHtml("选择")}">
     <span class="wx-select-count">${escapeHtml(t("已选 {0} 项", n))}</span>
     ${btn("pin", ICON_PIN, allPinned ? t("取消置顶") : t("置顶会话"))}
     ${btn("mute", ICON_MUTE, allMuted ? t("取消静音") : t("静音"))}
@@ -5787,7 +6052,7 @@ function renderChatRowMenu(): string {
   // at the end of every render() and hid this menu in the same render
   // that opened it (0.5.52 phone video: blur only, no menu). CSS rules
   // are shared, so the look is identical.
-  const animateClass = chatRowMenuAnimateIn ? " animate-in" : "";
+  const animateClass = animWindowActive(chatRowMenuAnimStartedAt) ? " animate-in" : "";
   return `
     <div class="group-action-sheet-overlay chat-row-menu-overlay${animateClass}" id="chat-row-menu-overlay" role="dialog" aria-modal="true" aria-label="${tHtml("会话操作")}">
       <div class="chat-row-spotlight${animateClass}" style="left:${menu.rect.left}px;top:${menu.rect.top}px;width:${menu.rect.width}px;height:${menu.rect.height}px;" aria-hidden="true">${menu.cloneHtml}</div>
@@ -5834,7 +6099,9 @@ async function runChatRowAction(action: string): Promise<void> {
     chatSelectMode = true;
     selectedChatIds.clear();
     selectedChatIds.add(id);
-    chatSelectAnimateIn = true;
+    chatSelectAnimStartedAt = Date.now();
+    lastCheckedChatId = id;
+    lastCheckedChatAt = Date.now();
     rerenderPreservingScroll();
   } else if (action === "delete") {
     if (id.startsWith("group:")) {
@@ -5892,7 +6159,7 @@ function bindChatRowMenuOnce(): void {
       // (same as spotlightHtmlForRow for the bubble sheet).
       cloneHtml: clone.outerHTML.replace(/\sid="[^"]*"/g, "").replace(/\sid='[^']*'/g, ""),
     };
-    chatRowMenuAnimateIn = true;
+    chatRowMenuAnimStartedAt = Date.now();
     chatRowMenuSuppressClickUntil = Date.now() + 700;
     if (navigator.vibrate) navigator.vibrate(10);
     rerenderPreservingScroll();
@@ -5938,8 +6205,14 @@ function bindChatRowMenuOnce(): void {
           e.preventDefault();
           e.stopPropagation();
           const rid = selRow.dataset.chatRowId;
-          if (selectedChatIds.has(rid)) selectedChatIds.delete(rid);
-          else selectedChatIds.add(rid);
+          if (selectedChatIds.has(rid)) {
+            selectedChatIds.delete(rid);
+            if (lastCheckedChatId === rid) lastCheckedChatId = null;
+          } else {
+            selectedChatIds.add(rid);
+            lastCheckedChatId = rid;
+            lastCheckedChatAt = Date.now();
+          }
           rerenderPreservingScroll();
           return;
         }
@@ -10196,7 +10469,7 @@ function restoreChatMessageScrollPositions(): void {
     const hitEl = document.querySelector<HTMLElement>(`.group-msg[data-msg-id="${CSS.escape(targetId)}"]`);
     if (hitEl) {
       pendingScrollMessageId = null;
-      hitEl.scrollIntoView({ behavior: "smooth", block: "center" });
+      hitEl.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
       hitEl.classList.add("is-search-hit");
       window.setTimeout(() => {
         hitEl.classList.remove("is-search-hit");
@@ -11171,11 +11444,14 @@ function renderGroupActionSheet(): string {
   // so it stays sharp. It is pointer-events:none, so a tap on it
   // passes through to the overlay (tap-outside closes the sheet, same
   // as before). The animate-in class runs only on the opening render
-  // (heldMenuAnimateIn), never on later re-renders.
-  const animateClass = heldMenuAnimateIn ? " animate-in" : "";
+  // (heldMenuAnimStartedAt), never on later re-renders.
   const closingClass = surfaceClosingKeys.has("group-sheet")
     ? " group-action-sheet-closing"
     : "";
+  const animateClass =
+    !closingClass && animWindowActive(heldMenuAnimStartedAt)
+      ? " animate-in"
+      : "";
   // Stack v0.5.48 (B): while selecting, blur stays and the action
   // menu is replaced by the floating select toolbar; the clone
   // text region is interactive (pointer-events in CSS) and
@@ -12135,10 +12411,13 @@ function renderDirectActionSheet(): string {
         <span class="group-action-sheet-icon" aria-hidden="true">${icon}</span>
         <span>${escapeHtml(label)}</span>
       </button>`;
-  const animateClass = directMenuAnimateIn ? " animate-in" : "";
   const closingClass = surfaceClosingKeys.has("direct-sheet")
     ? " direct-action-sheet-closing"
     : "";
+  const animateClass =
+    !closingClass && animWindowActive(directMenuAnimStartedAt)
+      ? " animate-in"
+      : "";
   // Stack v0.5.48 (B): direct twin of the group selecting state.
   const selecting = directTextSelectMode?.msgId === sheet.msgId;
   const spotlight =
@@ -15749,8 +16028,10 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
         `
         : messages
             .map((msg) => {
-              const isNewDirectMsg =
-                directMsgsSeeded && !seenDirectMsgIds.has(msg.id);
+              const isNewDirectMsg = bubbleAnimActive(
+                msg.id,
+                directMsgsSeeded && !seenDirectMsgIds.has(msg.id)
+              );
               seenDirectMsgIds.add(msg.id);
               const showTimeDivider = shouldShowChatTimeDivider(prevDirectMsgMs, msg.createdAtMs);
               prevDirectMsgMs = msg.createdAtMs;
@@ -17185,7 +17466,7 @@ function closeModalWithKnowledgeGuard(): boolean {
   render();
   document
     .querySelector("#knowledge-discard-confirm")
-    ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    ?.scrollIntoView({ block: "nearest", behavior: scrollBehavior() });
   return true;
 }
 
@@ -17263,7 +17544,7 @@ function closeModalWithSettingsGuard(): boolean {
   render();
   document
     .querySelector("#settings-discard-confirm")
-    ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    ?.scrollIntoView({ block: "nearest", behavior: scrollBehavior() });
   return true;
 }
 
@@ -17530,7 +17811,7 @@ function requestExtDiscard(
   render();
   document
     .querySelector("#ext-discard-confirm")
-    ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    ?.scrollIntoView({ block: "nearest", behavior: scrollBehavior() });
 }
 
 /** Close the hosting modal, asking first when the ext form is dirty.
@@ -19067,7 +19348,10 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
             // last paint of this group get .is-new (see the seeding
             // above); the id is recorded now so the next render does not
             // re-animate it.
-            const isNewMsg = groupMsgsSeeded && !seenGroupMsgIds.has(msg.id);
+            const isNewMsg = bubbleAnimActive(
+              msg.id,
+              groupMsgsSeeded && !seenGroupMsgIds.has(msg.id)
+            );
             seenGroupMsgIds.add(msg.id);
             const timeDividerHtml = showTimeDivider
               ? `<div class="chat-time-divider"><span>${escapeHtml(formatChatDividerTime(msg.createdAtMs))}</span></div>`
@@ -20206,9 +20490,19 @@ function render(): void {
   // adding it here, synchronously before the next paint, makes the
   // animation run from the drawer's first frame.
   const detailDrawerEl = document.querySelector(".wx-detail-drawer");
-  if (detailDrawerEl && !detailDrawerWasOpen) detailDrawerEl.classList.add("animate-in");
+  if (detailDrawerEl && !detailDrawerWasOpen) {
+    detailDrawerAnimStartedAt = Date.now();
+  }
+  if (detailDrawerEl && animWindowActive(detailDrawerAnimStartedAt)) {
+    detailDrawerEl.classList.add("animate-in");
+  }
   const cueDrawerEl = document.querySelector(".cue-direct-drawer");
-  if (cueDrawerEl && !cueDrawerWasOpen) cueDrawerEl.classList.add("animate-in");
+  if (cueDrawerEl && !cueDrawerWasOpen) {
+    cueDrawerAnimStartedAt = Date.now();
+  }
+  if (cueDrawerEl && animWindowActive(cueDrawerAnimStartedAt)) {
+    cueDrawerEl.classList.add("animate-in");
+  }
   bindEvents(snapshot, provider);
   // Stack v0.5.72 tahap 2: restore every registry scroller after
   // bindEvents, before the error-box scrollIntoView below and the
@@ -20262,15 +20556,13 @@ function render(): void {
   refreshHeldSpotlight();
   // Stack v0.5.45 (B6-long-press): direct sheet twin of the above.
   refreshDirectSpotlight();
-  // Stack v0.5.38: the opening render just consumed the animate-in
-  // flag (the menu/spotlight animated in) — clear it so later
-  // re-renders do not replay the animation.
-  heldMenuAnimateIn = false;
-  directMenuAnimateIn = false;
-  chatRowMenuAnimateIn = false;
-  chatSelectAnimateIn = false;
-  // Stack v0.5.46 (motion): entrance flags consumed by this render.
-  surfaceAnimateInKeys.clear();
+  // Stack v0.5.73 tahap 6: animate-in flags are NOT cleared here
+  // anymore — they live for the motion window and every rebuild
+  // inside it resumes at phase via negative animation-delay
+  // (applyAnimationPhaseDelays). syncSurfaceMotion prunes surface
+  // flags after the window; the timestamp flags expire by window.
+  applyAnimationPhaseDelays();
+  applyNavPillAnimation();
   if (
     activeQuotaHoverKey &&
     snapshot &&
@@ -20565,6 +20857,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (!next || mobileTab === next) return;
       const prevTabIndex = mobileTabIndex(mobileTab);
       mobileTab = next;
+      // Tahap 6: record the slide; render()'s tail FLIPs it and
+      // any wholesale render inside the window resumes at phase.
+      navPillAnim = {
+        from: prevTabIndex,
+        to: mobileTabIndex(next),
+        startedAt: Date.now(),
+      };
       // Stack v0.5.70 (arsip): leaving the list drops any multi-
       // select — invisible picks must not ride along into a bulk
       // action (delete included) on the next list.
@@ -20575,42 +20874,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       mobileMembersExpanded = false;
       mobileGroupListOpen = true;
       render();
-      // Stack v0.5.71 tahap 6 (bottom nav animasi): render()
-      // rebuilds the nav wholesale, so a plain CSS transition on
-      // the indicator would never run — the new node is born at
-      // the active slot. FLIP it: pin the fresh indicator at the
-      // previous slot with transitions off, force one reflow, then
-      // release it to its CSS-var position so the transform
-      // transition slides the pill across. Transform/opacity only,
-      // no screen transition (0.5.48 rule); snapshot renders never
-      // take this path, so the slide plays only on a real tab tap.
-      // Reduced motion: leave the indicator where it was born.
-      if (!window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
-        const indicator = document.querySelector<HTMLElement>(
-          ".mobile-nav-indicator"
-        );
-        if (indicator) {
-          indicator.style.transition = "none";
-          indicator.style.transform = `translateX(calc(${prevTabIndex} * (100% + 6px)))`;
-          void indicator.offsetWidth;
-          indicator.style.transition = "";
-          indicator.style.transform = "";
-        }
-        const activeItem = document.querySelector<HTMLElement>(
-          ".mobile-nav-item.active"
-        );
-        if (activeItem) {
-          // Same FLIP for the label colour (the item already
-          // transitions color): start from the muted tone so it
-          // fades to sage with the pill instead of snapping.
-          activeItem.style.transition = "none";
-          activeItem.style.color = "var(--wx-mob-muted)";
-          void activeItem.offsetWidth;
-          activeItem.style.transition = "";
-          activeItem.style.color = "";
-          activeItem.classList.add("mobile-nav-item-pop");
-        }
-      }
     });
   });
 
@@ -22039,7 +22302,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       // Stack v0.5.38: this rebuild is the opening render — the menu
       // + spotlight animate in here, and render() clears the flag so
       // later re-renders do not replay the animation.
-      heldMenuAnimateIn = true;
+      heldMenuAnimStartedAt = Date.now();
       rerenderPreservingScroll();
       // Stack v0.5.37 (U4a): re-capture the rect from the node the
       // rebuild just created — the pre-render rect is only as good as
@@ -22215,7 +22478,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           directMenuFallbackPoint
         );
       }
-      directMenuAnimateIn = true;
+      directMenuAnimStartedAt = Date.now();
       logDiag(`[direct-sheet] open msgId=${msgId} t=${Date.now()}`);
       rerenderPreservingScroll();
       refreshDirectSpotlight();
@@ -22370,7 +22633,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             `.group-msg[data-msg-id="${CSS.escape(targetId)}"]`
           ) ?? target;
       }
-      target.scrollIntoView({ behavior: "smooth", block: "center" });
+      target.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
       target.classList.add("direct-quote-flash");
       window.setTimeout(() => target.classList.remove("direct-quote-flash"), 1200);
     });
@@ -28686,7 +28949,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
         document
           .querySelector("#ext-agent-name-input")
-          ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+          ?.scrollIntoView({ block: "nearest", behavior: scrollBehavior() });
       });
     });
   });
@@ -28959,7 +29222,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       render();
       document
         .querySelector(".ext-member-row.saved")
-        ?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+        ?.scrollIntoView({ block: "nearest", behavior: scrollBehavior() });
     }
   });
 
