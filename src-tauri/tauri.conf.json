@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Stack",
-  "version": "0.5.73",
+  "version": "0.5.74",
   "identifier": "com.ldjx.accountmanager",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -42,7 +42,7 @@
     },
     "android": {
       "minSdkVersion": 24,
-      "versionCode": 5073
+      "versionCode": 5074
     },
     "iOS": {
       "minimumSystemVersion": "16.0"
