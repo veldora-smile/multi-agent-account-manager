@@ -1074,6 +1074,10 @@ function sortDashboardAccountsByUsage(accs: AccountRecord[]): AccountRecord[] {
 
 interface GlobalSearchHit {
   kind: "group" | "direct";
+  // Stack v0.5.70 (arsip): chat-row id (group:<id> / acc:<pid>:<uuid> /
+  // ext:<id>) so callers can filter hits by archive mode BEFORE the
+  // limit slice, same predicate slot as the platform pill.
+  chatRowId: string;
   groupId?: string;
   providerId?: string;
   accountUuid?: string;
@@ -1098,9 +1102,9 @@ function searchAllMessages(
   state: ManagerSnapshot,
   rawQuery: string,
   limit = 24,
-  // Stack v0.5.70: caller filter (platform pill) applied BEFORE the
-  // limit slice, so filtered-out hits no longer push valid hits past
-  // the cut. Archive-mode filtering joins this predicate in tahap 3.
+  // Stack v0.5.70: caller filter (platform pill + archive mode)
+  // applied BEFORE the limit slice, so filtered-out hits no longer
+  // push valid hits past the cut.
   acceptHit?: (hit: GlobalSearchHit) => boolean
 ): GlobalSearchHit[] {
   const q = rawQuery.trim().toLowerCase();
@@ -1120,6 +1124,7 @@ function searchAllMessages(
       if (!m.content || !m.content.toLowerCase().includes(q)) continue;
       const hit: GlobalSearchHit = {
         kind: "group",
+        chatRowId: `group:${g.id}`,
         groupId: g.id,
         msgId: m.id,
         title: g.name,
@@ -1139,12 +1144,20 @@ function searchAllMessages(
     const prov = provMap.get(pid);
     const title = acc?.alias || ext?.name || dc.accountUuid;
     const badge = prov ? t(prov.shortName) : pid;
+    // ext rows are ext:<id>, account rows acc:<pid>:<uuid>. The pid
+    // check keeps an account whose uuid collides with an ext id on
+    // the acc: side (ext direct chats carry api/cli as providerId).
+    const chatRowId =
+      ext && (pid === "api" || pid === "cli")
+        ? `ext:${ext.id}`
+        : `acc:${pid}:${dc.accountUuid}`;
 
     for (let i = dc.messages.length - 1; i >= 0; i -= 1) {
       const m = dc.messages[i];
       if (!m.content || !m.content.toLowerCase().includes(q)) continue;
       const hit: GlobalSearchHit = {
         kind: "direct",
+        chatRowId,
         providerId: pid,
         accountUuid: dc.accountUuid,
         topicId: null,
@@ -1163,6 +1176,7 @@ function searchAllMessages(
         if (!m.content || !m.content.toLowerCase().includes(q)) continue;
         const hit: GlobalSearchHit = {
           kind: "direct",
+          chatRowId,
           providerId: pid,
           accountUuid: dc.accountUuid,
           topicId: topic.id,
@@ -4329,11 +4343,84 @@ function chatRowIsMuted(id: string): boolean {
   return mutedChatIds.has(id);
 }
 
+// Stack v0.5.70 (arsip): archived chats that still exist, counted
+// over the UNFILTERED universe (all groups + accounts on enabled
+// providers + ext agents — the same rows the chat list can show,
+// minus platform filter and search query). Stale ids of deleted
+// chats never count, so they cannot keep archive mode (or its
+// header count) alive on their own.
+function totalArchivedCount(state: ManagerSnapshot): number {
+  const enabledProviders = new Set(
+    state.providers.filter((p) => p.enabled).map((p) => p.id)
+  );
+  let n = 0;
+  for (const g of state.groupChats) {
+    if (archivedChatIds.has(`group:${g.id}`)) n += 1;
+  }
+  for (const acc of state.accounts) {
+    if (
+      enabledProviders.has(acc.providerId) &&
+      archivedChatIds.has(`acc:${acc.providerId}:${acc.uuid}`)
+    ) {
+      n += 1;
+    }
+  }
+  for (const ext of state.externalAgents ?? []) {
+    if (archivedChatIds.has(`ext:${ext.id}`)) n += 1;
+  }
+  return n;
+}
+
+// Archive mode only takes effect while an archived chat actually
+// exists (renders compute showArchived = showArchivedChats &&
+// totalArchived > 0). If the last one disappears (deleted from
+// Contacts, bulk delete, auto-unarchive on a new reply), the list
+// falls back to normal rows instead of trapping the user in an
+// empty archive view with no header to tap out of.
+function resetArchivedModeIfEmpty(): void {
+  if (
+    archivedChatIds.size === 0 ||
+    (snapshot && totalArchivedCount(snapshot) === 0)
+  ) {
+    showArchivedChats = false;
+  }
+}
+
 function toggleArchivedChat(id: string): void {
   if (archivedChatIds.has(id)) archivedChatIds.delete(id);
   else archivedChatIds.add(id);
   saveStringSetStorage(ARCHIVED_CHAT_IDS_KEY, archivedChatIds);
-  if (archivedChatIds.size === 0) showArchivedChats = false;
+  resetArchivedModeIfEmpty();
+}
+
+// Stack v0.5.70 (arsip): a deleted group/account/ext must not leave
+// its row id behind in the frontend-only sets — a stale archived id
+// used to keep archive mode switched on forever (header hidden by
+// the filtered count, normal chats hidden, restart the only exit).
+// Called only from the explicit delete paths, after the backend
+// confirms; never pruned per render (a partial snapshot could drop
+// a live chat's archive/pin/mute).
+function forgetChatRowLocalState(id: string): void {
+  archivedChatIds.delete(id);
+  desktopPinnedIds.delete(id);
+  mutedChatIds.delete(id);
+  selectedChatIds.delete(id);
+  saveStringSetStorage(ARCHIVED_CHAT_IDS_KEY, archivedChatIds);
+  saveStringSetStorage(DESKTOP_PINNED_IDS_KEY, desktopPinnedIds);
+  saveStringSetStorage(MUTED_CHAT_IDS_KEY, mutedChatIds);
+  resetArchivedModeIfEmpty();
+}
+
+// Stack v0.5.70 (arsip, keputusan 1A gaya Telegram): a new reply
+// pulls its chat out of the archive, so the unread badge always
+// has a visible source in the main list. Returns true when the
+// chat actually was archived. Hooked to ai-reply-notify — the same
+// signal that moves unread — in the listener below.
+function autoUnarchiveChatRow(id: string): boolean {
+  if (!archivedChatIds.delete(id)) return false;
+  saveStringSetStorage(ARCHIVED_CHAT_IDS_KEY, archivedChatIds);
+  resetArchivedModeIfEmpty();
+  return true;
 }
 
 function toggleMutedChat(id: string): void {
@@ -4346,7 +4433,10 @@ function toggleMutedChat(id: string): void {
  * so it reads as a tappable folder, not stray text. Tap opens the
  * archived-only list; tap again (chevron flips) goes back. */
 function renderArchivedHeader(count: number): string {
-  if (count === 0) return "";
+  // Stack v0.5.70 (arsip): count is the unfiltered total now, and
+  // the header stays rendered while archive mode is on even at
+  // count 0 — it is the way back out, it must never vanish.
+  if (count === 0 && !showArchivedChats) return "";
   return `<button class="wx-archived-header${showArchivedChats ? " is-open" : ""}" data-toggle-archived-chats="1" type="button" aria-expanded="${showArchivedChats}"><span class="wx-archived-icon" aria-hidden="true">${ICON_ARCHIVE}</span><span class="wx-archived-label">${tHtml("已归档")}</span><span class="wx-archived-count">${count}</span><span class="wx-archived-chev" aria-hidden="true">›</span></button>`;
 }
 
@@ -4372,14 +4462,23 @@ function renderChatSelectBar(): string {
   if (!chatSelectMode) return "";
   const n = selectedChatIds.size;
   const dis = n === 0 ? " disabled" : "";
+  // Stack v0.5.70 (arsip): bulk labels follow the same selection
+  // predicates runChatSelectAction acts on (all pinned/muted/
+  // archived -> the button un-does it), not the current list mode —
+  // a mixed selection used to be labelled by mode but acted on by
+  // selection. Empty selection keeps the plain labels.
+  const selIds = [...selectedChatIds];
+  const allPinned = n > 0 && selIds.every((id) => desktopPinnedIds.has(id));
+  const allMuted = n > 0 && selIds.every((id) => chatRowIsMuted(id));
+  const allArchived = n > 0 && selIds.every((id) => archivedChatIds.has(id));
   const btn = (action: string, icon: string, label: string, danger = false) =>
     `<button class="wx-select-action${danger ? " danger" : ""}" data-chat-select-action="${action}" type="button"${dis}><span aria-hidden="true">${icon}</span><span>${escapeHtml(label)}</span></button>`;
   return `<div class="wx-select-bar${chatSelectAnimateIn ? " animate-in" : ""}" role="toolbar" aria-label="${tHtml("选择")}">
     <span class="wx-select-count">${escapeHtml(t("已选 {0} 项", n))}</span>
-    ${btn("pin", ICON_PIN, t("置顶会话"))}
-    ${btn("mute", ICON_MUTE, t("静音"))}
+    ${btn("pin", ICON_PIN, allPinned ? t("取消置顶") : t("置顶会话"))}
+    ${btn("mute", ICON_MUTE, allMuted ? t("取消静音") : t("静音"))}
     ${btn("read", ICON_READ, t("标为已读"))}
-    ${btn("archive", ICON_ARCHIVE, showArchivedChats ? t("取消归档") : t("归档"))}
+    ${btn("archive", ICON_ARCHIVE, allArchived ? t("取消归档") : t("归档"))}
     ${btn("delete", ICON_TRASH, t("删除"), true)}
     <button class="wx-select-action cancel" data-chat-select-action="cancel" type="button"><span>${tHtml("取消")}</span></button>
   </div>`;
@@ -4426,7 +4525,7 @@ async function runChatSelectAction(action: string): Promise<void> {
       else archivedChatIds.add(id);
     }
     saveStringSetStorage(ARCHIVED_CHAT_IDS_KEY, archivedChatIds);
-    if (archivedChatIds.size === 0) showArchivedChats = false;
+    resetArchivedModeIfEmpty();
     exitChatSelectMode();
     rerenderPreservingScroll();
   } else if (action === "delete") {
@@ -4459,7 +4558,7 @@ async function runChatSelectAction(action: string): Promise<void> {
     saveStringSetStorage(DESKTOP_PINNED_IDS_KEY, desktopPinnedIds);
     saveStringSetStorage(ARCHIVED_CHAT_IDS_KEY, archivedChatIds);
     saveStringSetStorage(MUTED_CHAT_IDS_KEY, mutedChatIds);
-    if (archivedChatIds.size === 0) showArchivedChats = false;
+    resetArchivedModeIfEmpty();
     exitChatSelectMode();
     rerenderPreservingScroll();
   }
@@ -5505,16 +5604,30 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
     if (a.orderRank === 0) return b.timeMs - a.timeMs;
     return 0;
   });
-  const archivedCount = entries.filter((e) => archivedChatIds.has(e.id)).length;
+  // Stack v0.5.70 (arsip): header count is the unfiltered total,
+  // not this filter/search slice — the header used to vanish when
+  // the slice held no archived chat, trapping archive mode on.
+  const totalArchived = totalArchivedCount(state);
+  const showArchived = showArchivedChats && totalArchived > 0;
   // Stack v0.5.59: archived view shows ONLY archived chats (was: all
   // entries mixed), so unarchiving from there is unambiguous.
-  const visibleEntries = showArchivedChats
+  const visibleEntries = showArchived
     ? entries.filter((e) => archivedChatIds.has(e.id))
     : entries.filter((e) => !archivedChatIds.has(e.id));
-  const archivedHeaderHtml = renderArchivedHeader(archivedCount);
+  const archivedHeaderHtml = renderArchivedHeader(totalArchived);
 
   const searchHits = q
-    ? searchAllMessages(state, query, 24, (h) => matchesChatFilterForHit(h, effectiveFilter))
+    ? searchAllMessages(
+        state,
+        query,
+        24,
+        // Stack v0.5.70 (arsip): hits respect archive mode too —
+        // archived hits only inside the archive view, normal hits
+        // only outside it (was: leaking both ways).
+        (h) =>
+          matchesChatFilterForHit(h, effectiveFilter) &&
+          archivedChatIds.has(h.chatRowId) === showArchived
+      )
     : [];
   const hitsHtml =
     searchHits.length > 0
@@ -5543,7 +5656,7 @@ function renderDesktopChatsTab(state: ManagerSnapshot, query: string): string {
       `
       : "";
 
-  if (visibleEntries.length === 0 && searchHits.length === 0 && archivedCount === 0) {
+  if (visibleEntries.length === 0 && searchHits.length === 0 && totalArchived === 0) {
     if (effectiveFilter !== "all") {
       const filterProv = providerMap.get(effectiveFilter);
       return `
@@ -13207,17 +13320,27 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     if (a.rank === 0) return b.sortMs - a.sortMs;
     return 0;
   });
-  const archivedCount = entries.filter((e) => archivedChatIds.has(e.id)).length;
+  // Stack v0.5.70 (arsip): header count is the unfiltered total,
+  // not this filter/search slice — the header used to vanish when
+  // the slice held no archived chat, trapping archive mode on.
+  const totalArchived = totalArchivedCount(state);
+  const showArchived = showArchivedChats && totalArchived > 0;
   // Stack v0.5.59: archived view shows ONLY archived chats (was: all
   // entries mixed), so unarchiving from there is unambiguous.
-  const visibleEntries = showArchivedChats
+  const visibleEntries = showArchived
     ? entries.filter((e) => archivedChatIds.has(e.id))
     : entries.filter((e) => !archivedChatIds.has(e.id));
-  const archivedHeaderHtml = renderArchivedHeader(archivedCount);
+  const archivedHeaderHtml = renderArchivedHeader(totalArchived);
 
   const mobSearchHits = q
-    ? searchAllMessages(state, mobileMessagesQuery, 24, (h) =>
-        matchesChatFilterForHit(h, effectiveFilter)
+    ? searchAllMessages(
+        state,
+        mobileMessagesQuery,
+        24,
+        // Stack v0.5.70 (arsip): same archive-mode gate as desktop.
+        (h) =>
+          matchesChatFilterForHit(h, effectiveFilter) &&
+          archivedChatIds.has(h.chatRowId) === showArchived
       )
     : [];
   const mobHitsHtml =
@@ -13248,7 +13371,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
       : "";
 
   const bodyHtml =
-    visibleEntries.length === 0 && mobSearchHits.length === 0 && archivedCount === 0
+    visibleEntries.length === 0 && mobSearchHits.length === 0 && totalArchived === 0
       ? effectiveFilter !== "all"
         ? (() => {
             const filterProv = providerMap.get(effectiveFilter);
@@ -18326,6 +18449,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const next = btn.dataset.mobileTab as MobileTab | undefined;
       if (!next || mobileTab === next) return;
       mobileTab = next;
+      // Stack v0.5.70 (arsip): leaving the list drops any multi-
+      // select — invisible picks must not ride along into a bulk
+      // action (delete included) on the next list.
+      exitChatSelectMode();
       mobileQuickMenuOpen = false;
       mobileGroupToolsOpen = false;
       mobileGroupHeaderMenuOpen = false;
@@ -18585,6 +18712,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
   document.querySelector("#mobile-goto-contacts-btn")?.addEventListener("click", () => {
     mobileTab = "contacts";
+    exitChatSelectMode();
     render();
   });
 
@@ -18610,6 +18738,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const next = btn.dataset.desktopTab as DesktopTab | undefined;
       if (!next || desktopTab === next) return;
       desktopTab = next;
+      exitChatSelectMode();
       desktopQuickMenuOpen = false;
       rerenderPreservingScroll();
     });
@@ -18619,6 +18748,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     btn.addEventListener("click", () => {
       const next = btn.dataset.chatFilter;
       if (!next || chatPlatformFilter === next) return;
+      // Stack v0.5.70 (arsip, keputusan 2): switching the platform
+      // filter leaves archive mode and drops multi-select — archive
+      // mode used to stick across filters with its header hidden
+      // by the filtered count, an empty list with no way out.
+      showArchivedChats = false;
+      exitChatSelectMode();
       saveScrollPosition();
       const bar = btn.closest<HTMLElement>(".wx-chat-filter-bar");
       if (bar) lastChatFilterBarScrollLeft = bar.scrollLeft;
@@ -18724,6 +18859,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelectorAll<HTMLElement>("[data-toggle-archived-chats]").forEach((btn) => {
     btn.addEventListener("click", () => {
       showArchivedChats = !showArchivedChats;
+      exitChatSelectMode();
       rerenderPreservingScroll();
     });
   });
@@ -26312,6 +26448,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         render();
         try {
           const deleted = await callCommand("delete_external_agent", { id: eid });
+          if (deleted) forgetChatRowLocalState(`ext:${eid}`);
           if (deleted && modal === form) {
             form.confirmDeleteId = null;
             if (form.editingId === eid) loadExtAgentIntoForm(form);
@@ -26942,7 +27079,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     } else if (currentModal.kind === "delete-group") {
       await setModal({ kind: "none" });
-      await callCommand("delete_group_chat", { groupId: currentModal.group.id });
+      const deleted = await callCommand("delete_group_chat", {
+        groupId: currentModal.group.id,
+      });
+      if (deleted) forgetChatRowLocalState(`group:${currentModal.group.id}`);
     } else if (currentModal.kind === "proxy-pool") {
       if (currentModal.saving) return;
       const lines = currentModal.proxiesDraft
@@ -26978,10 +27118,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     } else if (currentModal.kind === "remove") {
       await setModal({ kind: "none" });
-      await callCommand("remove_account", {
+      const removed = await callCommand("remove_account", {
         providerId: currentModal.account.providerId,
         uuid: currentModal.account.uuid,
       });
+      if (removed) {
+        forgetChatRowLocalState(
+          `acc:${currentModal.account.providerId}:${currentModal.account.uuid}`
+        );
+      }
     }
   });
 
@@ -27900,6 +28045,20 @@ async function bootstrap(): Promise<void> {
         snapshot.activeAccount?.uuid === p.accountUuid &&
         (!isMobilePlatform(snapshot.platform) || modal.kind === "cue-auth")
     );
+    // Stack v0.5.70 (arsip, keputusan 1A): a new reply un-archives
+    // its chat (Telegram-style) before unread is tallied, so the
+    // badge lands on a row visible in the main list. Direct ext
+    // chats arrive with providerId api/cli and the ext id as uuid.
+    let unarchived = false;
+    if (p.kind === "group" && p.groupId) {
+      unarchived = autoUnarchiveChatRow(`group:${p.groupId}`);
+    } else if (p.kind === "direct" && p.providerId && p.accountUuid) {
+      unarchived = autoUnarchiveChatRow(
+        p.providerId === "api" || p.providerId === "cli"
+          ? `ext:${p.accountUuid}`
+          : `acc:${p.providerId}:${p.accountUuid}`
+      );
+    }
     if (p.kind !== "test") {
       const shouldAddUnread =
         p.kind === "group"
@@ -27915,6 +28074,10 @@ async function bootstrap(): Promise<void> {
           incrementUnreadForTarget(unreadKeyForAccount(p.providerId, p.accountUuid));
           rerenderPreservingScroll();
         }
+      } else if (unarchived) {
+        // Viewing the chat already: no unread render above, but the
+        // row just moved out of the archive — repaint the list.
+        rerenderPreservingScroll();
       }
     }
     if (p.kind !== "test" && p.onlyWhenBackground && isFocused && (viewingSameGroup || viewingSameDirect)) {
