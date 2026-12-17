@@ -299,6 +299,7 @@ export const english = {
   "全部 {0} 个": "All {0}",
   "已选 {0} / {1} 个": "{0} of {1} selected",
   "收起": "Collapse",
+  "展开全文": "Read more",
   "选择账号": "Select accounts",
   "已登录": "Signed in",
   "未登录": "Signed out",

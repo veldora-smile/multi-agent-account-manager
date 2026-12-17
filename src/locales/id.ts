@@ -299,6 +299,7 @@ export const indonesian: Readonly<Record<string, string>> = {
   "全部 {0} 个": "Semua {0}",
   "已选 {0} / {1} 个": "{0} dari {1} terpilih",
   "收起": "Ciutkan",
+  "展开全文": "Baca selengkapnya",
   "选择账号": "Pilih akun",
   "已登录": "Sudah login",
   "未登录": "Belum login",

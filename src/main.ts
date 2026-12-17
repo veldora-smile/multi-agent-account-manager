@@ -844,6 +844,27 @@ const expandedEmptyMembers = new Set<string>();
  * final/summary stays expanded. Per-message expansion is session-only;
  * the global switch persists in localStorage. */
 const expandedReviewMsgIds = new Set<string>();
+/** Stack v0.5.70 (read more): long messages (> 500 chars of displayed
+ * text) fold to 12 lines via CSS max-height — the full text stays in
+ * the DOM (markdown/copy/select never see a truncated source), only
+ * the text div is clipped, media/quote/time siblings stay visible.
+ * Expansion is session-only (user decision), keyed by scope:
+ * group:<groupId>:<msgId> / direct:<chatKey>:<msgId>. A message that
+ * finishes streaming folds immediately; while streaming it never
+ * folds. */
+const expandedLongMsgIds = new Set<string>();
+const LONG_MSG_FOLD_CHARS = 500;
+/** Stack v0.5.70 (read more): pure fold decision — eligible already
+ * encodes the caller gates (assistant status done, no active search,
+ * review-stage collapse not owning the message). Pure, Node-tested. */
+function decideLongMsgFold(
+  textLength: number,
+  eligible: boolean,
+  expanded: boolean
+): "none" | "folded" | "expanded" {
+  if (!eligible || textLength <= LONG_MSG_FOLD_CHARS) return "none";
+  return expanded ? "expanded" : "folded";
+}
 const REVIEW_STAGES_KEY = "maam_show_review_stages_v1";
 let showReviewStages = false;
 try {
@@ -1919,6 +1940,14 @@ function spotlightHtmlForRow(row: HTMLElement): string {
   // many times openSheet runs.
   clone.style.visibility = "";
   if (clone.style.display === "none") clone.style.display = "";
+  // Stack v0.5.70 (read more): the clone always shows the FULL text —
+  // strip the fold clip and drop the toggle button, or select-all in
+  // the sheet would hide its lower handle under the fold. One place,
+  // covers group + direct clones.
+  clone
+    .querySelectorAll(".group-msg-text.is-folded")
+    .forEach((el) => el.classList.remove("is-folded"));
+  clone.querySelectorAll("[data-long-msg-toggle]").forEach((el) => el.remove());
   clone.querySelectorAll("video").forEach((v) => {
     v.removeAttribute("src");
     v.removeAttribute("autoplay");
@@ -14220,7 +14249,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
                         ${userMediaHtml}
                         ${fileCardsHtml}
                         ${renderDirectReplyQuote(msg)}
-                        ${displayText.trim() ? `<div class="group-msg-text md-rendered">${renderMessageTextWithMentions(displayText, [])}</div>` : ""}
+                        ${displayText.trim() ? renderFoldableMessageText({ foldKey: `direct:${draftKey}:${msg.id}`, text: displayText, memberAliases: [], eligible: q === "" }) : ""}
                         ${bubbleTimeHtml(msg)}
                       </div>
                     </div>
@@ -14245,7 +14274,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
               const mediaHtml = renderGroupMessageMedia(msg.media ?? [], msg.id);
               const bodyContent =
                 msg.content.trim() || mediaHtml
-                  ? `${msg.content.trim() ? `<div class="group-msg-text md-rendered${streamInClass(msg)}">${renderMessageTextWithMentions(msg.content, [])}</div>` : ""}${mediaHtml}`
+                  ? `${msg.content.trim() ? renderFoldableMessageText({ foldKey: `direct:${draftKey}:${msg.id}`, text: msg.content, memberAliases: [], eligible: msg.status === "done" && q === "", extraClass: streamInClass(msg) }) : ""}${mediaHtml}`
                   : msg.status === "sending"
                     ? `<div class="group-msg-pending">${tHtml("已建立连接，正在思考…")}${thinkingDotsHtml()}</div>`
                     : msg.status === "streaming"
@@ -16474,6 +16503,47 @@ function stripNgobrolMarkerForDisplay(content: string): string {
 // and evict naturally; the cap bounds memory.
 const markdownRenderCache = new Map<string, string>();
 const MARKDOWN_RENDER_CACHE_MAX = 300;
+
+/** Stack v0.5.70 (read more): the one foldable text block used by all
+ * four render points (group user/assistant, direct user/assistant —
+ * API/CLI share the direct/group assistant paths). The toggle button
+ * is a SIBLING of the text div, never inside it, so copy/select-all
+ * of the text does not drag the label along. extraClass carries the
+ * streaming fade-in class when the caller has one. */
+function renderFoldableMessageText(opts: {
+  foldKey: string;
+  text: string;
+  memberAliases: string[];
+  eligible: boolean;
+  extraClass?: string;
+}): string {
+  const state = decideLongMsgFold(
+    opts.text.length,
+    opts.eligible,
+    expandedLongMsgIds.has(opts.foldKey)
+  );
+  const foldedClass = state === "folded" ? " is-folded" : "";
+  const textHtml = `<div class="group-msg-text md-rendered${opts.extraClass ?? ""}${foldedClass}">${renderMessageTextWithMentions(opts.text, opts.memberAliases)}</div>`;
+  if (state === "none") return textHtml;
+  const label = state === "folded" ? t("展开全文") : t("收起");
+  return `${textHtml}<button class="group-msg-read-more" type="button" data-long-msg-toggle="${escapeHtml(opts.foldKey)}" aria-expanded="${state === "expanded" ? "true" : "false"}">${escapeHtml(label)}</button>`;
+}
+
+/** Stack v0.5.70 (read more): a bubble that starts streaming again
+ * (retry of a done+folded message) is patched in place by the
+ * stream-chunk paths, which only swap the text node's innerHTML —
+ * without this the is-folded clip + toggle button would survive
+ * into the streaming render. Full renders already re-decide via
+ * decideLongMsgFold (status !== done is never eligible). */
+function unfoldStreamingBubble(textEl: HTMLElement): void {
+  textEl.classList.remove("is-folded");
+  // The toggle is the text div's sibling inside the bubble (see
+  // renderFoldableMessageText); drop it in folded AND expanded state.
+  textEl.parentElement
+    ?.querySelector(":scope > [data-long-msg-toggle]")
+    ?.remove();
+}
+
 function renderMessageTextWithMentions(content: string, memberAliases: string[]): string {
   const cacheKey = `${getLanguage()}\u0000${memberAliases.join("\u0001")}\u0000${content}`;
   const cached = markdownRenderCache.get(cacheKey);
@@ -17189,7 +17259,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                     <div class="group-bubble user">
                       ${targetSummary}
                       ${renderGroupReplyQuote(msg)}
-                      <div class="group-msg-text md-rendered">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>
+                      ${renderFoldableMessageText({ foldKey: `group:${activeGroup.id}:${msg.id}`, text: msg.content, memberAliases, eligible: groupQ === "" })}
                       ${bubbleTimeHtml(msg)}
                     </div>
                   </div>
@@ -17296,7 +17366,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                 : t("{0} 正在输入…", senderDisplayName);
             const bodyContent =
               msg.content.trim() || mediaHtml
-                ? `${msg.content.trim() ? `<div class="group-msg-text md-rendered${streamInClass(msg)}">${renderMessageTextWithMentions(msg.content, memberAliases)}</div>` : ""}${mediaHtml}`
+                ? `${msg.content.trim() ? renderFoldableMessageText({ foldKey: `group:${activeGroup.id}:${msg.id}`, text: msg.content, memberAliases, eligible: msg.status === "done" && groupQ === "" && !(isReviewStageMsg && reviewRoundFinished && !showReviewStages), extraClass: streamInClass(msg) }) : ""}${mediaHtml}`
                 : msg.status === "queued"
                   ? `<div class="group-msg-pending">${tHtml("正在协调成员次序，稍后接入发言…")}${thinkingDotsHtml()}</div>`
                   : msg.status === "sending"
@@ -18048,6 +18118,8 @@ function tryUpdateStreamingBubblesInPlace(
     // No text node yet (still showing the "typing…" pending state) or a
     // collapsed review bubble — fall back to a full render.
     if (!textEl) return false;
+    // Stack v0.5.70 (read more): streaming again (retry) — unfold.
+    unfoldStreamingBubble(textEl);
     targets.push({ el: textEl, content: ch.content });
   }
   // Stack v0.5.65 (perf): one markdown parse per animation frame.
@@ -20256,10 +20328,23 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     el.addEventListener("click", () => {
       const targetId = el.dataset.directQuoteTarget;
       if (!targetId) return;
-      const target = document.querySelector<HTMLElement>(
+      let target = document.querySelector<HTMLElement>(
         `.group-msg[data-msg-id="${CSS.escape(targetId)}"]`
       );
       if (!target) return;
+      // Stack v0.5.70 (read more): jumping to a folded original
+      // expands it first — the quoted fragment may sit below the
+      // fold. Only re-render when it is actually folded.
+      const chatKey = el.closest<HTMLElement>("[data-direct-chat-key]")
+        ?.dataset.directChatKey;
+      if (chatKey && target.querySelector(".group-msg-text.is-folded")) {
+        expandedLongMsgIds.add(`direct:${chatKey}:${targetId}`);
+        rerenderPreservingScroll();
+        target =
+          document.querySelector<HTMLElement>(
+            `.group-msg[data-msg-id="${CSS.escape(targetId)}"]`
+          ) ?? target;
+      }
       target.scrollIntoView({ behavior: "smooth", block: "center" });
       target.classList.add("direct-quote-flash");
       window.setTimeout(() => target.classList.remove("direct-quote-flash"), 1200);
@@ -21150,6 +21235,34 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             `[data-media-collapse="${CSS.escape(key)}"]`
           )
           ?.closest<HTMLElement>(".group-media-collapse") ?? null,
+        fromPx
+      );
+    });
+  });
+  // Stack v0.5.70 (read more): expand/collapse one folded long
+  // message — same pattern as the media-collapse toggle above. The
+  // button sits inside a long-press/swipe bubble, so touchstart and
+  // contextmenu must not bubble into the bubble gestures.
+  document.querySelectorAll<HTMLElement>("[data-long-msg-toggle]").forEach((btn) => {
+    btn.addEventListener("touchstart", (e) => e.stopPropagation(), {
+      passive: true,
+    });
+    btn.addEventListener("contextmenu", (e) => e.stopPropagation());
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const key = btn.dataset.longMsgToggle;
+      if (!key) return;
+      const row = btn.closest<HTMLElement>(".group-msg");
+      const fromPx = row?.getBoundingClientRect().height ?? 0;
+      if (expandedLongMsgIds.has(key)) expandedLongMsgIds.delete(key);
+      else expandedLongMsgIds.add(key);
+      rerenderPreservingScroll();
+      animateExpandHeight(
+        row?.dataset.msgId
+          ? document.querySelector<HTMLElement>(
+              `.group-msg[data-msg-id="${CSS.escape(row.dataset.msgId)}"]`
+            )
+          : null,
         fromPx
       );
     });
@@ -27873,6 +27986,10 @@ async function bootstrap(): Promise<void> {
           `.group-msg[data-msg-id="${CSS.escape(chunk.msgId)}"] .group-msg-text`
         );
         if (textEl) {
+          // Stack v0.5.70 (read more): streaming again (retry of a
+          // done+folded message) — the in-place patch only swaps
+          // innerHTML, so drop the fold clip + toggle explicitly.
+          unfoldStreamingBubble(textEl);
           pendingStreamBubbleHtml.set(textEl, {
             content: chunk.content,
             memberAliases: [],

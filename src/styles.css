@@ -4328,6 +4328,37 @@ body {
   word-break: break-word;
 }
 
+/* Stack v0.5.70 (read more): long messages fold to 12 lines by
+   clipping the text div only — full text stays in the DOM, and
+   media/file-card/quote/time siblings are never clipped. The fade
+   mask softens the cut line. The toggle is a sibling button (never
+   inside the text div) with a >= 32 px touch target; color inherits
+   so it reads on both the assistant bubble and the user bubble. */
+.group-msg-text.is-folded {
+  max-height: calc(1.56em * 12);
+  overflow: hidden;
+  -webkit-mask-image: linear-gradient(
+    to bottom,
+    black calc(100% - 24px),
+    transparent
+  );
+  mask-image: linear-gradient(to bottom, black calc(100% - 24px), transparent);
+}
+.group-msg-read-more {
+  display: inline-flex;
+  align-items: center;
+  min-height: 32px;
+  padding: 2px 0 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 13px;
+  font-weight: 650;
+  opacity: 0.85;
+  cursor: pointer;
+}
+
 .group-msg-text.md-rendered > :first-child {
   margin-top: 0;
 }
