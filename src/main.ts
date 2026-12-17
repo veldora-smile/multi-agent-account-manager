@@ -832,7 +832,7 @@ function ensureXiaodouQrLifecycle(
         clearXiaodouAuthDrafts();
         cueStageError = "";
         if (res.snapshot) {
-          snapshot = res.snapshot;
+          acceptSnapshot(res.snapshot);
         }
         rerenderPreservingScroll();
         return;
@@ -3400,6 +3400,18 @@ systemDarkQuery.addEventListener("change", () => {
 });
 
 let snapshot: ManagerSnapshot | null = null;
+/** Stack v0.5.73 tahap 8: highest backend snapshot seq applied.
+ * A command return built before a newer event snapshot must not
+ * overwrite it (the slow-command-clobbers-fresh-state race). Local
+ * optimistic spreads keep the same seq and bypass this on purpose. */
+let lastAppliedSnapshotSeq = 0;
+function acceptSnapshot(next: ManagerSnapshot): boolean {
+  const seq = next.seq ?? 0;
+  if (seq > 0 && seq < lastAppliedSnapshotSeq) return false;
+  if (seq > lastAppliedSnapshotSeq) lastAppliedSnapshotSeq = seq;
+  snapshot = next;
+  return true;
+}
 let modal: ModalMode = { kind: "none" };
 let optimisticSwitching: AccountKey | null = null;
 let busy = false;
@@ -3768,7 +3780,7 @@ async function applyFrontendUiZoom(zoomPercent: number, persist: boolean): Promi
       persist,
     });
     if (persist) {
-      snapshot = nextSnap;
+      acceptSnapshot(nextSnap);
       syncViewModeFromSnapshot(nextSnap);
       if (modal.kind === "settings") {
         modal.uiZoomPercent = clamped;
@@ -4940,6 +4952,115 @@ let ptrRefreshing = false;
  * Contacts tab refresh button (same trigger_quota_sync as the
  * Messages pull-to-refresh). */
 let contactsRefreshing = false;
+
+/** Stack v0.5.73 tahap 8: honest refresh outcome from the backend
+ * `quota-sync-done` event. Spinners stop on this event (25 s timeout
+ * is only a guard); the summary line shows briefly in the PTR
+ * indicator / dashboard, with the last-checked time. */
+interface QuotaSyncDoneEvent {
+  ok: number;
+  failed: number;
+  skipped: number;
+  checkedAtMs: number;
+  manual: boolean;
+}
+let quotaSyncSummary: QuotaSyncDoneEvent | null = null;
+let quotaSyncSummaryUntilMs = 0;
+let quotaSyncSummaryTimer: number | null = null;
+const quotaSyncWaiters: Array<(e: QuotaSyncDoneEvent | null) => void> = [];
+
+/** Wait for the next quota-sync-done (register BEFORE invoking
+ * trigger_quota_sync so a fast run cannot race past). Resolves null
+ * on the 25 s guard timeout. */
+function waitQuotaSyncDone(): Promise<QuotaSyncDoneEvent | null> {
+  return new Promise((resolve) => {
+    const timer = window.setTimeout(() => {
+      const idx = quotaSyncWaiters.indexOf(done);
+      if (idx >= 0) quotaSyncWaiters.splice(idx, 1);
+      resolve(null);
+    }, 25000);
+    const done = (e: QuotaSyncDoneEvent | null) => {
+      window.clearTimeout(timer);
+      resolve(e);
+    };
+    quotaSyncWaiters.push(done);
+  });
+}
+
+function quotaSyncSummaryText(e: QuotaSyncDoneEvent): string {
+  const time = new Date(e.checkedAtMs).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  const parts = [t("Quota checked {0}: {1} ok", time, e.ok)];
+  if (e.failed > 0) parts.push(t("{0} failed", e.failed));
+  if (e.skipped > 0) parts.push(t("{0} skipped (fresh)", e.skipped));
+  return parts.join(" · ");
+}
+
+function quotaLastCheckedText(state: ManagerSnapshot): string {
+  const ms = quotaSyncSummary?.checkedAtMs ?? state.quotaLastCheckedMs ?? 0;
+  if (!ms) return "";
+  const time = new Date(ms).toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  return t("Last checked {0}", time);
+}
+
+/** Stack v0.5.73 tahap 8: update info lives OUTSIDE the About modal
+ * (badge on Me / bottom nav / desktop rail). Cached in localStorage;
+ * the silent startup check runs at most once per ~6 h. No
+ * auto-install — badge + release-page link only. */
+const STACK_UPDATE_CACHE_KEY = "stack_update_cache_v1";
+const STACK_UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1000;
+let stackUpdateInfo: StackUpdateCheckResult | null = null;
+let stackUpdateCheckedAtMs = 0;
+try {
+  const raw = localStorage.getItem(STACK_UPDATE_CACHE_KEY);
+  if (raw) {
+    const parsed = JSON.parse(raw) as {
+      checkedAtMs?: number;
+      result?: StackUpdateCheckResult;
+    };
+    if (parsed.result && typeof parsed.checkedAtMs === "number") {
+      stackUpdateInfo = parsed.result;
+      stackUpdateCheckedAtMs = parsed.checkedAtMs;
+    }
+  }
+} catch {
+  // Corrupt cache = no badge until the next check.
+}
+function storeStackUpdateInfo(result: StackUpdateCheckResult): void {
+  stackUpdateInfo = result;
+  stackUpdateCheckedAtMs = Date.now();
+  try {
+    localStorage.setItem(
+      STACK_UPDATE_CACHE_KEY,
+      JSON.stringify({ checkedAtMs: stackUpdateCheckedAtMs, result })
+    );
+  } catch {
+    // Storage full/blocked: badge still works this session.
+  }
+}
+function stackUpdateAvailable(): boolean {
+  if (!stackUpdateInfo?.hasUpdate || stackUpdateInfo.feedUnreachable) {
+    return false;
+  }
+  // A cache written before installing that very update must not keep
+  // badging: only badge when latest is strictly above the running
+  // version (numeric x.y.z compare, mirroring the backend).
+  const parts = (v: string) =>
+    v.replace(/^v/i, "").split(".").map((n) => parseInt(n, 10) || 0);
+  const cur = parts(__STACK_VERSION__);
+  const latest = parts(stackUpdateInfo.latestVersion);
+  for (let i = 0; i < 3; i++) {
+    if ((latest[i] ?? 0) !== (cur[i] ?? 0)) {
+      return (latest[i] ?? 0) > (cur[i] ?? 0);
+    }
+  }
+  return false;
+}
 
 /** Quick tasks (Stack v0.5.4): chips on Messages prefill the group composer. */
 const QUICK_TASKS: Array<{ id: string; label: string; template: string; mode: GroupWorkflowMode }> = [
@@ -6796,9 +6917,10 @@ function renderDesktopLeftRail(state: ManagerSnapshot): string {
           ${themeIcon(themeMode)}
           <span>${themeLabel(themeMode)}</span>
         </button>
-        <button id="check-update-btn" class="wx-rail-util-btn" title="${tHtml("About Stack")}" type="button">
+        <button id="check-update-btn" class="wx-rail-util-btn update-trigger-btn ${stackUpdateAvailable() ? "has-update" : ""}" title="${stackUpdateAvailable() && stackUpdateInfo ? tHtml("Update available: v{0}", escapeHtml(stackUpdateInfo.latestVersion)) : tHtml("About Stack")}" type="button">
           ${ICON_UPDATE}
           <span>${tHtml("About Stack")}</span>
+          ${stackUpdateAvailable() ? `<span class="update-dot" aria-hidden="true"></span>` : ""}
         </button>
         <button id="community-btn" class="wx-rail-util-btn" title="${tHtml("Telegram community")}" type="button">
           ${ICON_COMMUNITY}
@@ -11017,9 +11139,9 @@ async function setModal(next: ModalMode): Promise<void> {
   modal = next;
   if (wasActive !== isActive) {
     try {
-      snapshot = await invoke<ManagerSnapshot>("set_modal_active", {
+      acceptSnapshot(await invoke<ManagerSnapshot>("set_modal_active", {
         active: isActive,
-      });
+      }));
     } catch (err) {
       if (snapshot) {
         snapshot = { ...snapshot, notice: String(err) };
@@ -11105,7 +11227,7 @@ async function callCommand(
     try {
       const nextSnap = await invoke<ManagerSnapshot>(cmd, args);
       if (myGen !== navSwitchGen) return true;
-      snapshot = nextSnap;
+      acceptSnapshot(nextSnap);
       syncViewModeFromSnapshot(snapshot);
       return true;
     } catch (err) {
@@ -11124,7 +11246,7 @@ async function callCommand(
   }
   if (isGroupSendCmd) {
     try {
-      snapshot = await invoke<ManagerSnapshot>(cmd, args);
+      acceptSnapshot(await invoke<ManagerSnapshot>(cmd, args));
       syncViewModeFromSnapshot(snapshot);
       return true;
     } catch (err) {
@@ -11198,9 +11320,9 @@ async function callCommand(
     ) {
       const res = raw as UpsertExternalAgentResult;
       lastUpsertedExternalAgentId = res.id;
-      snapshot = res.snapshot;
+      acceptSnapshot(res.snapshot);
     } else {
-      snapshot = raw as ManagerSnapshot;
+      acceptSnapshot(raw as ManagerSnapshot);
     }
     syncViewModeFromSnapshot(snapshot);
   };
@@ -11302,10 +11424,12 @@ function renderUpdateModal(): string {
   ];
   const list = (items: string[]) =>
     `<ul class="about-list">${items.map((i) => `<li>${tHtml(i)}</li>`).join("")}</ul>`;
-  // Stack v0.5.71 tahap 5: real update check (the Rust
-  // check_stack_update command + fork feed existed with no caller).
+  // Stack v0.5.71 tahap 5: real update check. Stack v0.5.73 tahap
+  // 8: the modal opens with the cached/startup result already
+  // showing (badge state lives outside the modal); the button is a
+  // forced re-check.
   const upd = modal.kind === "update" ? modal : null;
-  const updResult = upd?.updateCheckResult ?? null;
+  const updResult = upd?.updateCheckResult ?? stackUpdateInfo;
   const updStatus = upd?.updateCheckBusy
     ? ""
     : upd?.updateCheckError
@@ -14587,6 +14711,11 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
             </div>
             <button id="dash-refresh-all-btn" class="btn primary" type="button" ${dModal.refreshingAll ? "disabled" : ""}>${dModal.refreshingAll ? t("刷新中...") : t("刷新全部额度")}</button>
           </div>
+          ${quotaSyncSummary
+            ? `<div class="dash-quota-sync-status" aria-live="polite">${escapeHtml(quotaSyncSummaryText(quotaSyncSummary))}</div>`
+            : quotaLastCheckedText(state)
+              ? `<div class="dash-quota-sync-status">${escapeHtml(quotaLastCheckedText(state))}</div>`
+              : ""}
           <div class="dash-kpi-grid">
             <div class="dash-kpi-card">
               <div class="dash-kpi-label">${tHtml("总账号")}</div>
@@ -15150,6 +15279,27 @@ function renderMobileQuickMenu(state: ManagerSnapshot): string {
   `;
 }
 
+/** Stack v0.5.73 tahap 8: shared pull-to-refresh indicator for the
+ * Messages and Contacts lists. Transform-driven overlay (CSS), so
+ * pulling never thrashes layout height. After a manual run finishes
+ * it briefly shows the honest summary (ok/failed/skipped + time). */
+function renderPtrIndicatorHtml(): string {
+  const refreshing = ptrRefreshing || contactsRefreshing;
+  const showSummary =
+    !refreshing &&
+    quotaSyncSummary !== null &&
+    quotaSyncSummary.manual &&
+    Date.now() < quotaSyncSummaryUntilMs;
+  return `
+    <div class="ptr-indicator ${refreshing ? "refreshing" : ""} ${showSummary ? "summary" : ""}" aria-live="polite">
+      ${refreshing
+        ? `<span class="ptr-spinner"></span><span>${tHtml("正在同步额度…")}</span>`
+        : showSummary && quotaSyncSummary
+          ? `<span>${escapeHtml(quotaSyncSummaryText(quotaSyncSummary))}</span>`
+          : `<span>${tHtml("继续下拉刷新")}</span>`}
+    </div>`;
+}
+
 function renderMobileMessagesTab(state: ManagerSnapshot): string {
   const conflictsHtml = renderConflictsHtml(state);
   // Stack v0.5.6 (item 2): verification banner for accounts whose session
@@ -15521,11 +15671,7 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     ${conflictsHtml}
     ${verifyBannerHtml}
     ${renderChatSelectBar()}
-    <div class="ptr-indicator ${ptrRefreshing ? "refreshing" : ""}">
-      ${ptrRefreshing
-        ? `<span class="ptr-spinner"></span><span>${tHtml("正在同步额度…")}</span>`
-        : `<span>${tHtml("继续下拉刷新")}</span>`}
-    </div>
+    ${renderPtrIndicatorHtml()}
     <div class="mobile-im-scroll">${bodyHtml}</div>
   `;
 }
@@ -15755,6 +15901,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
       ${mobileContactQuery ? `<button id="mobile-contact-search-clear" class="mini-link-btn" type="button">${tHtml("清空")}</button>` : ""}
     </div>
     ${conflictsHtml}
+    ${renderPtrIndicatorHtml()}
     <div class="mobile-im-scroll">
       <div class="qq-group-list">
         ${contactsBodyHtml}
@@ -15902,8 +16049,9 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-icon">${ICON_UPDATE}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("About Stack")}</span>
-              <span class="me-cell-sub">v${escapeHtml(__STACK_VERSION__)}</span>
+              <span class="me-cell-sub">v${escapeHtml(__STACK_VERSION__)}${stackUpdateAvailable() && stackUpdateInfo ? ` · ${tHtml("Update available: v{0}", escapeHtml(stackUpdateInfo.latestVersion))}` : ""}</span>
             </span>
+            ${stackUpdateAvailable() && stackUpdateInfo ? `<span class="me-update-badge">v${escapeHtml(stackUpdateInfo.latestVersion)}</span>` : ""}
             <span class="me-cell-arrow">›</span>
           </button>
           <button id="community-btn" class="me-cell" type="button">
@@ -20646,7 +20794,7 @@ function render(): void {
               <span class="mobile-nav-label">${tHtml("联系人")}</span>
             </button>
             <button class="mobile-nav-item ${mobileTab === "me" ? "active" : ""}" data-mobile-tab="me" type="button">
-              <span class="mobile-nav-icon">${ICON_ME}</span>
+              <span class="mobile-nav-icon">${ICON_ME}${stackUpdateAvailable() ? `<span class="update-dot" aria-hidden="true"></span>` : ""}</span>
               <span class="mobile-nav-label">${tHtml("我")}</span>
             </button>
           </nav>
@@ -21169,51 +21317,32 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
-  // Stack v0.5.6 (item 8): pull down on the Messages list to refresh
-  // quotas live. Only fires from the very top of the list; the indicator
-  // grows with the pull, and releasing past the threshold calls
-  // trigger_quota_sync (real sync for all accounts — never a webview).
+  // Stack v0.5.6 (item 8) + v0.5.73 tahap 8: pull down on the
+  // Messages OR Contacts list to refresh quotas live. Only fires
+  // from the very top; the indicator follows the finger via
+  // transform (no layout-height thrash), the tracked finger is
+  // locked by identifier, a horizontally dominant swipe cancels,
+  // and touchend flushes the final distance instead of trusting a
+  // possibly-unfired rAF. The spinner stops on the backend
+  // quota-sync-done event (25 s guard), not on command return.
   const ptrScrollEl = document.querySelector<HTMLElement>(".mobile-im-scroll");
   const ptrIndicatorEl = document.querySelector<HTMLElement>(".ptr-indicator");
-  if (ptrScrollEl && ptrIndicatorEl && !ptrRefreshing) {
+  if (ptrScrollEl && ptrIndicatorEl && !ptrRefreshing && !contactsRefreshing) {
+    let ptrTouchId: number | null = null;
+    let ptrStartX = 0;
     let ptrStartY = 0;
     let ptrPulling = false;
     let ptrDist = 0;
-    // Stack v0.5.7 (item 6): the old handler wrote style.height +
-    // replaceChildren on EVERY touchmove (layout thrash = the "ngadat"
-    // pull). Now moves only record the latest pull; one rAF per frame
-    // applies it, and only when the height/label actually changed.
     let ptrRafId = 0;
     let ptrPendingDy = 0;
-    let ptrLastHeight = -1;
+    let ptrLastTransform = "";
     let ptrLastReady: boolean | null = null;
-    const ptrReset = () => {
-      ptrPulling = false;
-      ptrDist = 0;
-      ptrPendingDy = 0;
-      ptrLastHeight = -1;
-      ptrLastReady = null;
-      if (ptrRafId) {
-        cancelAnimationFrame(ptrRafId);
-        ptrRafId = 0;
-      }
-      // Stack v0.5.46 (motion): no height transition while pulling
-      // (the indicator sticks to the finger); the transition exists
-      // only for this snap-back.
-      ptrIndicatorEl.classList.add("ptr-snap");
-      ptrIndicatorEl.style.height = "";
-      window.setTimeout(() => ptrIndicatorEl.classList.remove("ptr-snap"), 200);
-      ptrIndicatorEl.classList.remove("ready");
-      ptrIndicatorEl.querySelector("span:last-child")?.replaceChildren(t("继续下拉刷新"));
-    };
-    const ptrApplyFrame = () => {
-      ptrRafId = 0;
-      if (!ptrPulling) return;
-      ptrDist = Math.min(Math.max(ptrPendingDy, 0) * 0.6, 72);
-      const heightPx = Math.round(ptrDist);
-      if (heightPx !== ptrLastHeight) {
-        ptrLastHeight = heightPx;
-        ptrIndicatorEl.style.height = heightPx > 0 ? `${heightPx}px` : "";
+    const ptrApplyDist = (dy: number) => {
+      ptrDist = Math.min(Math.max(dy, 0) * 0.6, 72);
+      const transform = `translateY(${Math.round(ptrDist - 44)}px)`;
+      if (transform !== ptrLastTransform) {
+        ptrLastTransform = transform;
+        ptrIndicatorEl.style.transform = transform;
       }
       const ready = ptrDist >= 56;
       if (ready !== ptrLastReady) {
@@ -21224,15 +21353,54 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           ?.replaceChildren(t(ready ? "松开立即刷新" : "继续下拉刷新"));
       }
     };
+    const ptrReset = () => {
+      ptrPulling = false;
+      ptrTouchId = null;
+      ptrDist = 0;
+      ptrPendingDy = 0;
+      ptrLastTransform = "";
+      ptrLastReady = null;
+      if (ptrRafId) {
+        cancelAnimationFrame(ptrRafId);
+        ptrRafId = 0;
+      }
+      // No transition while pulling (sticks to the finger); the
+      // transition exists only for this snap-back.
+      ptrIndicatorEl.classList.add("ptr-snap");
+      ptrIndicatorEl.style.transform = "";
+      window.setTimeout(() => ptrIndicatorEl.classList.remove("ptr-snap"), 200);
+      ptrIndicatorEl.classList.remove("ready");
+      ptrIndicatorEl.querySelector("span:last-child")?.replaceChildren(t("继续下拉刷新"));
+    };
+    const ptrApplyFrame = () => {
+      ptrRafId = 0;
+      if (!ptrPulling) return;
+      ptrApplyDist(ptrPendingDy);
+    };
+    const ptrTrackedTouch = (e: TouchEvent): Touch | null => {
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        if (e.changedTouches[i].identifier === ptrTouchId) {
+          return e.changedTouches[i];
+        }
+      }
+      return null;
+    };
     ptrScrollEl.addEventListener(
       "touchstart",
       (e) => {
-        if (ptrScrollEl.scrollTop <= 0 && !ptrRefreshing) {
-          ptrStartY = e.changedTouches[0].clientY;
+        if (ptrScrollEl.scrollTop <= 0 && !ptrRefreshing && ptrTouchId === null) {
+          const touch = e.changedTouches[0];
+          ptrTouchId = touch.identifier;
+          ptrStartX = touch.clientX;
+          ptrStartY = touch.clientY;
           ptrPulling = true;
           holdSnapshotRenders(400); // 0.5.48 (A): indicator sticks to finger
           ptrDist = 0;
           ptrIndicatorEl.classList.remove("ptr-snap");
+          ptrIndicatorEl.classList.remove("summary");
+          ptrIndicatorEl
+            .querySelector("span:last-child")
+            ?.replaceChildren(t("继续下拉刷新"));
         }
       },
       { passive: true }
@@ -21241,13 +21409,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       "touchmove",
       (e) => {
         if (!ptrPulling) return;
-        const dy = e.changedTouches[0].clientY - ptrStartY;
+        const touch = ptrTrackedTouch(e);
+        if (!touch) return;
+        const dx = touch.clientX - ptrStartX;
+        const dy = touch.clientY - ptrStartY;
+        // Horizontally dominant = swipe, not a pull: hand it back.
+        if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy)) {
+          ptrReset();
+          return;
+        }
         if (dy > 0 && ptrScrollEl.scrollTop <= 0) {
           e.preventDefault();
           holdSnapshotRenders(400); // 0.5.48 (A)
           ptrPendingDy = dy;
           if (!ptrRafId) ptrRafId = requestAnimationFrame(ptrApplyFrame);
-        } else {
+        } else if (dy <= 0) {
           ptrReset();
         }
       },
@@ -21255,29 +21431,36 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     );
     ptrScrollEl.addEventListener(
       "touchend",
-      async () => {
+      async (e) => {
         if (!ptrPulling) return;
+        const touch = ptrTrackedTouch(e);
+        // Flush: the final finger position decides, even if the
+        // last rAF never fired.
+        if (touch) ptrApplyDist(touch.clientY - ptrStartY);
         const shouldRefresh = ptrDist >= 56;
         ptrReset();
         if (!shouldRefresh) return;
         ptrRefreshing = true;
         render();
+        const done = waitQuotaSyncDone();
         try {
-          // Stack v0.5.7 (item 6): don't block the UI on the full sync —
-          // the backend already returns after spawning per-account
-          // refreshes, and the spinner stops on done OR on timeout.
-          await Promise.race([
-            callCommand("trigger_quota_sync"),
-            new Promise((resolve) => window.setTimeout(resolve, 25000)),
-          ]);
-        } finally {
-          ptrRefreshing = false;
-          render();
+          acceptSnapshot(await invoke<ManagerSnapshot>("trigger_quota_sync"));
+        } catch {
+          // The done event / guard timeout still settles the spinner.
         }
+        await done;
+        ptrRefreshing = false;
+        render();
       },
       { passive: true }
     );
-    ptrScrollEl.addEventListener("touchcancel", ptrReset, { passive: true });
+    ptrScrollEl.addEventListener(
+      "touchcancel",
+      (e) => {
+        if (ptrTrackedTouch(e)) ptrReset();
+      },
+      { passive: true }
+    );
   }
 
   document.querySelectorAll<HTMLElement>("[data-quick-action]").forEach((btn) => {
@@ -21348,24 +21531,23 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     rerenderPreservingScroll();
   });
 
-  // Stack v0.5.14 (Kontak refresh): live quota sync for all accounts
-  // from the Contacts tab — the bars currently show the last cached
-  // probe. Same trigger_quota_sync as the Messages pull-to-refresh
-  // (real sync, never a webview); the spinner stops on done OR on a
-  // 25 s timeout, same as PTR.
+  // Stack v0.5.14 (Kontak refresh) + v0.5.73 tahap 8: live quota
+  // sync for all accounts from the Contacts tab. The spinner stops
+  // on the backend quota-sync-done event (25 s guard), and the PTR
+  // indicator shows the honest summary afterwards.
   document.querySelector("#mobile-contacts-refresh-btn")?.addEventListener("click", async () => {
     if (contactsRefreshing) return;
     contactsRefreshing = true;
     render();
+    const done = waitQuotaSyncDone();
     try {
-      await Promise.race([
-        callCommand("trigger_quota_sync"),
-        new Promise((resolve) => window.setTimeout(resolve, 25000)),
-      ]);
-    } finally {
-      contactsRefreshing = false;
-      render();
+      acceptSnapshot(await invoke<ManagerSnapshot>("trigger_quota_sync"));
+    } catch {
+      // The done event / guard timeout still settles the spinner.
     }
+    await done;
+    contactsRefreshing = false;
+    render();
   });
 
   document.querySelector("#mobile-goto-contacts-btn")?.addEventListener("click", () => {
@@ -25218,7 +25400,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     // without an app restart.
     void syncNativeLanguage().then(async () => {
       try {
-        snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+        acceptSnapshot(await invoke<ManagerSnapshot>("get_manager_state"));
       } catch {
         // keep the current snapshot — language already applied locally
       }
@@ -25407,7 +25589,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         pairCode: cur.serverPairCodeDraft.trim(),
         passphrase: cur.serverPassDraft,
       });
-      snapshot = res.snapshot;
+      acceptSnapshot(res.snapshot);
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.serverHint = res.message;
@@ -25434,7 +25616,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     render();
     try {
       const res = await invoke<SyncServerActionResult>("push_sync_server");
-      snapshot = res.snapshot;
+      acceptSnapshot(res.snapshot);
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) cur.serverHint = res.message;
     } catch (err) {
@@ -25459,7 +25641,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const res = await invoke<SyncPullPreviewResult>("preview_pull_sync_server", {
         passphrase: cur.serverPassDraft,
       });
-      snapshot = res.snapshot;
+      acceptSnapshot(res.snapshot);
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) cur.serverDiff = res.diff;
     } catch (err) {
@@ -25480,7 +25662,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     render();
     try {
       const res = await invoke<SyncServerActionResult>("confirm_pull_sync_server");
-      snapshot = res.snapshot;
+      acceptSnapshot(res.snapshot);
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.serverHint = res.message;
@@ -25609,7 +25791,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         passphrase: cur.webdavSyncPassDraft,
         includeProxy: cur.includeProxy,
       });
-      snapshot = res.snapshot;
+      acceptSnapshot(res.snapshot);
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.importSummary = res.summary;
@@ -25648,7 +25830,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.webdavHint = undefined;
     render();
     try {
-      snapshot = await invoke<ManagerSnapshot>("update_webdav_auto_sync", {
+      acceptSnapshot(await invoke<ManagerSnapshot>("update_webdav_auto_sync", {
         url: cur.webdavUrlDraft.trim(),
         username: cur.webdavUserDraft.trim(),
         password: cur.webdavPassDraft,
@@ -25658,7 +25840,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         autoPullOnStartup: cur.webdavAutoPullStartup,
         autoPushIntervalMins: cur.webdavAutoIntervalMins,
         autoIncludeProxy: cur.webdavAutoIncludeProxy,
-      });
+      }));
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.webdavHint = t("自动同步设置已保存");
@@ -25850,7 +26032,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         passphrase: parsedPass,
         includeProxy: cur.includeProxy,
       });
-      snapshot = res.snapshot;
+      acceptSnapshot(res.snapshot);
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.importSummary = res.summary;
@@ -25879,7 +26061,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         passphrase: cur.lanPullPassDraft.trim(),
         includeProxy: cur.includeProxy,
       });
-      snapshot = res.snapshot;
+      acceptSnapshot(res.snapshot);
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.importSummary = res.summary;
@@ -25972,7 +26154,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         passphrase: cur.fileImportPassDraft,
         includeProxy: cur.includeProxy,
       });
-      snapshot = res.snapshot;
+      acceptSnapshot(res.snapshot);
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.importSummary = res.summary;
@@ -26045,10 +26227,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       cur.error = undefined;
       render();
       try {
-        snapshot = await invoke<ManagerSnapshot>("set_proxy_pool_enabled", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("set_proxy_pool_enabled", {
           enabled,
           riskAck,
-        });
+        }));
         proxyHealthMap.clear();
       } catch (err) {
         if (modal === cur) cur.error = String(err);
@@ -26111,7 +26293,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           manualUrl: cur.relayPoolIdDraft.trim() ? null : (cur.relayManualUrlDraft.trim() || null),
           bypassTun: cur.relayBypassTunDraft,
         });
-        snapshot = nextState;
+        acceptSnapshot(nextState);
         if (modal === cur) {
           cur.relaySavedMsg = t("全局前置线路已保存");
         }
@@ -26877,9 +27059,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     document.querySelector("#cue-browser-login-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("start_cue_browser_login", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("start_cue_browser_login", {
           uuid: activeCueUuid,
-        });
+        }));
       });
     });
 
@@ -26908,10 +27090,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         return;
       }
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("import_cue_token_or_cookies", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("import_cue_token_or_cookies", {
           uuid: activeCueUuid,
           rawInput: raw,
-        });
+        }));
         cueTokenDraft = "";
         cueShowTokenPaste = false;
       });
@@ -26926,14 +27108,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector("#cue-refresh-status-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
         if (activeDirectPid === "cue") {
-          snapshot = await invoke<ManagerSnapshot>("refresh_cue_account_status", {
+          acceptSnapshot(await invoke<ManagerSnapshot>("refresh_cue_account_status", {
             uuid: activeCueUuid,
-          });
+          }));
         } else {
-          snapshot = await invoke<ManagerSnapshot>("reload_account", {
+          acceptSnapshot(await invoke<ManagerSnapshot>("reload_account", {
             providerId: activeDirectPid,
             uuid: activeCueUuid,
-          });
+          }));
         }
       });
     });
@@ -26943,11 +27125,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         await setModal({ kind: "none" });
       }
       await runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("set_account_lightweight_chat", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("set_account_lightweight_chat", {
           providerId: activeDirectPid,
           uuid: activeCueUuid,
           enabled: false,
-        });
+        }));
       });
     };
 
@@ -26963,11 +27145,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     const cancelDirectMsg = (msgId: string) => {
       if (!msgId) return;
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("cancel_direct_message", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("cancel_direct_message", {
           providerId: activeDirectPid,
           uuid: activeCueUuid,
           msgId,
-        });
+        }));
       });
     };
     document.querySelector("#cue-direct-stop-btn")?.addEventListener("click", (ev) => {
@@ -26984,11 +27166,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const msgId = btn.dataset.directRetryMsgId ?? "";
         if (!msgId) return;
         void runCueStageAction(async () => {
-          snapshot = await invoke<ManagerSnapshot>("retry_direct_message", {
+          acceptSnapshot(await invoke<ManagerSnapshot>("retry_direct_message", {
             providerId: activeDirectPid,
             uuid: activeCueUuid,
             msgId,
-          });
+          }));
         });
       });
     });
@@ -26998,12 +27180,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const decision = btn.dataset.approveDecision ?? "";
         if (!msgId || !decision) return;
         void runCueStageAction(async () => {
-          snapshot = await invoke<ManagerSnapshot>("resolve_direct_approval", {
+          acceptSnapshot(await invoke<ManagerSnapshot>("resolve_direct_approval", {
             providerId: activeDirectPid,
             uuid: activeCueUuid,
             msgId,
             decision,
-          });
+          }));
         });
       });
     });
@@ -27022,9 +27204,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     document.querySelector("#cue-cancel-waiting-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("cancel_cue_browser_waiting", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("cancel_cue_browser_waiting", {
           uuid: activeCueUuid,
-        });
+        }));
       });
     });
 
@@ -27036,17 +27218,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     document.querySelector("#cue-logout-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("logout_cue_account", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("logout_cue_account", {
           uuid: activeCueUuid,
-        });
+        }));
       });
     });
 
     document.querySelector("#cue-sync-agents-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("sync_cue_agents", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("sync_cue_agents", {
           uuid: activeCueUuid,
-        });
+        }));
       });
     });
 
@@ -27082,13 +27264,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         return;
       }
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("save_cue_custom_role", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("save_cue_custom_role", {
           uuid: activeCueUuid,
           roleId: null,
           name: roleName,
           sessionUid: cueRoleSessionDraft.trim() || null,
           rolePrompt: cueRolePromptDraft.trim() || null,
-        });
+        }));
         cueRoleComposerOpen = false;
         cueRoleNameDraft = "";
         cueRoleSessionDraft = "";
@@ -27101,10 +27283,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const agentUid = btn.dataset.selectCueAgent;
         if (!agentUid) return;
         void runCueStageAction(async () => {
-          snapshot = await invoke<ManagerSnapshot>("select_cue_agent", {
+          acceptSnapshot(await invoke<ManagerSnapshot>("select_cue_agent", {
             uuid: activeCueUuid,
             agentUid,
-          });
+          }));
         });
       });
     });
@@ -27115,10 +27297,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const roleId = btn.dataset.deleteCueRole;
         if (!roleId) return;
         void runCueStageAction(async () => {
-          snapshot = await invoke<ManagerSnapshot>("delete_cue_custom_role", {
+          acceptSnapshot(await invoke<ManagerSnapshot>("delete_cue_custom_role", {
             uuid: activeCueUuid,
             roleId,
-          });
+          }));
         });
       });
     });
@@ -27126,9 +27308,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.querySelector("#xiaodou-logout-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
         clearXiaodouAuthDrafts();
-        snapshot = await invoke<ManagerSnapshot>("logout_xiaodou_account", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("logout_xiaodou_account", {
           uuid: activeCueUuid,
-        });
+        }));
       });
     });
 
@@ -27144,19 +27326,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     document.querySelector("#xiaodou-sso-login-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("open_xiaodou_sso_login", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("open_xiaodou_sso_login", {
           uuid: activeCueUuid,
-        });
+        }));
         xiaodouSmsHint = t("已打开小豆官方认证窗口，完成手机号验证码登录后将自动同步");
       });
     });
 
     document.querySelector("#xiaodou-check-login-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("check_xiaodou_login_status", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("check_xiaodou_login_status", {
           uuid: activeCueUuid,
-        });
-        const synced = snapshot.accounts.find(
+        }));
+        const synced = snapshot?.accounts.find(
           (a) => a.providerId === "xiaodou" && a.uuid === activeCueUuid
         );
         if (synced?.authState === "authenticated") {
@@ -27183,28 +27365,28 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         return;
       }
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("import_account_cookies", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("import_account_cookies", {
           providerId: "xiaodou",
           uuid: activeCueUuid,
           rawCookies: raw,
-        });
+        }));
         clearXiaodouAuthDrafts();
       });
     });
 
     document.querySelector("#dot-browser-login-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("start_dot_browser_login", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("start_dot_browser_login", {
           uuid: activeCueUuid,
-        });
+        }));
       });
     });
 
     document.querySelector("#dot-cancel-waiting-btn")?.addEventListener("click", () => {
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("cancel_dot_browser_login", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("cancel_dot_browser_login", {
           uuid: activeCueUuid,
-        });
+        }));
       });
     });
 
@@ -27243,10 +27425,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         return;
       }
       void runCueStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("complete_dot_oauth_callback", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("complete_dot_oauth_callback", {
           uuid: activeCueUuid,
           input: raw,
-        });
+        }));
         dotCallbackDraft = "";
         dotShowManualPaste = false;
       });
@@ -27256,9 +27438,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       void runCueStageAction(async () => {
         dotCallbackDraft = "";
         dotShowManualPaste = false;
-        snapshot = await invoke<ManagerSnapshot>("logout_dot_account", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("logout_dot_account", {
           uuid: activeCueUuid,
-        });
+        }));
       });
     });
 
@@ -27295,7 +27477,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       forceChatScrollBottomKeys.add(directScrollKey);
       rerenderPreservingScroll();
       try {
-        snapshot = await invoke<ManagerSnapshot>("send_direct_message", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("send_direct_message", {
           providerId: activeDirectPid,
           uuid: activeCueUuid,
           content: text,
@@ -27315,7 +27497,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           replyToMsgId: directReplyTo[activeDraftKey]?.msgId,
           // Stack v0.5.48 (B): selected-fragment Quote snippet.
           replyToSnippet: directReplyTo[activeDraftKey]?.replyToSnippet ?? null,
-        });
+        }));
         forceChatScrollBottomKeys.add(directScrollKey);
         clearComposerDraft(`direct:${activeDraftKey}`);
         directAttachedFiles[activeDraftKey] = [];
@@ -27432,10 +27614,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         return;
       }
       void runTopicAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("clear_direct_chat", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("clear_direct_chat", {
           providerId: activeDirectPid,
           uuid: activeCueUuid,
-        });
+        }));
         // Tahap 6: a new topic starts with an empty composer, like
         // the group path — the draft key is per account, so without
         // this the old topic's draft (now also persisted) rode into
@@ -27484,11 +27666,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const topicId = btn.dataset.switchTopicId;
         if (!topicId) return;
         void runTopicAction(async () => {
-          snapshot = await invoke<ManagerSnapshot>("switch_direct_chat_topic", {
+          acceptSnapshot(await invoke<ManagerSnapshot>("switch_direct_chat_topic", {
             providerId: activeDirectPid,
             uuid: activeCueUuid,
             topicId,
-          });
+          }));
         }, true);
       });
     });
@@ -27537,12 +27719,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           return;
         }
         void runTopicAction(async () => {
-          snapshot = await invoke<ManagerSnapshot>("rename_direct_chat_topic", {
+          acceptSnapshot(await invoke<ManagerSnapshot>("rename_direct_chat_topic", {
             providerId: activeDirectPid,
             uuid: activeCueUuid,
             topicId,
             title,
-          });
+          }));
           directTopicRenameId = null;
         }, false);
       });
@@ -27570,11 +27752,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           const topicId = btn.dataset.deleteTopicConfirmId;
           if (!topicId) return;
           void runTopicAction(async () => {
-            snapshot = await invoke<ManagerSnapshot>("delete_direct_chat_topic", {
+            acceptSnapshot(await invoke<ManagerSnapshot>("delete_direct_chat_topic", {
               providerId: activeDirectPid,
               uuid: activeCueUuid,
               topicId,
-            });
+            }));
             directTopicDeleteConfirmId = null;
           }, topicId === "__current__");
         });
@@ -27610,17 +27792,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     document.querySelector("#hark-reopen-browser-btn")?.addEventListener("click", () => {
       void runHarkStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("reopen_hark_browser_login", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("reopen_hark_browser_login", {
           uuid: activeHarkUuid,
-        });
+        }));
       });
     });
 
     document.querySelector("#hark-cancel-waiting-btn")?.addEventListener("click", () => {
       void runHarkStageAction(async () => {
-        snapshot = await invoke<ManagerSnapshot>("cancel_hark_browser_waiting", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("cancel_hark_browser_waiting", {
           uuid: activeHarkUuid,
-        });
+        }));
       });
     });
   }
@@ -27682,7 +27864,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.updateCheckError = undefined;
     render();
     try {
-      cur.updateCheckResult = await invoke<StackUpdateCheckResult>("check_stack_update");
+      cur.updateCheckResult = await invoke<StackUpdateCheckResult>(
+        "check_stack_update",
+        { force: true }
+      );
+      if (!cur.updateCheckResult.feedUnreachable) {
+        storeStackUpdateInfo(cur.updateCheckResult);
+      }
     } catch (err) {
       cur.updateCheckResult = null;
       cur.updateCheckError = String(err);
@@ -27693,7 +27881,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   });
   document.querySelector("#about-open-release-btn")?.addEventListener("click", async () => {
     if (modal.kind !== "update") return;
-    const url = modal.updateCheckResult?.releasePageUrl ?? "";
+    const url =
+      modal.updateCheckResult?.releasePageUrl ??
+      stackUpdateInfo?.releasePageUrl ??
+      "";
     if (/^https:\/\//i.test(url)) {
       await invoke("open_external_url", { url }).catch(() => {});
     }
@@ -30036,10 +30227,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       modal.error = undefined;
       render();
       try {
-        snapshot = await invoke<ManagerSnapshot>("update_custom_provider_category", {
+        acceptSnapshot(await invoke<ManagerSnapshot>("update_custom_provider_category", {
           providerId,
           category: normalizeCategory(sel.value),
-        });
+        }));
         syncViewModeFromSnapshot(snapshot);
       } catch (err) {
         if (modal.kind === "custom-provider") modal.error = String(err);
@@ -30062,7 +30253,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         modal.error = undefined;
         render();
         try {
-          snapshot = await invoke<ManagerSnapshot>("delete_custom_provider", { providerId });
+          acceptSnapshot(await invoke<ManagerSnapshot>("delete_custom_provider", { providerId }));
           syncViewModeFromSnapshot(snapshot);
         } catch (err) {
           if (modal.kind === "custom-provider") modal.error = String(err);
@@ -30107,13 +30298,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         .split(/[\s,，]+/)
         .map((s) => s.trim())
         .filter(Boolean);
-      snapshot = await invoke<ManagerSnapshot>("add_custom_provider", {
+      acceptSnapshot(await invoke<ManagerSnapshot>("add_custom_provider", {
         name: cur.nameDraft.trim(),
         shortName: cur.shortNameDraft.trim(),
         entryUrl: cur.entryUrlDraft.trim(),
         allowedHosts: hosts,
         category: normalizeCategory(cur.categoryDraft),
-      });
+      }));
       syncViewModeFromSnapshot(snapshot);
       if (modal === cur) {
         cur.nameDraft = "";
@@ -30174,7 +30365,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       cur.error = undefined;
       render();
       try {
-        snapshot = await invoke<ManagerSnapshot>("delete_prompt_template", { id });
+        acceptSnapshot(await invoke<ManagerSnapshot>("delete_prompt_template", { id }));
         if (cur.editingId === id) {
           cur.editingId = null;
           cur.shortcutDraft = "";
@@ -30198,12 +30389,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     cur.error = undefined;
     render();
     try {
-      snapshot = await invoke<ManagerSnapshot>("save_prompt_template", {
+      acceptSnapshot(await invoke<ManagerSnapshot>("save_prompt_template", {
         id: cur.editingId,
         shortcut: cur.shortcutDraft.trim(),
         title: cur.titleDraft.trim(),
         content: cur.contentDraft.trim(),
-      });
+      }));
       if (modal === cur) {
         cur.editingId = null;
         cur.shortcutDraft = "";
@@ -30245,15 +30436,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     dashboardRefreshingAll = true;
     cur.refreshingAll = true;
     render();
+    // Stack v0.5.73 tahap 8: wait for the probes to actually finish
+    // (quota-sync-done), not just for the command to return.
+    const done = waitQuotaSyncDone();
     try {
-      snapshot = await invoke<ManagerSnapshot>("trigger_quota_sync");
+      acceptSnapshot(await invoke<ManagerSnapshot>("trigger_quota_sync"));
     } catch {
-    } finally {
-      dashboardRefreshingAll = false;
-      if (modal === cur) {
-        cur.refreshingAll = false;
-        render();
-      }
+      // The done event / guard timeout still settles the spinner.
+    }
+    await done;
+    dashboardRefreshingAll = false;
+    if (modal === cur) {
+      cur.refreshingAll = false;
+      render();
     }
   });
   document.querySelectorAll<HTMLElement>("[data-dash-switch-provider]").forEach((btn) => {
@@ -30304,11 +30499,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       directTopicsSheetOpen = false; directHeaderMenuOpen = false;
       if (topicId) {
         try {
-          snapshot = await invoke<ManagerSnapshot>("switch_direct_chat_topic", {
+          acceptSnapshot(await invoke<ManagerSnapshot>("switch_direct_chat_topic", {
             providerId: pid,
             uuid,
             topicId,
-          });
+          }));
         } catch {
         }
       }
@@ -30661,7 +30856,7 @@ async function bootstrap(): Promise<void> {
       do {
         streamFallbackQueued = false;
         perfCount("fallback");
-        snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+        acceptSnapshot(await invoke<ManagerSnapshot>("get_manager_state"));
         // Tahap 6: fallback render queues behind an active IME
         // composition like the snapshot path — the fetched state
         // is already in `snapshot`, so the deferred paint shows
@@ -30749,9 +30944,35 @@ async function bootstrap(): Promise<void> {
     }
   });
 
+  // Stack v0.5.73 tahap 8: a quota refresh run finished for real.
+  // Settle every waiter (PTR / Contacts / dashboard spinners), keep
+  // the summary for the indicator + dashboard, and hide it again
+  // after a few seconds. Periodic runs update the summary silently
+  // (the indicator only shows manual ones).
+  await listen<QuotaSyncDoneEvent>("quota-sync-done", (event) => {
+    quotaSyncSummary = event.payload;
+    quotaSyncSummaryUntilMs = Date.now() + 5000;
+    if (quotaSyncSummaryTimer !== null) {
+      window.clearTimeout(quotaSyncSummaryTimer);
+    }
+    quotaSyncSummaryTimer = window.setTimeout(() => {
+      quotaSyncSummaryTimer = null;
+      if (!ptrRefreshing && !contactsRefreshing && modal.kind === "none") {
+        render();
+      }
+    }, 5100);
+    const waiters = quotaSyncWaiters.splice(0);
+    for (const waiter of waiters) waiter(event.payload);
+  });
+
   await listen<ManagerSnapshot>("manager-state-changed", (event) => {
     const prevSnapshot = snapshot;
     const nextSnapshot = event.payload;
+    // Stack v0.5.73 tahap 8: drop a snapshot built before the one
+    // already applied (out-of-order event vs command return).
+    const nextSeq = nextSnapshot.seq ?? 0;
+    if (nextSeq > 0 && nextSeq < lastAppliedSnapshotSeq) return;
+    if (nextSeq > lastAppliedSnapshotSeq) lastAppliedSnapshotSeq = nextSeq;
     // Stack v0.5.7 (item 6): during a pull-to-refresh every account's
     // quota sync emits its own snapshot; re-rendering the whole Messages
     // list per snapshot is what made the pull feel stuck. While a refresh
@@ -31320,7 +31541,8 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  snapshot = await invoke<ManagerSnapshot>("get_manager_state");
+  acceptSnapshot(await invoke<ManagerSnapshot>("get_manager_state"));
+  if (!snapshot) return;
   document.documentElement.dataset.platform = snapshot.platform;
   syncAndroidDocumentZoom(clampUiZoomPercent(snapshot.settings.uiZoomPercent));
   applyTheme();
@@ -31331,6 +31553,30 @@ async function bootstrap(): Promise<void> {
   // are fire-and-forget safe when their commands are not yet exposed.
   void getMediaCacheDir();
   void checkStoreLoadFailed();
+  // Stack v0.5.73 tahap 8: silent update check at startup, at most
+  // once per ~6 h (localStorage cache; backend cache + ETag behind
+  // it). Delayed so it never competes with first paint; failure is
+  // silent and does not stamp the cache, so the next launch retries.
+  // Badge only — no popup, no auto-install.
+  if (Date.now() - stackUpdateCheckedAtMs >= STACK_UPDATE_CHECK_INTERVAL_MS) {
+    window.setTimeout(() => {
+      void (async () => {
+        try {
+          const result = await invoke<StackUpdateCheckResult>(
+            "check_stack_update",
+            { force: false }
+          );
+          if (!result.feedUnreachable) {
+            const hadUpdate = stackUpdateAvailable();
+            storeStackUpdateInfo(result);
+            if (stackUpdateAvailable() !== hadUpdate) render();
+          }
+        } catch {
+          // Silent: offline / feed down must never surface at startup.
+        }
+      })();
+    }, 4000);
+  }
   syncViewModeFromSnapshot(snapshot);
   if (isMobilePlatform(snapshot.platform)) {
     // Stack v0.5.63: keyboard-glitch evidence log (diagnosis only,

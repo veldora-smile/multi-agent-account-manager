@@ -101,8 +101,6 @@
     "allow-get-site-adapters",
     "allow-save-site-adapter-overrides",
     "allow-reset-site-adapter-overrides",
-    "allow-check-for-updates",
-    "allow-download-and-install-update",
     "allow-get-community-qr",
     "allow-window-control",
     "allow-open-external-url",

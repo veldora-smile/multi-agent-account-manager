@@ -4417,9 +4417,81 @@ pub struct AccountPageError {
   pub message: String,
 }
 
+/// Stack v0.5.73 tahap 8: monotonic snapshot sequence. Every snapshot
+/// construction stamps the next value, so the frontend can drop a
+/// command return / event that was built BEFORE a newer snapshot it
+/// already applied (a slow command used to overwrite fresher state
+/// that had arrived by event meanwhile).
+static SNAPSHOT_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_snapshot_seq() -> u64 {
+  SNAPSHOT_SEQ.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Stack v0.5.73 tahap 8: honest quota-refresh outcome, emitted as
+/// the `quota-sync-done` event when a refresh run actually finishes
+/// (the spinner used to stop when the command returned, long before
+/// the per-account probes completed). `skipped` = accounts not probed
+/// this run (fresh within the TTL, or already in flight).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaSyncDoneEvent {
+  pub ok: usize,
+  pub failed: usize,
+  pub skipped: usize,
+  pub checked_at_ms: u64,
+  pub manual: bool,
+}
+
+/// Stack v0.5.73 tahap 8: refresh TTLs. The 45 s TTL only gates the
+/// periodic/background sync; a manual pull uses a short 10 s TTL so a
+/// deliberate second pull re-probes (and the summary says how many
+/// were skipped instead of silently probing nothing).
+const QUOTA_TTL_PERIODIC_MS: u64 = 45_000;
+const QUOTA_TTL_MANUAL_MS: u64 = 10_000;
+/// Bounded probe parallelism (was: one unbounded spawn per account).
+const QUOTA_PROBE_PARALLELISM: usize = 6;
+/// Per-probe timeout, same for Cue and lightweight accounts.
+const QUOTA_PROBE_TIMEOUT_SECS: u64 = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QuotaProbeDecision {
+  Probe,
+  SkipFresh,
+  SkipInFlight,
+}
+
+/// Pure TTL/dedup decision for one account in a refresh run.
+fn quota_probe_decision(
+  now_ms_val: u64,
+  last_checked_ms: Option<u64>,
+  manual: bool,
+  in_flight: bool,
+) -> QuotaProbeDecision {
+  if in_flight {
+    return QuotaProbeDecision::SkipInFlight;
+  }
+  let ttl = if manual {
+    QUOTA_TTL_MANUAL_MS
+  } else {
+    QUOTA_TTL_PERIODIC_MS
+  };
+  match last_checked_ms {
+    Some(at) if now_ms_val.saturating_sub(at) < ttl => QuotaProbeDecision::SkipFresh,
+    _ => QuotaProbeDecision::Probe,
+  }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ManagerSnapshot {
+  /// Stack v0.5.73 tahap 8: construction sequence (see SNAPSHOT_SEQ).
+  #[serde(default)]
+  pub seq: u64,
+  /// Stack v0.5.73 tahap 8: when the last quota refresh run finished
+  /// (0 = never this session); the UI shows it as "last checked".
+  #[serde(default)]
+  pub quota_last_checked_ms: u64,
   pub platform: &'static str,
   pub providers: Vec<ProviderInfo>,
   pub accounts: Vec<AccountRecord>,
@@ -4785,7 +4857,19 @@ struct InnerState {
   group_context_synced: HashMap<(String, AccountKey), (u64, u64)>,
   /// Stack v0.5.7 (item 6): last quota/status check per account (ms), so a
   /// pull-to-refresh skips accounts checked in the last 45s.
+  /// Stack v0.5.73 tahap 8: stamped AFTER a probe succeeds (a failed
+  /// probe never blocks its own retry), TTL differs manual/periodic.
   quota_checked_at: HashMap<AccountKey, u64>,
+  /// Stack v0.5.73 tahap 8: accounts with a quota probe running right
+  /// now (dedup across overlapping refresh runs).
+  quota_probe_in_flight: HashSet<AccountKey>,
+  /// Stack v0.5.73 tahap 8: one refresh run at a time; a manual pull
+  /// during a periodic run queues exactly one follow-up manual run.
+  quota_sync_active: bool,
+  quota_sync_active_manual: bool,
+  quota_sync_queued_manual: bool,
+  /// Stack v0.5.73 tahap 8: last finished refresh run (ms, 0 = never).
+  quota_last_checked_ms: u64,
   // Stack v0.5.24 (F8): per-member turn lock, now on ALL platforms
   // (was #[cfg(desktop)] and only wrapped the desktop webview turn).
   // A mobile side-chat turn for a member waits here while that
@@ -6751,6 +6835,11 @@ impl SessionManager {
         in_flight_group_members: HashMap::new(),
         group_context_synced: HashMap::new(),
         quota_checked_at: HashMap::new(),
+        quota_probe_in_flight: HashSet::new(),
+        quota_sync_active: false,
+        quota_sync_active_manual: false,
+        quota_sync_queued_manual: false,
+        quota_last_checked_ms: 0,
         group_member_locks: HashMap::new(),
         group_channel_last_account: HashMap::new(),
         account_last_assigned_ms: HashMap::new(),
@@ -7274,6 +7363,8 @@ impl SessionManager {
       .collect::<Vec<_>>();
 
     ManagerSnapshot {
+      seq: next_snapshot_seq(),
+      quota_last_checked_ms: locked.quota_last_checked_ms,
       platform: current_platform_name(),
       providers,
       accounts: locked.store.accounts.clone(),
@@ -7664,15 +7755,12 @@ impl SessionManager {
           })
           .collect()
       };
-      for key in lw_keys {
-        if key.provider_id.is_cue() {
-          let _ = mgr_periodic.refresh_cue_account_status(&app_periodic, &key.uuid).await;
-        } else {
-          let _ = mgr_periodic
-            .refresh_lightweight_account_status(&app_periodic, key, false)
-            .await;
-        }
-      }
+      // Stack v0.5.73 tahap 8: startup probes are bounded + staggered
+      // through the shared runner (was sequential here, unbounded in
+      // the refresh path).
+      mgr_periodic
+        .run_quota_probe_jobs(&app_periodic, lw_keys, false)
+        .await;
 
       let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(60));
       interval.tick().await;
@@ -19967,281 +20055,101 @@ impl SessionManager {
     self.switch_account(app, provider_id.as_str(), &target_uuid).await
   }
 
+  /// Stack v0.5.73 tahap 8: honest refresh. One run at a time; the
+  /// run probes with bounded parallelism and emits `quota-sync-done`
+  /// {ok, failed, skipped} only when the probes actually finish, so
+  /// spinners stop on the event (25 s frontend timeout stays as a
+  /// guard). A manual pull during a periodic run queues one manual
+  /// follow-up; a manual pull during a manual run just joins it.
   pub async fn trigger_silent_sync(self: &Arc<Self>, app: &AppHandle, force: bool) {
-    let now = now_ms();
-    let (isolate_same_proxy, interval_mins) = {
-      let locked = self.inner.lock().await;
-      (
-        locked.store.settings.isolate_same_proxy_keep_alive,
-        locked.store.settings.silent_sync_interval_mins,
-      )
-    };
     if !force {
+      // Periodic/background sync respects the run-in-background
+      // toggle (manual refresh always runs — the user is looking).
+      if !self.background_work_allowed() {
+        return;
+      }
+      let interval_mins = {
+        let locked = self.inner.lock().await;
+        locked.store.settings.silent_sync_interval_mins
+      };
       if interval_mins == 0 {
         return;
       }
       let cooldown_ms = (interval_mins as u64) * 60_000;
       let last = self.last_sync_timestamp.load(Ordering::SeqCst);
+      let now = now_ms();
       if now > last && now - last < cooldown_ms {
         return;
       }
     }
-    self.last_sync_timestamp.store(now, Ordering::SeqCst);
-
-    #[cfg(not(desktop))]
     {
-      let _ = isolate_same_proxy;
-      let (cue_uuids, lw_keys): (Vec<String>, Vec<AccountKey>) = {
-        let locked = self.inner.lock().await;
-        // Stack v0.5.58: a MANUAL refresh (force — dashboard "Refresh
-        // all quotas", pull-to-refresh) also rechecks logged-out
-        // accounts, so a wrong "Session expired" stamp can heal
-        // without a manual re-login. Periodic silent sync still skips
-        // them to save requests.
-        let cues = locked
-          .store
-          .accounts
-          .iter()
-          .filter(|a| {
-            a.provider_id.is_cue()
-              && (a.auth_state == AuthState::Authenticated || force)
-          })
-          .map(|a| a.uuid.clone())
-          .collect();
-        let lws = locked
-          .store
-          .accounts
-          .iter()
-          .filter(|a| {
-            // Stack v0.5.6 (item 8): refresh every authenticated
-            // Hark/Muse/Xiaodou/Dot account, not only lightweight ones —
-            // the status fetch is a plain HTTP call and updates the live
-            // quota bar on the Messages list.
-            (a.auth_state == AuthState::Authenticated || force)
-              && (a.provider_id.is_hark()
-                || a.provider_id.is_muse()
-                || a.provider_id.is_xiaodou()
-                || a.provider_id.is_dot())
-          })
-          .map(|a| AccountKey {
-            provider_id: a.provider_id.clone(),
-            uuid: a.uuid.clone(),
-          })
-          .collect();
-        (cues, lws)
-      };
-      for uuid in cue_uuids {
-        let mgr_cue = Arc::clone(self);
-        let app_cue = app.clone();
-        tauri::async_runtime::spawn(async move {
-          let _ = mgr_cue.refresh_cue_account_status(&app_cue, &uuid).await;
-        });
+      let mut locked = self.inner.lock().await;
+      if locked.quota_sync_active {
+        if force && !locked.quota_sync_active_manual {
+          locked.quota_sync_queued_manual = true;
+        }
+        return;
       }
-      // Stack v0.5.7 (item 6): pull-to-refresh fix. Skip accounts checked
-      // recently (45s TTL) so a double pull doesn't re-probe everything,
-      // and cap each refresh at 20s so one slow account can't stall the
-      // spinner. Each refresh still emits its own snapshot; the frontend
-      // coalesces those renders while a pull-to-refresh is in flight.
-      // Stack v0.5.7 (item 3): no DeepSeek keys here anymore — there are
-      // no automated requests to chat.deepseek.com at all.
-      let lw_keys: Vec<AccountKey> = {
-        let mut locked = self.inner.lock().await;
-        lw_keys
-          .into_iter()
-          .filter(|key| {
-            let fresh = locked
-              .quota_checked_at
-              .get(key)
-              .is_some_and(|&at| now.saturating_sub(at) < 45_000);
-            if !fresh {
-              locked.quota_checked_at.insert(key.clone(), now);
-            }
-            !fresh
-          })
-          .collect()
-      };
-      for key in lw_keys {
-        let mgr_lw = Arc::clone(self);
-        let app_lw = app.clone();
-        tauri::async_runtime::spawn(async move {
-          let _ = tokio::time::timeout(
-            std::time::Duration::from_secs(20),
-            mgr_lw.refresh_lightweight_account_status(&app_lw, key, false),
-          )
-          .await;
-        });
-      }
+      locked.quota_sync_active = true;
+      locked.quota_sync_active_manual = force;
     }
-
-    #[cfg(desktop)]
-    {
-      let warm_targets = {
-        let mut locked = self.inner.lock().await;
-        if force {
-          locked.prewarm_failed.clear();
+    let mgr = Arc::clone(self);
+    let app_run = app.clone();
+    tauri::async_runtime::spawn(async move {
+      let mut manual = force;
+      loop {
+        let summary = mgr.run_quota_sync(&app_run, manual).await;
+        let queued = {
+          let mut locked = mgr.inner.lock().await;
+          if locked.quota_sync_queued_manual {
+            locked.quota_sync_queued_manual = false;
+            locked.quota_sync_active_manual = true;
+            true
+          } else {
+            locked.quota_sync_active = false;
+            locked.quota_sync_active_manual = false;
+            false
+          }
+        };
+        // A queued manual follow-up supersedes this run's summary:
+        // the manual spinner waits for the manual run's own event.
+        if !queued {
+          let _ = app_run.emit("quota-sync-done", &summary);
+          let snap = mgr.get_snapshot().await;
+          mgr.emit_snapshot(&app_run, &snap);
+          break;
         }
-        let active_key = locked.active_slot.as_ref().map(|s| s.account_key.clone());
-        locked
-          .warm_pool
-          .iter()
-          // Stack v0.5.73: non-agent accounts are never probed —
-          // no identity/quota eval, no verify-session poke.
-          .filter(|(k, _)| !is_non_agent_provider(&k.provider_id))
-          .filter(|(k, _)| force || !isolate_same_proxy || active_key.as_ref() == Some(*k))
-          .map(|(k, v)| (k.clone(), v.webview_label.clone(), v.view_instance_id))
-          .collect::<Vec<_>>()
-      };
-
-      #[cfg(target_os = "macos")]
-      let warm_set: HashSet<AccountKey> = warm_targets.iter().map(|(k, _, _)| k.clone()).collect();
-
-      for (idx, (key, wv_label, vid)) in warm_targets.into_iter().enumerate() {
-        if idx > 0 {
-          // Stack v0.5.7 (item 6): was 1200ms per warm target, which made
-          // a manual quota sync feel stuck; 150ms is enough staggering.
-          tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-        }
-        if let Some(wv) = app.get_webview(&wv_label) {
-          let _ = wv.eval(r#"(() => {
-            try {
-              if (typeof window.__maamVerifySession === 'function') {
-                window.__maamVerifySession(true);
-              }
-              if (typeof window.__maamRefreshBackendQuota === 'function') {
-                window.__maamRefreshBackendQuota(true);
-              }
-            } catch (_) {}
-          })()"#);
-
-          let mgr = Arc::clone(self);
-          let app_handle = app.clone();
-          tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(850)).await;
-            if let Some(probe) = Self::eval_identity_probe(&wv).await {
-              if probe.is_auth {
-                let resolved_identity = if !probe.email.is_empty() {
-                  Some(probe.email)
-                } else if !probe.typed.is_empty() {
-                  Some(probe.typed)
-                } else {
-                  let locked = mgr.inner.lock().await;
-                  locked.cookie_identity_hints.get(&key).cloned()
-                };
-                let soft_identity = if resolved_identity.is_none() && !probe.display_name.is_empty() {
-                  Some(probe.display_name)
-                } else {
-                  None
-                };
-                let (just_authenticated, _) = mgr
-                  .apply_detected_metadata(
-                    &app_handle,
-                    key.clone(),
-                    vid,
-                    resolved_identity,
-                    soft_identity,
-                    if probe.avatar.is_empty() {
-                      None
-                    } else {
-                      Some(probe.avatar)
-                    },
-                    if probe.quota_text.is_empty() {
-                      None
-                    } else {
-                      Some(probe.quota_text)
-                    },
-                    probe.quota_pct,
-                    probe.quota_detail,
-                  )
-                  .await;
-                mgr
-                  .refresh_account_cookie_expiry(&app_handle, key, force || just_authenticated)
-                  .await;
-              } else if probe.logged_out {
-                let was_auth = {
-                  let locked = mgr.inner.lock().await;
-                  locked.store.accounts.iter().any(|a| {
-                    a.provider_id == key.provider_id
-                      && a.uuid == key.uuid
-                      && a.auth_state == AuthState::Authenticated
-                  })
-                };
-                mgr.apply_logged_out_state(&app_handle, key.clone(), vid).await;
-                if probe.stale_session && was_auth && probe.typed.is_empty() {
-                  if key.provider_id.is_muse() {
-                    if let Ok(u) = Url::parse("https://muse.ai/api/logout") {
-                      let _ = wv.navigate(u);
-                    }
-                  } else if key.provider_id.is_hark() {
-                    if let Ok(u) = Url::parse("https://app.hark.com/login") {
-                      let _ = wv.navigate(u);
-                    }
-                  } else if key.provider_id.is_cue() {
-                    if let Ok(u) = Url::parse("https://cue.im/login?from=desktop&type=signIn&desktopAgents=1&redirectUrl=https%3A%2F%2Fcue.im%2Flogin-success%3FdesktopAgents%3D1%26agentsScheme%3Dcue") {
-                      let _ = wv.navigate(u);
-                    }
-                  } else if key.provider_id.is_xiaodou() {
-                    if let Ok(u) = Url::parse("https://www.doubao.com/") {
-                      let _ = wv.navigate(u);
-                    }
-                  } else if key.provider_id.is_dot() {
-                    if let Ok(u) = Url::parse("https://chatgpt.com/dots") {
-                      let _ = wv.navigate(u);
-                    }
-                  }
-                }
-              } else if !probe.page_error.is_empty() {
-                mgr
-                  .apply_page_error_state(&app_handle, key, vid, probe.page_error)
-                  .await;
-              }
-            }
-          });
-        }
+        manual = true;
       }
+    });
+  }
 
-      #[cfg(target_os = "macos")]
+  /// One refresh run. Returns the honest summary; the caller emits
+  /// `quota-sync-done` (unless a manual follow-up supersedes it).
+  async fn run_quota_sync(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    manual: bool,
+  ) -> QuotaSyncDoneEvent {
+    let (ok, failed, skipped) = {
+      #[cfg(not(desktop))]
       {
-        let cold_auth_keys: Vec<AccountKey> = {
+        // Stack v0.5.58: a MANUAL refresh also rechecks logged-out
+        // accounts, so a wrong "Session expired" stamp can heal
+        // without a manual re-login. Periodic still skips them.
+        // Stack v0.5.7 (item 3): no DeepSeek keys — no automated
+        // requests to chat.deepseek.com at all. Non-agent custom
+        // providers are never probed either (tahap 1 guard).
+        let keys: Vec<AccountKey> = {
           let locked = self.inner.lock().await;
           locked
             .store
             .accounts
             .iter()
-            .filter(|a| a.auth_state == AuthState::Authenticated && !a.provider_id.is_cue())
-            .map(|a| AccountKey {
-              provider_id: a.provider_id.clone(),
-              uuid: a.uuid.clone(),
-            })
-            .filter(|k| !warm_set.contains(k))
-            .collect()
-        };
-        for key in cold_auth_keys {
-          let mgr_cold = Arc::clone(self);
-          let app_cold = app.clone();
-          tauri::async_runtime::spawn(async move {
-            mgr_cold.refresh_account_cookie_expiry(&app_cold, key, force).await;
-          });
-        }
-      }
-
-      {
-        let (cue_uuids, lw_keys): (Vec<String>, Vec<AccountKey>) = {
-          let locked = self.inner.lock().await;
-          let cues = locked
-            .store
-            .accounts
-            .iter()
-            .filter(|a| a.provider_id.is_cue() && a.auth_state == AuthState::Authenticated)
-            .map(|a| a.uuid.clone())
-            .collect();
-          let lws = locked
-            .store
-            .accounts
-            .iter()
             .filter(|a| {
-              a.auth_state == AuthState::Authenticated
-                && a.lightweight_chat
-                && (a.provider_id.is_hark()
+              (a.auth_state == AuthState::Authenticated || manual)
+                && (a.provider_id.is_cue()
+                  || a.provider_id.is_hark()
                   || a.provider_id.is_muse()
                   || a.provider_id.is_xiaodou()
                   || a.provider_id.is_dot())
@@ -20250,33 +20158,326 @@ impl SessionManager {
               provider_id: a.provider_id.clone(),
               uuid: a.uuid.clone(),
             })
-            .collect();
-          (cues, lws)
+            .collect()
         };
-        for uuid in cue_uuids {
-          let mgr_cue = Arc::clone(self);
-          let app_cue = app.clone();
-          tauri::async_runtime::spawn(async move {
-            let _ = mgr_cue.refresh_cue_account_status(&app_cue, &uuid).await;
-          });
-        }
-        for key in lw_keys {
-          let mgr_lw = Arc::clone(self);
-          let app_lw = app.clone();
-          tauri::async_runtime::spawn(async move {
-            let _ = mgr_lw.refresh_lightweight_account_status(&app_lw, key, false).await;
-          });
+        self.run_quota_probe_jobs(app, keys, manual).await
+      }
+      #[cfg(desktop)]
+      {
+        let isolate_same_proxy = {
+          let locked = self.inner.lock().await;
+          locked.store.settings.isolate_same_proxy_keep_alive
+        };
+        self
+          .run_desktop_quota_sync(app, manual, isolate_same_proxy)
+          .await
+      }
+    };
+    let checked_at_ms = now_ms();
+    {
+      let mut locked = self.inner.lock().await;
+      locked.quota_last_checked_ms = checked_at_ms;
+    }
+    // Cooldown timestamp lands AFTER the probes (any run counts, so
+    // periodic does not immediately re-probe after a manual pull).
+    self
+      .last_sync_timestamp
+      .store(checked_at_ms, Ordering::SeqCst);
+    QuotaSyncDoneEvent {
+      ok,
+      failed,
+      skipped,
+      checked_at_ms,
+      manual,
+    }
+  }
+
+  /// Bounded probe runner shared by mobile/desktop/startup: TTL
+  /// decision + in-flight dedup under one lock, at most
+  /// QUOTA_PROBE_PARALLELISM probes at once, staggered starts, 20 s
+  /// per-probe timeout for Cue and lightweight alike. The per-account
+  /// timestamp is stamped only after a probe succeeds, so a failure
+  /// never blocks its own retry. Returns (ok, failed, skipped); a
+  /// probe that completes (including NeedsAuth applied) counts ok,
+  /// an error/timeout counts failed.
+  async fn run_quota_probe_jobs(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    keys: Vec<AccountKey>,
+    manual: bool,
+  ) -> (usize, usize, usize) {
+    let now = now_ms();
+    let (to_probe, skipped) = {
+      let mut locked = self.inner.lock().await;
+      let mut probe = Vec::new();
+      let mut skipped = 0usize;
+      for key in keys {
+        let decision = quota_probe_decision(
+          now,
+          locked.quota_checked_at.get(&key).copied(),
+          manual,
+          locked.quota_probe_in_flight.contains(&key),
+        );
+        match decision {
+          QuotaProbeDecision::Probe => {
+            locked.quota_probe_in_flight.insert(key.clone());
+            probe.push(key);
+          }
+          _ => skipped += 1,
         }
       }
+      (probe, skipped)
+    };
+    let semaphore = Arc::new(tokio::sync::Semaphore::new(QUOTA_PROBE_PARALLELISM));
+    let mut handles = Vec::new();
+    for (idx, key) in to_probe.into_iter().enumerate() {
+      if idx > 0 {
+        // Stagger starts so a cold-start sweep does not burst.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+      }
+      let mgr = Arc::clone(self);
+      let app_job = app.clone();
+      let sem = Arc::clone(&semaphore);
+      handles.push(tauri::async_runtime::spawn(async move {
+        let _permit = sem.acquire_owned().await;
+        let result = tokio::time::timeout(
+          std::time::Duration::from_secs(QUOTA_PROBE_TIMEOUT_SECS),
+          async {
+            if key.provider_id.is_cue() {
+              mgr.refresh_cue_account_status(&app_job, &key.uuid).await
+            } else {
+              mgr
+                .refresh_lightweight_account_status(&app_job, key.clone(), false)
+                .await
+            }
+          },
+        )
+        .await;
+        let ok = matches!(result, Ok(Ok(_)));
+        let mut locked = mgr.inner.lock().await;
+        locked.quota_probe_in_flight.remove(&key);
+        if ok {
+          locked.quota_checked_at.insert(key, now_ms());
+        }
+        ok
+      }));
+    }
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    for handle in handles {
+      match handle.await {
+        Ok(true) => ok += 1,
+        _ => failed += 1,
+      }
+    }
+    (ok, failed, skipped)
+  }
 
-      if force || !isolate_same_proxy {
-        let mgr_prewarm = Arc::clone(self);
-        let app_prewarm = app.clone();
+  #[cfg(desktop)]
+  async fn run_desktop_quota_sync(
+    self: &Arc<Self>,
+    app: &AppHandle,
+    manual: bool,
+    isolate_same_proxy: bool,
+  ) -> (usize, usize, usize) {
+    // Warm-webview targets count ok when the verify/quota eval is
+    // dispatched (their identity probe lands via snapshot); a missing
+    // webview counts failed. Cue/lightweight counts come from the
+    // bounded runner below.
+    let mut ok = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    let warm_targets = {
+      let mut locked = self.inner.lock().await;
+      if manual {
+        locked.prewarm_failed.clear();
+      }
+      let active_key = locked.active_slot.as_ref().map(|s| s.account_key.clone());
+      locked
+        .warm_pool
+        .iter()
+        // Stack v0.5.73: non-agent accounts are never probed —
+        // no identity/quota eval, no verify-session poke.
+        .filter(|(k, _)| !is_non_agent_provider(&k.provider_id))
+        .filter(|(k, _)| manual || !isolate_same_proxy || active_key.as_ref() == Some(*k))
+        .map(|(k, v)| (k.clone(), v.webview_label.clone(), v.view_instance_id))
+        .collect::<Vec<_>>()
+    };
+
+    #[cfg(target_os = "macos")]
+    let warm_set: HashSet<AccountKey> = warm_targets.iter().map(|(k, _, _)| k.clone()).collect();
+
+    for (idx, (key, wv_label, vid)) in warm_targets.into_iter().enumerate() {
+      if idx > 0 {
+        // Stack v0.5.7 (item 6): was 1200ms per warm target, which made
+        // a manual quota sync feel stuck; 150ms is enough staggering.
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+      }
+      if let Some(wv) = app.get_webview(&wv_label) {
+        ok += 1;
+        let _ = wv.eval(r#"(() => {
+          try {
+            if (typeof window.__maamVerifySession === 'function') {
+              window.__maamVerifySession(true);
+            }
+            if (typeof window.__maamRefreshBackendQuota === 'function') {
+              window.__maamRefreshBackendQuota(true);
+            }
+          } catch (_) {}
+        })()"#);
+
+        let mgr = Arc::clone(self);
+        let app_handle = app.clone();
         tauri::async_runtime::spawn(async move {
-          mgr_prewarm.prewarm_next_cold_account(&app_prewarm).await;
+          tokio::time::sleep(std::time::Duration::from_millis(850)).await;
+          if let Some(probe) = Self::eval_identity_probe(&wv).await {
+            if probe.is_auth {
+              let resolved_identity = if !probe.email.is_empty() {
+                Some(probe.email)
+              } else if !probe.typed.is_empty() {
+                Some(probe.typed)
+              } else {
+                let locked = mgr.inner.lock().await;
+                locked.cookie_identity_hints.get(&key).cloned()
+              };
+              let soft_identity = if resolved_identity.is_none() && !probe.display_name.is_empty() {
+                Some(probe.display_name)
+              } else {
+                None
+              };
+              let (just_authenticated, _) = mgr
+                .apply_detected_metadata(
+                  &app_handle,
+                  key.clone(),
+                  vid,
+                  resolved_identity,
+                  soft_identity,
+                  if probe.avatar.is_empty() {
+                    None
+                  } else {
+                    Some(probe.avatar)
+                  },
+                  if probe.quota_text.is_empty() {
+                    None
+                  } else {
+                    Some(probe.quota_text)
+                  },
+                  probe.quota_pct,
+                  probe.quota_detail,
+                )
+                .await;
+              mgr
+                .refresh_account_cookie_expiry(&app_handle, key, manual || just_authenticated)
+                .await;
+            } else if probe.logged_out {
+              let was_auth = {
+                let locked = mgr.inner.lock().await;
+                locked.store.accounts.iter().any(|a| {
+                  a.provider_id == key.provider_id
+                    && a.uuid == key.uuid
+                    && a.auth_state == AuthState::Authenticated
+                })
+              };
+              mgr.apply_logged_out_state(&app_handle, key.clone(), vid).await;
+              if probe.stale_session && was_auth && probe.typed.is_empty() {
+                if key.provider_id.is_muse() {
+                  if let Ok(u) = Url::parse("https://muse.ai/api/logout") {
+                    let _ = wv.navigate(u);
+                  }
+                } else if key.provider_id.is_hark() {
+                  if let Ok(u) = Url::parse("https://app.hark.com/login") {
+                    let _ = wv.navigate(u);
+                  }
+                } else if key.provider_id.is_cue() {
+                  if let Ok(u) = Url::parse("https://cue.im/login?from=desktop&type=signIn&desktopAgents=1&redirectUrl=https%3A%2F%2Fcue.im%2Flogin-success%3FdesktopAgents%3D1%26agentsScheme%3Dcue") {
+                    let _ = wv.navigate(u);
+                  }
+                } else if key.provider_id.is_xiaodou() {
+                  if let Ok(u) = Url::parse("https://www.doubao.com/") {
+                    let _ = wv.navigate(u);
+                  }
+                } else if key.provider_id.is_dot() {
+                  if let Ok(u) = Url::parse("https://chatgpt.com/dots") {
+                    let _ = wv.navigate(u);
+                  }
+                }
+              }
+            } else if !probe.page_error.is_empty() {
+              mgr
+                .apply_page_error_state(&app_handle, key, vid, probe.page_error)
+                .await;
+            }
+          }
+        });
+      } else {
+        failed += 1;
+      }
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+      let cold_auth_keys: Vec<AccountKey> = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .accounts
+          .iter()
+          .filter(|a| a.auth_state == AuthState::Authenticated && !a.provider_id.is_cue())
+          .map(|a| AccountKey {
+            provider_id: a.provider_id.clone(),
+            uuid: a.uuid.clone(),
+          })
+          .filter(|k| !warm_set.contains(k))
+          .collect()
+      };
+      for key in cold_auth_keys {
+        let mgr_cold = Arc::clone(self);
+        let app_cold = app.clone();
+        tauri::async_runtime::spawn(async move {
+          mgr_cold.refresh_account_cookie_expiry(&app_cold, key, manual).await;
         });
       }
     }
+
+      {
+        // Stack v0.5.73 tahap 8: Cue + lightweight probes go through the
+        // same bounded/TTL/dedup runner as mobile (manual also rechecks
+        // logged-out accounts, matching mobile since v0.5.58).
+        let keys: Vec<AccountKey> = {
+          let locked = self.inner.lock().await;
+          locked
+            .store
+            .accounts
+            .iter()
+            .filter(|a| {
+              (a.auth_state == AuthState::Authenticated || manual)
+                && (a.provider_id.is_cue()
+                  || (a.lightweight_chat
+                    && (a.provider_id.is_hark()
+                      || a.provider_id.is_muse()
+                      || a.provider_id.is_xiaodou()
+                      || a.provider_id.is_dot())))
+            })
+            .map(|a| AccountKey {
+              provider_id: a.provider_id.clone(),
+              uuid: a.uuid.clone(),
+            })
+            .collect()
+        };
+        let (o, f, s) = self.run_quota_probe_jobs(app, keys, manual).await;
+        ok += o;
+        failed += f;
+        skipped += s;
+      }
+
+    if manual || !isolate_same_proxy {
+      let mgr_prewarm = Arc::clone(self);
+      let app_prewarm = app.clone();
+      tauri::async_runtime::spawn(async move {
+        mgr_prewarm.prewarm_next_cold_account(&app_prewarm).await;
+      });
+    }
+    (ok, failed, skipped)
   }
 
   async fn switch_account_internal(
@@ -22318,14 +22519,14 @@ impl SessionManager {
         })
         .collect()
     };
-    for key in keys {
-      // Muse / Hark / Cue / Xiaodou / Dot: reuse the lightweight status
-      // refresh — it marks the account LoggedOut on NeedsAuth and
-      // leaves the state alone on unknown results.
-      let _ = self
-        .refresh_lightweight_account_status(app, key, false)
-        .await;
-    }
+    // Muse / Hark / Cue / Xiaodou / Dot: reuse the lightweight status
+    // refresh — it marks the account LoggedOut on NeedsAuth and
+    // leaves the state alone on unknown results. Stack v0.5.73 tahap
+    // 8: bounded + staggered via the shared probe runner, and the
+    // run stamps "last checked" like a refresh run does.
+    self.run_quota_probe_jobs(app, keys, false).await;
+    let mut locked = self.inner.lock().await;
+    locked.quota_last_checked_ms = now_ms();
   }
 
   #[cfg(not(desktop))]
@@ -43174,6 +43375,49 @@ mod tests {
     assert!(SessionManager::background_work_allowed_for(false, true, true));
     assert!(SessionManager::background_work_allowed_for(false, false, true));
     assert!(!SessionManager::background_work_allowed_for(false, false, false));
+  }
+
+  #[test]
+  fn quota_probe_decision_ttl_and_dedup() {
+    // Stack v0.5.73 tahap 8: periodic TTL 45 s, manual TTL 10 s,
+    // in-flight always wins, never-checked always probes.
+    use super::{quota_probe_decision, QuotaProbeDecision as D};
+    let now = 1_000_000u64;
+    assert_eq!(quota_probe_decision(now, None, false, false), D::Probe);
+    assert_eq!(quota_probe_decision(now, None, true, false), D::Probe);
+    // 30 s old: fresh for periodic, stale for manual.
+    assert_eq!(
+      quota_probe_decision(now, Some(now - 30_000), false, false),
+      D::SkipFresh
+    );
+    assert_eq!(
+      quota_probe_decision(now, Some(now - 30_000), true, false),
+      D::Probe
+    );
+    // 5 s old: fresh for both (double-pull guard).
+    assert_eq!(
+      quota_probe_decision(now, Some(now - 5_000), true, false),
+      D::SkipFresh
+    );
+    // Exactly at the TTL boundary: probe again.
+    assert_eq!(
+      quota_probe_decision(now, Some(now - 45_000), false, false),
+      D::Probe
+    );
+    assert_eq!(
+      quota_probe_decision(now, Some(now - 10_000), true, false),
+      D::Probe
+    );
+    // In-flight dedup beats everything.
+    assert_eq!(quota_probe_decision(now, None, true, true), D::SkipInFlight);
+    assert_eq!(
+      quota_probe_decision(now, Some(now - 999_000), false, true),
+      D::SkipInFlight
+    );
+    // Snapshot sequence strictly increases.
+    let a = super::next_snapshot_seq();
+    let b = super::next_snapshot_seq();
+    assert!(b > a);
   }
 
   #[test]

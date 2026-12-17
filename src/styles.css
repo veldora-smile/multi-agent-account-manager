@@ -12399,28 +12399,47 @@ body.wx-col-resizing * {
   scrollbar-width: none;
 }
 
-/* Stack v0.5.6 (item 8): pull-to-refresh indicator on the Messages list.
-   Height follows the pull distance (set inline); the spinner shows while
-   the quota sync runs. */
+/* Stack v0.5.6 (item 8) + v0.5.73 tahap 8: pull-to-refresh indicator
+   on the Messages/Contacts lists. Transform-driven overlay: fixed
+   44px height pulled out of layout with a negative margin, hidden
+   above the list (translateY(-44px)) and following the finger via
+   inline transform — no layout-height thrash while pulling. */
 .ptr-indicator {
-  height: 0;
+  height: 44px;
+  margin-bottom: -44px;
+  transform: translateY(-44px);
+  position: relative;
+  z-index: 6;
   overflow: hidden;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
+  padding: 0 12px;
   font-size: 12px;
   color: var(--text-muted);
+  background: var(--list-bg);
+  border-bottom: 1px solid var(--border);
+  pointer-events: none;
 }
 .ptr-indicator.ptr-snap {
-  transition: height var(--motion-base) var(--ease-out);
+  transition: transform var(--motion-base) var(--ease-out);
 }
 .ptr-indicator.ready {
   color: var(--primary);
   font-weight: 600;
 }
-.ptr-indicator.refreshing {
-  height: 44px;
+.ptr-indicator.refreshing,
+.ptr-indicator.summary {
+  transform: translateY(0);
+}
+
+/* Stack v0.5.73 tahap 8: honest refresh summary / last-checked line
+   in the quota dashboard. */
+.dash-quota-sync-status {
+  font-size: 12px;
+  color: var(--text-muted);
+  margin: 2px 0 10px;
 }
 .ptr-spinner {
   width: 16px;

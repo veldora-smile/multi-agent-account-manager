@@ -1666,4 +1666,8 @@ export const indonesian: Readonly<Record<string, string>> = {
   "手动添加任意网站（需 HTTPS）": "Tambah manual situs apa pun (harus HTTPS)",
   "智能体、社交、邮箱或其他网站": "Situs agent, sosmed, mail, atau lainnya",
   "回到底部": "Lompat ke bawah",
+  "Quota checked {0}: {1} ok": "Kuota dicek {0}: {1} ok",
+  "{0} failed": "{0} gagal",
+  "{0} skipped (fresh)": "{0} dilewati (baru dicek)",
+  "Last checked {0}": "Terakhir dicek {0}",
 };

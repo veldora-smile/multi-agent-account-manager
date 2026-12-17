@@ -428,6 +428,12 @@ export interface AccountPageError {
 }
 
 export interface ManagerSnapshot {
+  /** Stack v0.5.73 tahap 8: backend construction sequence; a snapshot
+   * with a lower seq than the applied one is stale and dropped. */
+  seq?: number;
+  /** Stack v0.5.73 tahap 8: last finished quota refresh (ms, 0/absent
+   * = never this session). */
+  quotaLastCheckedMs?: number;
   platform: string;
   providers: ProviderInfo[];
   accounts: AccountRecord[];
@@ -491,11 +497,6 @@ export interface UpdateProgressEvent {
   downloaded: number;
   total: number | null;
   percent: number | null;
-  message: string;
-}
-
-export interface InstallUpdateOutcome {
-  status: string;
   message: string;
 }
 

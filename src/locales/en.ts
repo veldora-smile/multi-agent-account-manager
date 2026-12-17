@@ -1666,4 +1666,8 @@ export const english = {
   "手动添加任意网站（需 HTTPS）": "Manually add any site (HTTPS required)",
   "智能体、社交、邮箱或其他网站": "Agent, social, mail or another site",
   "回到底部": "Jump to bottom",
+  "Quota checked {0}: {1} ok": "Quota checked {0}: {1} ok",
+  "{0} failed": "{0} failed",
+  "{0} skipped (fresh)": "{0} skipped (fresh)",
+  "Last checked {0}": "Last checked {0}",
 } as const;

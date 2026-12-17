@@ -1,48 +1,44 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::AppHandle;
-#[cfg(desktop)]
-use tauri::Emitter;
 use url::Url;
 
-const LATEST_MANIFEST_URL: &str =
-  "https://github.com/veldora-smile/multi-agent-account-manager/releases/latest/download/latest.json";
-const GITHUB_LATEST_API_URL: &str =
-  "https://api.github.com/repos/veldora-smile/multi-agent-account-manager/releases/latest";
 const RELEASES_PAGE_URL: &str =
   "https://github.com/veldora-smile/multi-agent-account-manager/releases";
 
-/// Personal Stack build update feed (NOT the author's GitHub releases).
-/// The page body is HTML wrapping a `<pre id="update-feed">` with one JSON object:
-/// {"version", "versionCode", "apkUrl", "changelog"}.
-/// Fetch as text, extract the substring from the first '{' to the last '}' and
-/// parse it as JSON (tolerant parsing). If the fetch or parse fails, the check
-/// reports "no update info" instead of erroring.
+/// Personal Stack update feed: the GitHub Releases API "latest
+/// release" of the user's own fork (veldora-smile), never the
+/// upstream author's releases. The response is the standard GitHub
+/// release JSON (tag_name, body, published_at, html_url, assets[]);
+/// the APK asset is picked by name (stack-v<version>.apk first).
+/// If the fetch or parse fails, the check reports "no update info"
+/// (feed_unreachable) instead of erroring, so the silent startup
+/// check fails quietly with no popup and no crash.
+///
+/// Stack v0.5.73 tahap 8: the checker is alive — the frontend checks
+/// silently at startup at most once per ~6 h (its own localStorage
+/// cache) and this backend cache + ETag conditional request keep
+/// GitHub API traffic minimal even across manual checks. No
+/// auto-install: the UI only badges and links the release page.
+/// The dead upstream paths (check_for_updates manifest flow and
+/// download_and_install_update) were removed in the same tahap.
 pub const STACK_UPDATE_FEED_URL: &str =
   "https://api.github.com/repos/veldora-smile/multi-agent-account-manager/releases/latest";
 
-static UPDATE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// Backend result cache TTL; a manual check (force) bypasses it but
+/// still sends If-None-Match when an ETag is known (desktop; the
+/// mobile plugin fetch cannot set/read that header, so mobile relies
+/// on this cache + the frontend 6 h cache).
+const UPDATE_CACHE_TTL_SECS: u64 = 6 * 60 * 60;
 
-struct UpdateLockGuard;
-
-impl UpdateLockGuard {
-  fn try_acquire() -> Result<Self, String> {
-    if UPDATE_IN_FLIGHT
-      .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-      .is_err()
-    {
-      return Err("An update task is already in progress".to_string());
-    }
-    Ok(Self)
-  }
+struct CachedUpdateCheck {
+  fetched_at: std::time::Instant,
+  etag: Option<String>,
+  result: UpdateCheckResult,
 }
 
-impl Drop for UpdateLockGuard {
-  fn drop(&mut self) {
-    UPDATE_IN_FLIGHT.store(false, Ordering::SeqCst);
-  }
-}
+static UPDATE_CHECK_CACHE: tokio::sync::OnceCell<
+  tokio::sync::Mutex<Option<CachedUpdateCheck>>,
+> = tokio::sync::OnceCell::const_new();
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -63,21 +59,6 @@ pub struct UpdateCheckResult {
   pub feed_unreachable: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InstallUpdateRequest {
-  pub version: String,
-  pub download_url: String,
-  pub sha256: Option<String>,
-  pub filename: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct InstallUpdateOutcome {
-  pub status: String,
-  pub message: String,
-}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -89,29 +70,7 @@ pub struct UpdateProgressEvent {
   pub message: String,
 }
 
-#[derive(Debug, Deserialize)]
-struct LatestManifest {
-  version: String,
-  #[serde(default)]
-  notes: String,
-  #[serde(default)]
-  pub_date: Option<String>,
-  #[serde(default)]
-  release_page_url: Option<String>,
-  #[serde(default)]
-  platforms: HashMap<String, LatestPlatformAsset>,
-}
 
-#[derive(Debug, Deserialize)]
-struct LatestPlatformAsset {
-  url: String,
-  #[serde(default)]
-  sha256: Option<String>,
-  #[serde(default)]
-  filename: Option<String>,
-  #[serde(default)]
-  size: Option<u64>,
-}
 
 #[derive(Debug, Deserialize)]
 struct GithubRelease {
@@ -173,117 +132,6 @@ fn is_newer_version(current: &str, latest: &str) -> bool {
   c.is_prerelease && !l.is_prerelease
 }
 
-fn is_allowed_github_host(host: &str) -> bool {
-  let lower = host.to_ascii_lowercase();
-  lower == "github.com"
-    || lower.ends_with(".github.com")
-    || lower == "githubusercontent.com"
-    || lower.ends_with(".githubusercontent.com")
-}
-
-fn is_allowed_stack_host(host: &str) -> bool {
-  // Direct APK downloads for the personal Stack build: the feed may point at
-  // a Gofile direct (store) link or at the same storage hosting the feed.
-  let lower = host.to_ascii_lowercase();
-  lower == "gofile.io"
-    || lower.ends_with(".gofile.io")
-    || lower == "muse.ai"
-    || lower.ends_with(".muse.ai")
-}
-
-fn validate_download_url(raw: &str) -> Result<Url, String> {
-  let parsed = Url::parse(raw.trim()).map_err(|_| "Invalid update package URL".to_string())?;
-  if parsed.scheme() != "https" {
-    return Err("Update packages can only be downloaded over HTTPS".to_string());
-  }
-  let host = parsed.host_str().ok_or_else(|| "Update URL is missing a hostname".to_string())?;
-  if !is_allowed_github_host(host) && !is_allowed_stack_host(host) {
-    return Err(format!("Unsupported update host: {host}"));
-  }
-  Ok(parsed)
-}
-
-fn sanitize_filename(raw: Option<&str>, fallback: &str) -> String {
-  let base = raw
-    .unwrap_or("")
-    .rsplit(['/', '\\'])
-    .next()
-    .unwrap_or("")
-    .trim();
-  let cleaned: String = base
-    .chars()
-    .map(|c| {
-      if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-        c
-      } else {
-        '_'
-      }
-    })
-    .collect();
-  let trimmed = cleaned.trim_start_matches('.').to_string();
-  if trimmed.is_empty() || trimmed == ".." {
-    fallback.to_string()
-  } else {
-    trimmed
-  }
-}
-
-fn default_filename_for_platform(version: &str, url: &str) -> String {
-  let from_url = Url::parse(url)
-    .ok()
-    .and_then(|u| u.path_segments().and_then(|mut s| s.next_back().map(str::to_string)));
-  if let Some(name) = from_url {
-    if !name.trim().is_empty() {
-      return sanitize_filename(Some(&name), "update.bin");
-    }
-  }
-  let ver = clean_version(version);
-  match crate::platform::current_platform_name() {
-    "macos" => format!("account-manager-{ver}-macos.app.tar.gz"),
-    "windows" => format!("account-manager-{ver}-windows-setup.exe"),
-    "android" => format!("account-manager-{ver}-android.apk"),
-    "ios" => "account-manager-ios-unsigned.ipa".to_string(),
-    _ => format!("account-manager-{ver}.bin"),
-  }
-}
-
-fn select_github_asset<'a>(assets: &'a [GithubAsset], platform: &str) -> Option<&'a GithubAsset> {
-  match platform {
-    "macos" => assets
-      .iter()
-      .find(|a| a.name.to_ascii_lowercase().ends_with(".app.tar.gz"))
-      .or_else(|| {
-        assets
-          .iter()
-          .find(|a| a.name.to_ascii_lowercase().ends_with(".dmg"))
-      }),
-    "windows" => assets
-      .iter()
-      .find(|a| a.name.to_ascii_lowercase().ends_with("-setup.exe"))
-      .or_else(|| {
-        assets
-          .iter()
-          .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-      }),
-    "android" => assets
-      .iter()
-      .find(|a| a.name.to_ascii_lowercase().ends_with("-release.apk"))
-      .or_else(|| {
-        assets
-          .iter()
-          .find(|a| a.name.to_ascii_lowercase().ends_with(".apk"))
-      }),
-    "ios" => assets
-      .iter()
-      .find(|a| a.name.to_ascii_lowercase().ends_with("-ios-unsigned.ipa"))
-      .or_else(|| {
-        assets
-          .iter()
-          .find(|a| a.name.to_ascii_lowercase().ends_with(".ipa"))
-      }),
-    _ => None,
-  }
-}
 
 fn extract_sha256_digest(raw: Option<&str>) -> Option<String> {
   let clean = raw?.trim();
@@ -312,12 +160,73 @@ fn build_http_client(user_agent: &str, timeout_secs: u64) -> Result<reqwest::Cli
     .map_err(|e| format!("Failed to create the network client: {e}"))
 }
 
-async fn fetch_text_with_status(
+
+/// Android versionCode mapping used by the Tauri mobile build:
+/// version "0.5.73" -> 5073 (major * 1_000_000 + minor * 1_000 +
+/// patch). None when the version is not plain numeric x.y.z.
+fn version_code_of(raw: &str) -> Option<u64> {
+  let clean = clean_version(raw);
+  let mut parts = clean.split('.');
+  let major: u64 = parts.next()?.trim().parse().ok()?;
+  let minor: u64 = parts.next()?.trim().parse().ok()?;
+  let patch_raw = parts.next()?;
+  if parts.next().is_some() {
+    return None;
+  }
+  let patch: u64 = patch_raw
+    .trim()
+    .split(['-', '+'])
+    .next()?
+    .parse()
+    .ok()?;
+  Some(major * 1_000_000 + minor * 1_000 + patch)
+}
+
+/// Newer = higher versionCode when both versions map to one (the
+/// Android install-over rule); semver compare otherwise.
+fn update_is_newer(current: &str, latest: &str) -> bool {
+  match (version_code_of(current), version_code_of(latest)) {
+    (Some(c), Some(l)) => l > c,
+    _ => is_newer_version(current, latest),
+  }
+}
+
+/// Pick the release APK by name: the exact stack-v<latest>.apk the
+/// release process uploads, then any stack-*.apk, then any .apk.
+fn select_stack_apk_asset<'a>(
+  assets: &'a [GithubAsset],
+  latest_version: &str,
+) -> Option<&'a GithubAsset> {
+  let exact = format!("stack-v{}.apk", clean_version(latest_version)).to_ascii_lowercase();
+  assets
+    .iter()
+    .find(|a| a.name.to_ascii_lowercase() == exact)
+    .or_else(|| {
+      assets.iter().find(|a| {
+        let n = a.name.to_ascii_lowercase();
+        n.starts_with("stack-") && n.ends_with(".apk")
+      })
+    })
+    .or_else(|| {
+      assets
+        .iter()
+        .find(|a| a.name.to_ascii_lowercase().ends_with(".apk"))
+    })
+}
+
+struct FeedResponse {
+  status: u16,
+  body: String,
+  etag: Option<String>,
+}
+
+async fn fetch_feed(
   app: &AppHandle,
   url: &str,
   user_agent: &str,
   accept: Option<&str>,
-) -> Result<(u16, String), String> {
+  if_none_match: Option<&str>,
+) -> Result<FeedResponse, String> {
   #[cfg(desktop)]
   {
     let _ = app;
@@ -325,6 +234,9 @@ async fn fetch_text_with_status(
     let mut req = client.get(url);
     if let Some(acc) = accept {
       req = req.header("Accept", acc);
+    }
+    if let Some(etag) = if_none_match {
+      req = req.header("If-None-Match", etag);
     }
     let resp = req
       .send()
@@ -334,139 +246,39 @@ async fn fetch_text_with_status(
       return Err("Update response redirected to a non-HTTPS URL".to_string());
     }
     let status = resp.status().as_u16();
+    let etag = resp
+      .headers()
+      .get(reqwest::header::ETAG)
+      .and_then(|v| v.to_str().ok())
+      .map(|s| s.to_string());
     let body = resp
       .text()
       .await
       .map_err(|e| format!("Failed to read the update response: {e}"))?;
-    Ok((status, body))
+    Ok(FeedResponse { status, body, etag })
   }
 
   #[cfg(mobile)]
   {
+    let _ = if_none_match;
     let res = crate::platform::mobile::fetch_text(app, url, user_agent, accept).await?;
-    Ok((res.status, res.body))
+    Ok(FeedResponse {
+      status: res.status,
+      body: res.body,
+      etag: None,
+    })
   }
 }
 
-pub async fn check_for_updates(app: &AppHandle) -> Result<UpdateCheckResult, String> {
+/// Check the personal Stack update feed. `force` (manual About check)
+/// bypasses the 6 h backend cache; the silent startup check does
+/// not. On any fetch/parse failure, return "no update info"
+/// (feed_unreachable) instead of an error.
+pub async fn check_stack_update(
+  app: &AppHandle,
+  force: bool,
+) -> Result<UpdateCheckResult, String> {
   let current_version = app.package_info().version.to_string();
-  let platform_key = crate::platform::current_platform_name();
-  let user_agent = format!("multi-agent-account-manager/{current_version}");
-
-  if let Ok((200..=299, body)) =
-    fetch_text_with_status(app, LATEST_MANIFEST_URL, &user_agent, Some("application/json")).await
-  {
-    if let Ok(manifest) = serde_json::from_str::<LatestManifest>(&body) {
-      let latest_version = clean_version(&manifest.version).to_string();
-      let asset = manifest.platforms.get(platform_key);
-      let has_update = is_newer_version(&current_version, &latest_version);
-      return Ok(UpdateCheckResult {
-        current_version,
-        latest_version: if latest_version.is_empty() {
-          app.package_info().version.to_string()
-        } else {
-          latest_version
-        },
-        has_update,
-        release_notes: manifest.notes,
-        pub_date: manifest.pub_date,
-        download_url: asset.map(|a| a.url.clone()),
-        sha256: asset.and_then(|a| extract_sha256_digest(a.sha256.as_deref())),
-        filename: asset.and_then(|a| a.filename.clone()),
-        size: asset.and_then(|a| a.size),
-        release_page_url: manifest
-          .release_page_url
-          .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
-        feed_unreachable: false,
-      });
-    }
-  }
-
-  let (status, body) = fetch_text_with_status(
-    app,
-    GITHUB_LATEST_API_URL,
-    &user_agent,
-    Some("application/vnd.github+json"),
-  )
-  .await?;
-
-  if status == 404 {
-    return Ok(UpdateCheckResult {
-      current_version: current_version.clone(),
-      latest_version: current_version,
-      has_update: false,
-      release_notes: "This repository has not published any GitHub Release yet.".to_string(),
-      pub_date: None,
-      download_url: None,
-      sha256: None,
-      filename: None,
-      size: None,
-      release_page_url: RELEASES_PAGE_URL.to_string(),
-      feed_unreachable: false,
-    });
-  }
-
-  if !(200..=299).contains(&status) {
-    return Err(format!("Update check failed (GitHub API HTTP {status})"));
-  }
-
-  let release: GithubRelease =
-    serde_json::from_str(&body).map_err(|e| format!("Failed to parse update info: {e}"))?;
-  let latest_version = clean_version(&release.tag_name).to_string();
-  let has_update = is_newer_version(&current_version, &latest_version);
-  let asset = select_github_asset(&release.assets, platform_key);
-
-  Ok(UpdateCheckResult {
-    current_version: current_version.clone(),
-    latest_version: if latest_version.is_empty() {
-      current_version
-    } else {
-      latest_version
-    },
-    has_update,
-    release_notes: release.body.unwrap_or_default(),
-    pub_date: release.published_at,
-    download_url: asset.map(|a| a.browser_download_url.clone()),
-    sha256: asset.and_then(|a| extract_sha256_digest(a.digest.as_deref())),
-    filename: asset.map(|a| a.name.clone()),
-    size: asset.map(|a| a.size),
-    release_page_url: release
-      .html_url
-      .unwrap_or_else(|| RELEASES_PAGE_URL.to_string()),
-    feed_unreachable: false,
-  })
-}
-
-/// Android versionCode mapping used by the Tauri mobile build:
-/// version "0.5.5" -> 5005 (major * 1_000_000 + minor * 1_000 + patch).
-fn current_version_code(app: &AppHandle) -> u64 {
-  let v = app.package_info().version.to_string();
-  let parts: Vec<u64> = v
-    .split('.')
-    .map(|p| p.trim().parse::<u64>().unwrap_or(0))
-    .collect();
-  let major = parts.first().copied().unwrap_or(0);
-  let minor = parts.get(1).copied().unwrap_or(0);
-  let patch = parts.get(2).copied().unwrap_or(0);
-  major * 1_000_000 + minor * 1_000 + patch
-}
-
-fn is_gofile_page_url(raw: &str) -> bool {
-  let Ok(parsed) = Url::parse(raw.trim()) else {
-    return false;
-  };
-  let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
-  (host == "gofile.io" || host.ends_with(".gofile.io")) && parsed.path().starts_with("/d/")
-}
-
-/// Check the personal Stack update feed (never the author's GitHub releases).
-/// The feed page is HTML wrapping one JSON object; parse tolerantly by taking
-/// the substring from the first '{' to the last '}'. On any fetch/parse
-/// failure, return "no update info" (feed_unreachable) instead of an error,
-/// so the check fails silently with no popup and no crash.
-pub async fn check_stack_update(app: &AppHandle) -> Result<UpdateCheckResult, String> {
-  let current_version = app.package_info().version.to_string();
-  let current_code = current_version_code(app);
   let user_agent = format!("stack/{current_version}");
   let no_info = || UpdateCheckResult {
     current_version: current_version.clone(),
@@ -481,28 +293,58 @@ pub async fn check_stack_update(app: &AppHandle) -> Result<UpdateCheckResult, St
     release_page_url: String::new(),
     feed_unreachable: true,
   };
-  let Ok((status, body)) =
-    fetch_text_with_status(app, STACK_UPDATE_FEED_URL, &user_agent, Some("application/vnd.github+json")).await
+
+  let cache_lock = UPDATE_CHECK_CACHE
+    .get_or_init(|| async { tokio::sync::Mutex::new(None) })
+    .await;
+  let known_etag = {
+    let guard = cache_lock.lock().await;
+    match &*guard {
+      Some(cached)
+        if !force
+          && cached.fetched_at.elapsed()
+            < std::time::Duration::from_secs(UPDATE_CACHE_TTL_SECS) =>
+      {
+        return Ok(cached.result.clone());
+      }
+      Some(cached) => cached.etag.clone(),
+      None => None,
+    }
+  };
+
+  let Ok(resp) = fetch_feed(
+    app,
+    STACK_UPDATE_FEED_URL,
+    &user_agent,
+    Some("application/vnd.github+json"),
+    known_etag.as_deref(),
+  )
+  .await
   else {
     return Ok(no_info());
   };
-  if !(200..=299).contains(&status) {
+  if resp.status == 304 {
+    // Not modified: the cached result is still the latest word.
+    let mut guard = cache_lock.lock().await;
+    if let Some(cached) = guard.as_mut() {
+      cached.fetched_at = std::time::Instant::now();
+      return Ok(cached.result.clone());
+    }
     return Ok(no_info());
   }
-  let Ok(release) = serde_json::from_str::<GithubRelease>(&body) else {
+  if !(200..=299).contains(&resp.status) {
+    return Ok(no_info());
+  }
+  let Ok(release) = serde_json::from_str::<GithubRelease>(&resp.body) else {
     return Ok(no_info());
   };
   let latest_version = clean_version(&release.tag_name).to_string();
-  let _ = current_code;
-  let has_update = is_newer_version(&current_version, &latest_version) && !latest_version.is_empty();
-  let apk = release
-    .assets
-    .iter()
-    .find(|a| a.name.to_ascii_lowercase().ends_with(".apk"));
-  Ok(UpdateCheckResult {
-    current_version,
+  let has_update = !latest_version.is_empty() && update_is_newer(&current_version, &latest_version);
+  let apk = select_stack_apk_asset(&release.assets, &latest_version);
+  let result = UpdateCheckResult {
+    current_version: current_version.clone(),
     latest_version: if latest_version.is_empty() {
-      app.package_info().version.to_string()
+      current_version
     } else {
       latest_version
     },
@@ -515,8 +357,7 @@ pub async fn check_stack_update(app: &AppHandle) -> Result<UpdateCheckResult, St
       None
     },
     sha256: if has_update {
-      apk.and_then(|a| a.digest.clone())
-        .and_then(|d| d.strip_prefix("sha256:").map(|s| s.to_string()))
+      apk.and_then(|a| extract_sha256_digest(a.digest.as_deref()))
     } else {
       None
     },
@@ -526,512 +367,73 @@ pub async fn check_stack_update(app: &AppHandle) -> Result<UpdateCheckResult, St
       None
     },
     size: if has_update { apk.map(|a| a.size) } else { None },
-    release_page_url: if has_update { release.html_url.unwrap_or_else(|| RELEASES_PAGE_URL.to_string()) } else { String::new() },
-    feed_unreachable: false,
-  })
-}
-
-#[cfg(desktop)]
-fn emit_progress(
-  app: &AppHandle,
-  stage: &str,
-  downloaded: u64,
-  total: Option<u64>,
-  percent: Option<u8>,
-  message: &str,
-) {
-  let _ = app.emit(
-    "update-progress",
-    UpdateProgressEvent {
-      stage: stage.to_string(),
-      downloaded,
-      total,
-      percent,
-      message: message.to_string(),
+    release_page_url: if has_update {
+      release
+        .html_url
+        .unwrap_or_else(|| RELEASES_PAGE_URL.to_string())
+    } else {
+      String::new()
     },
-  );
-}
-
-#[cfg(desktop)]
-async fn download_to_updates_cache(
-  app: &AppHandle,
-  url: &str,
-  expected_sha256: Option<&str>,
-  filename: &str,
-  user_agent: &str,
-) -> Result<(std::path::PathBuf, u64), String> {
-  use sha2::{Digest, Sha256};
-  use std::io::Write;
-  use tauri::Manager;
-
-  let cache_root = app
-    .path()
-    .app_cache_dir()
-    .map_err(|e| format!("Failed to locate the cache directory: {e}"))?;
-  let updates_dir = cache_root.join("updates");
-  std::fs::create_dir_all(&updates_dir).map_err(|e| format!("Failed to create the update directory: {e}"))?;
-
-  let dest_path = updates_dir.join(filename);
-  let expected_hex = extract_sha256_digest(expected_sha256);
-
-  if let Some(ref want) = expected_hex {
-    if dest_path.is_file() {
-      if let Ok(actual) = compute_file_sha256_hex(&dest_path) {
-        if actual == *want {
-          let len = std::fs::metadata(&dest_path).map(|m| m.len()).unwrap_or(0);
-          return Ok((dest_path, len));
-        }
-      }
-    }
-  }
-
-  let part_path = updates_dir.join(format!("{filename}.part"));
-  let _ = std::fs::remove_file(&part_path);
-
-  emit_progress(app, "downloading", 0, None, Some(0), "Connecting to the download server...");
-
-  let client = build_http_client(user_agent, 600)?;
-  let mut resp = client
-    .get(url)
-    .send()
-    .await
-    .map_err(|e| format!("Failed to download the update package: {e}"))?;
-
-  if resp.url().scheme() != "https" {
-    return Err("Download redirected to a non-HTTPS URL".to_string());
-  }
-  if !resp.status().is_success() {
-    return Err(format!("Failed to download the update package (HTTP {})", resp.status().as_u16()));
-  }
-
-  let total = resp.content_length().filter(|&n| n > 0);
-  let mut file =
-    std::fs::File::create(&part_path).map_err(|e| format!("Failed to create the temporary update file: {e}"))?;
-  let mut hasher = Sha256::new();
-  let mut downloaded: u64 = 0;
-  let mut last_emit = std::time::Instant::now();
-  let mut last_percent: Option<u8> = None;
-
-  while let Some(chunk) = resp
-    .chunk()
-    .await
-    .map_err(|e| {
-      let _ = std::fs::remove_file(&part_path);
-      format!("Failed to read downloaded data: {e}")
-    })?
-  {
-    file.write_all(&chunk).map_err(|e| {
-      let _ = std::fs::remove_file(&part_path);
-      format!("Failed to write the temporary update file: {e}")
-    })?;
-    hasher.update(&chunk);
-    downloaded = downloaded.saturating_add(chunk.len() as u64);
-
-    let pct = total.map(|t| ((downloaded.saturating_mul(100)) / t).min(100) as u8);
-    if last_emit.elapsed() >= std::time::Duration::from_millis(150) || (pct.is_some() && pct != last_percent) {
-      last_emit = std::time::Instant::now();
-      last_percent = pct;
-      emit_progress(app, "downloading", downloaded, total, pct, "Downloading the update package...");
-    }
-  }
-
-  file.flush().map_err(|e| format!("Failed to refresh the cache: {e}"))?;
-  drop(file);
-
-  emit_progress(
-    app,
-    "verifying",
-    downloaded,
-    total.or(Some(downloaded)),
-    Some(100),
-    "Verifying the update package...",
-  );
-
-  let actual_hex = format!("{:x}", hasher.finalize());
-  if let Some(want) = expected_hex {
-    if actual_hex != want {
-      let _ = std::fs::remove_file(&part_path);
-      return Err("Update package SHA-256 check failed. Please retry.".to_string());
-    }
-  }
-
-  if dest_path.exists() {
-    let _ = std::fs::remove_file(&dest_path);
-  }
-  std::fs::rename(&part_path, &dest_path).map_err(|e| {
-    let _ = std::fs::remove_file(&part_path);
-    format!("Failed to save the update package: {e}")
-  })?;
-
-  if let Ok(entries) = std::fs::read_dir(&updates_dir) {
-    for entry in entries.flatten() {
-      let p = entry.path();
-      if p != dest_path {
-        if p.is_dir() {
-          let _ = std::fs::remove_dir_all(&p);
-        } else {
-          let _ = std::fs::remove_file(&p);
-        }
-      }
-    }
-  }
-
-  Ok((dest_path, downloaded))
-}
-
-#[cfg(desktop)]
-fn compute_file_sha256_hex(path: &std::path::Path) -> Result<String, std::io::Error> {
-  use sha2::{Digest, Sha256};
-  use std::io::Read;
-
-  let mut file = std::fs::File::open(path)?;
-  let mut hasher = Sha256::new();
-  let mut buf = [0u8; 16 * 1024];
-  loop {
-    let n = file.read(&mut buf)?;
-    if n == 0 {
-      break;
-    }
-    hasher.update(&buf[..n]);
-  }
-  Ok(format!("{:x}", hasher.finalize()))
-}
-
-#[cfg(target_os = "macos")]
-fn find_current_app_bundle() -> Option<std::path::PathBuf> {
-  let exe = std::env::current_exe().ok()?;
-  let mut cur = exe.as_path();
-  while let Some(parent) = cur.parent() {
-    if parent
-      .extension()
-      .and_then(|s| s.to_str())
-      .map(|ext| ext.eq_ignore_ascii_case("app"))
-      .unwrap_or(false)
-    {
-      return Some(parent.to_path_buf());
-    }
-    cur = parent;
-  }
-  None
-}
-
-#[cfg(target_os = "macos")]
-fn has_write_permission(dir: &std::path::Path) -> bool {
-  let probe = dir.join(format!(".maam-write-probe-{}", std::process::id()));
-  match std::fs::OpenOptions::new()
-    .write(true)
-    .create_new(true)
-    .open(&probe)
-  {
-    Ok(_) => {
-      let _ = std::fs::remove_file(&probe);
-      true
-    }
-    Err(_) => false,
-  }
-}
-
-#[cfg(target_os = "macos")]
-async fn install_macos_update(
-  app: &AppHandle,
-  dest_path: &std::path::Path,
-  downloaded: u64,
-) -> Result<InstallUpdateOutcome, String> {
-  let lower_name = dest_path
-    .file_name()
-    .and_then(|n| n.to_str())
-    .unwrap_or("")
-    .to_ascii_lowercase();
-
-  if lower_name.ends_with(".dmg") {
-    open::that_detached(dest_path).map_err(|e| format!("Failed to open the DMG installer: {e}"))?;
-    let msg = "DMG opened. Drag the app into Applications to replace it.";
-    emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
-    return Ok(InstallUpdateOutcome {
-      status: "installer_launched".to_string(),
-      message: msg.to_string(),
-    });
-  }
-
-  emit_progress(
-    app,
-    "installing",
-    downloaded,
-    Some(downloaded),
-    Some(100),
-    "Extracting the new version...",
-  );
-
-  let parent_dir = dest_path
-    .parent()
-    .ok_or_else(|| "Invalid update package path".to_string())?
-    .to_path_buf();
-  let extract_dir = parent_dir.join(format!(
-    "extract-{}",
-    std::time::SystemTime::now()
-      .duration_since(std::time::UNIX_EPOCH)
-      .map(|d| d.as_secs())
-      .unwrap_or(0)
-  ));
-  let archive_path = dest_path.to_path_buf();
-  let extract_dir_for_task = extract_dir.clone();
-
-  let extracted_app = tokio::task::spawn_blocking(move || -> Result<std::path::PathBuf, String> {
-    if extract_dir_for_task.exists() {
-      let _ = std::fs::remove_dir_all(&extract_dir_for_task);
-    }
-    std::fs::create_dir_all(&extract_dir_for_task)
-      .map_err(|e| format!("Failed to create the extraction directory: {e}"))?;
-
-    let status = std::process::Command::new("/usr/bin/tar")
-      .arg("-xzf")
-      .arg(&archive_path)
-      .arg("-C")
-      .arg(&extract_dir_for_task)
-      .status()
-      .map_err(|e| format!("Failed to extract with tar: {e}"))?;
-
-    if !status.success() {
-      return Err("Failed to extract the update package".to_string());
-    }
-
-    let mut found_app = None;
-    for entry in std::fs::read_dir(&extract_dir_for_task)
-      .map_err(|e| format!("Failed to scan the extracted directory: {e}"))?
-      .flatten()
-    {
-      let p = entry.path();
-      if p.is_dir()
-        && p
-          .extension()
-          .and_then(|s| s.to_str())
-          .map(|ext| ext.eq_ignore_ascii_case("app"))
-          .unwrap_or(false)
-      {
-        found_app = Some(p);
-        break;
-      }
-    }
-
-    let app_bundle = found_app.ok_or_else(|| "No .app directory found in the update package".to_string())?;
-    let _ = std::process::Command::new("/usr/bin/xattr")
-      .args(["-dr", "com.apple.quarantine"])
-      .arg(&app_bundle)
-      .status();
-    Ok(app_bundle)
-  })
-  .await
-  .map_err(|e| format!("Extraction interrupted: {e}"))??;
-
-  let Some(current_app) = find_current_app_bundle() else {
-    open::that_detached(&extract_dir).map_err(|e| format!("Failed to open the new version directory: {e}"))?;
-    let msg = "Running in dev mode. The new version was extracted to the directory — replace it manually.";
-    emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
-    return Ok(InstallUpdateOutcome {
-      status: "installer_launched".to_string(),
-      message: msg.to_string(),
-    });
+    feed_unreachable: false,
   };
-
-  let app_parent = current_app
-    .parent()
-    .ok_or_else(|| "Cannot locate the current app directory".to_string())?;
-  if !has_write_permission(app_parent) {
-    open::that_detached(&extract_dir).map_err(|e| format!("Failed to open the new version directory: {e}"))?;
-    let msg = "No write access to the current app directory. The new version directory is open — drag it over manually.";
-    emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
-    return Ok(InstallUpdateOutcome {
-      status: "installer_launched".to_string(),
-      message: msg.to_string(),
+  {
+    let mut guard = cache_lock.lock().await;
+    *guard = Some(CachedUpdateCheck {
+      fetched_at: std::time::Instant::now(),
+      etag: resp.etag,
+      result: result.clone(),
     });
   }
-
-  let swap_script = r#"pid="$1"
-src_app="$2"
-dst_app="$3"
-extract_dir="$4"
-i=0
-while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 100 ]; do
-  sleep 0.1
-  i=$((i + 1))
-done
-backup="${dst_app}.maam-backup.$$"
-rm -rf "$backup" 2>/dev/null || true
-if [ -e "$dst_app" ]; then
-  mv "$dst_app" "$backup" || exit 1
-fi
-if mv "$src_app" "$dst_app"; then
-  rm -rf "$backup" "$extract_dir" 2>/dev/null || true
-  /usr/bin/xattr -dr com.apple.quarantine "$dst_app" 2>/dev/null || true
-  /usr/bin/open -n "$dst_app"
-else
-  if [ -e "$backup" ] && [ ! -e "$dst_app" ]; then
-    mv "$backup" "$dst_app" 2>/dev/null || true
-  fi
-  exit 1
-fi"#;
-
-  std::process::Command::new("/bin/sh")
-    .arg("-c")
-    .arg(swap_script)
-    .arg("_")
-    .arg(std::process::id().to_string())
-    .arg(&extracted_app)
-    .arg(&current_app)
-    .arg(&extract_dir)
-    .stdin(std::process::Stdio::null())
-    .stdout(std::process::Stdio::null())
-    .stderr(std::process::Stdio::null())
-    .spawn()
-    .map_err(|e| format!("Failed to start the update process: {e}"))?;
-
-  let msg = "Update ready. Restarting the app...";
-  emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
-
-  let app_clone = app.clone();
-  tauri::async_runtime::spawn(async move {
-    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-    app_clone.exit(0);
-  });
-
-  Ok(InstallUpdateOutcome {
-    status: "restarting".to_string(),
-    message: msg.to_string(),
-  })
+  Ok(result)
 }
 
-#[cfg(windows)]
-async fn install_windows_update(
-  app: &AppHandle,
-  dest_path: &std::path::Path,
-  downloaded: u64,
-) -> Result<InstallUpdateOutcome, String> {
-  let lower_name = dest_path
-    .file_name()
-    .and_then(|n| n.to_str())
-    .unwrap_or("")
-    .to_ascii_lowercase();
-  if !lower_name.ends_with(".exe") {
-    return Err("Unsupported Windows installer format".to_string());
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn version_code_mapping_and_compare() {
+    assert_eq!(version_code_of("0.5.73"), Some(5073));
+    assert_eq!(version_code_of("v0.5.73"), Some(5073));
+    assert_eq!(version_code_of("1.2.3"), Some(1_002_003));
+    assert_eq!(version_code_of("0.5"), None);
+    assert_eq!(version_code_of("0.5.73.1"), None);
+    assert_eq!(version_code_of("beta"), None);
+    assert!(update_is_newer("0.5.72", "0.5.73"));
+    assert!(!update_is_newer("0.5.73", "0.5.73"));
+    assert!(!update_is_newer("0.5.73", "0.5.72"));
+    assert!(update_is_newer("0.5.99", "0.6.0"));
   }
 
-  emit_progress(
-    app,
-    "installing",
-    downloaded,
-    Some(downloaded),
-    Some(100),
-    "Starting the installer...",
-  );
-
-  std::process::Command::new(dest_path)
-    .args(["/P", "/UPDATE", "/R"])
-    .spawn()
-    .map_err(|e| format!("Failed to start the installer: {e}"))?;
-
-  let msg = "Installer started. Exiting to complete the update...";
-  emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
-
-  let app_clone = app.clone();
-  tauri::async_runtime::spawn(async move {
-    tokio::time::sleep(std::time::Duration::from_millis(350)).await;
-    app_clone.exit(0);
-  });
-
-  Ok(InstallUpdateOutcome {
-    status: "restarting".to_string(),
-    message: msg.to_string(),
-  })
-}
-
-pub async fn download_and_install_update(
-  app: &AppHandle,
-  req: InstallUpdateRequest,
-) -> Result<InstallUpdateOutcome, String> {
-  let validated_url = validate_download_url(&req.download_url)?;
-  let _guard = UpdateLockGuard::try_acquire()?;
-  let current_version = app.package_info().version.to_string();
-  let user_agent = format!("multi-agent-account-manager/{current_version}");
-  let fallback_name = default_filename_for_platform(&req.version, validated_url.as_str());
-  let filename = sanitize_filename(req.filename.as_deref(), &fallback_name);
-
-  #[cfg(target_os = "android")]
-  {
-    let sha = extract_sha256_digest(req.sha256.as_deref());
-    let res = crate::platform::mobile::download_and_install_apk(
-      app,
-      validated_url.as_str(),
-      sha.as_deref(),
-      &filename,
-      &user_agent,
-    )
-    .await?;
-    Ok(InstallUpdateOutcome {
-      status: res.status,
-      message: res.message,
-    })
-  }
-
-  #[cfg(target_os = "ios")]
-  {
-    let _ = (filename, user_agent);
-    crate::platform::mobile::open_external_url(app, validated_url.as_str()).await?;
-    Ok(InstallUpdateOutcome {
-      status: "installer_launched".to_string(),
-      message: "Opened the new IPA download in Safari. After downloading, install it with your signing tool.".to_string(),
-    })
-  }
-
-  #[cfg(desktop)]
-  {
-    let (dest_path, downloaded) = match download_to_updates_cache(
-      app,
-      validated_url.as_str(),
-      req.sha256.as_deref(),
-      &filename,
-      &user_agent,
-    )
-    .await
-    {
-      Ok(pair) => pair,
-      Err(err) => {
-        emit_progress(app, "error", 0, None, None, &err);
-        return Err(err);
-      }
+  #[test]
+  fn apk_asset_picked_by_name() {
+    let mk = |name: &str| GithubAsset {
+      name: name.to_string(),
+      browser_download_url: format!("https://example.invalid/{name}"),
+      size: 1,
+      digest: None,
     };
-
-    #[cfg(target_os = "macos")]
-    {
-      match install_macos_update(app, &dest_path, downloaded).await {
-        Ok(outcome) => Ok(outcome),
-        Err(err) => {
-          emit_progress(app, "error", downloaded, Some(downloaded), None, &err);
-          Err(err)
-        }
-      }
-    }
-
-    #[cfg(windows)]
-    {
-      match install_windows_update(app, &dest_path, downloaded).await {
-        Ok(outcome) => Ok(outcome),
-        Err(err) => {
-          emit_progress(app, "error", downloaded, Some(downloaded), None, &err);
-          Err(err)
-        }
-      }
-    }
-
-    #[cfg(all(not(target_os = "macos"), not(windows)))]
-    {
-      open::that_detached(&dest_path).map_err(|e| format!("Failed to open the update file: {e}"))?;
-      let msg = "Update package downloaded and opened";
-      emit_progress(app, "ready", downloaded, Some(downloaded), Some(100), msg);
-      Ok(InstallUpdateOutcome {
-        status: "installer_launched".to_string(),
-        message: msg.to_string(),
-      })
-    }
+    let assets = vec![
+      mk("multi-agent-account-manager-v0.5.0-arm64-release.apk"),
+      mk("stack-v0.5.72.apk"),
+      mk("stack-v0.5.73.apk"),
+      mk("notes.txt"),
+    ];
+    assert_eq!(
+      select_stack_apk_asset(&assets, "0.5.73").map(|a| a.name.as_str()),
+      Some("stack-v0.5.73.apk")
+    );
+    // No exact name: any stack-*.apk beats a generic .apk.
+    assert_eq!(
+      select_stack_apk_asset(&assets, "0.5.74").map(|a| a.name.as_str()),
+      Some("stack-v0.5.72.apk")
+    );
+    let generic = vec![mk("whatever.apk")];
+    assert_eq!(
+      select_stack_apk_asset(&generic, "0.5.74").map(|a| a.name.as_str()),
+      Some("whatever.apk")
+    );
+    assert!(select_stack_apk_asset(&[mk("a.zip")], "0.5.74").is_none());
   }
 }
 

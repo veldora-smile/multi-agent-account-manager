@@ -37,7 +37,7 @@ use sync_bundle::{
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
-use updater::{InstallUpdateOutcome, InstallUpdateRequest, UpdateCheckResult};
+use updater::UpdateCheckResult;
 
 #[cfg(desktop)]
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -2271,16 +2271,16 @@ async fn reset_site_adapter_overrides(
   mgr.reset_site_adapter_overrides().await
 }
 
+/// Personal Stack update check (fork GitHub Releases feed, never the
+/// upstream author's). Stack v0.5.73 tahap 8: `force` is the manual
+/// About check (bypasses the 6 h backend cache); the silent startup
+/// check passes false/absent. No auto-install anywhere.
 #[tauri::command]
-async fn check_for_updates(app: AppHandle) -> Result<UpdateCheckResult, String> {
-  updater::check_for_updates(&app).await
-}
-
-/// Personal Stack build update check (reads STACK_UPDATE_FEED_URL, never the
-/// author's GitHub releases). This is what the UI calls now.
-#[tauri::command]
-async fn check_stack_update(app: AppHandle) -> Result<UpdateCheckResult, String> {
-  updater::check_stack_update(&app).await
+async fn check_stack_update(
+  app: AppHandle,
+  force: Option<bool>,
+) -> Result<UpdateCheckResult, String> {
+  updater::check_stack_update(&app, force.unwrap_or(false)).await
 }
 
 /// Text received via Android ACTION_SEND ("Share to Stack"). Returns the
@@ -2296,14 +2296,6 @@ async fn get_pending_shared_text(app: AppHandle) -> Result<Option<String>, Strin
     let _ = app;
     Ok(None)
   }
-}
-
-#[tauri::command]
-async fn download_and_install_update(
-  app: AppHandle,
-  request: InstallUpdateRequest,
-) -> Result<InstallUpdateOutcome, String> {
-  updater::download_and_install_update(&app, request).await
 }
 
 #[tauri::command]
@@ -3194,10 +3186,8 @@ pub fn run() {
       get_site_adapters,
       save_site_adapter_overrides,
       reset_site_adapter_overrides,
-      check_for_updates,
       check_stack_update,
       get_pending_shared_text,
-      download_and_install_update,
       get_community_qr,
       window_control,
       open_external_url,
