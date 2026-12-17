@@ -12399,16 +12399,26 @@ body.wx-col-resizing * {
   scrollbar-width: none;
 }
 
-/* Stack v0.5.6 (item 8) + v0.5.73 tahap 8: pull-to-refresh indicator
-   on the Messages/Contacts lists. Transform-driven overlay: fixed
-   44px height pulled out of layout with a negative margin, hidden
-   above the list (translateY(-44px)) and following the finger via
-   inline transform — no layout-height thrash while pulling. */
+/* Stack v0.5.6 (item 8) + v0.5.73 tahap 8 + v0.5.74: pull-to-refresh
+   indicator on the Messages/Contacts lists. Absolute inside a
+   clipping wrapper: idle translateY(-44px) is clipped by .ptr-clip
+   (v0.5.73 had no clip ancestor, so the idle strip painted over the
+   bar above the list permanently). */
+.ptr-clip {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
 .ptr-indicator {
   height: 44px;
-  margin-bottom: -44px;
   transform: translateY(-44px);
-  position: relative;
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
   z-index: 6;
   overflow: hidden;
   display: flex;
@@ -15928,8 +15938,7 @@ button.direct-msg-quote {
   gap: 6px;
   align-items: center;
 }
-.endpoint-input-row .modal-input,
-.endpoint-input-row .text-input {
+.endpoint-input-row .modal-input {
   flex: 1 1 auto;
   min-width: 0;
 }
@@ -16369,11 +16378,11 @@ button.direct-msg-quote {
    wholesale rebuilds (msgIntrinsicStyle in main.ts) so scroll
    anchor, bottom pin and search-hit jump stay accurate in a
    120-message list. Thinking-dots inside a skipped row do not
-   paint — only visible bubbles animate. */
-.group-msg {
-  content-visibility: auto;
-  contain-intrinsic-size: auto 76px;
-}
+   paint — only visible bubbles animate.
+   Stack v0.5.74: .group-msg content-visibility REMOVED — estimated
+   76px offscreen rows broke bottom-pin/anchor restore (open chat
+   landed mid-list, menu reopen jumped back) and pushed held rows
+   out of view so the long-press clone vanished. List rows keep it. */
 .wx-chat-row {
   content-visibility: auto;
   contain-intrinsic-size: auto 64px;

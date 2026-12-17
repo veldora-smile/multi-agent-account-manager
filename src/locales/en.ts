@@ -1128,7 +1128,7 @@ export const english = {
   "使用 API key / CLI 命令。": "Use an API key / CLI command.",
   "其他网站": "Another website",
   "列表中没有的其他 AI 网站。": "Any other AI website not in the list.",
-  "将创建 {0} 账号，之后请在 {0} 官网页面登录。别名可以留空。": "A {0} account will be created, then sign in on the {0} web page. The alias can be left empty.",
+  "将创建 {0} 账号，之后请在 {0} 官网页面登录。别名可以留空。": "A new account for {0} will be created, then sign in on the {0} web page. The alias can be left empty.",
   "将把 DeepSeek 添加为网站 (chat.deepseek.com)，之后请在 DeepSeek 官网页面登录。": "DeepSeek will be added as a website (chat.deepseek.com). Then sign in on the DeepSeek web page.",
   "请在以下表单中填写 API key 或 CLI 命令。": "Fill in the API key or CLI command in the form below.",
   "请填写要添加的 AI 网站地址。": "Enter the address of the AI website to add.",

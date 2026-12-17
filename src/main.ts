@@ -2447,6 +2447,22 @@ function refreshDirectSpotlight(): void {
     // vanishes under the backdrop (the row was hidden above before
     // validation). Worst case is now: no clone, bubble visible,
     // menu beside the press point.
+    if (directSpotlightRect && spotEl) {
+      // Stack v0.5.74: live row shifted out of view (scroll restore
+      // drift) — keep the capture clone at its captured rect instead
+      // of vanishing; menu placed from that rect.
+      spotEl.style.display = "";
+      spotEl.style.left = `${directSpotlightRect.left}px`;
+      spotEl.style.top = `${directSpotlightRect.top}px`;
+      spotEl.style.width = `${directSpotlightRect.width}px`;
+      spotEl.style.height = `${directSpotlightRect.height}px`;
+      if (menuEl && menuEl.offsetWidth > 0 && menuEl.offsetHeight > 0) {
+        const placed = computeHeldMenuPlacement(directSpotlightRect, menuEl.offsetWidth, menuEl.offsetHeight, window.innerWidth, window.innerHeight);
+        menuEl.style.top = `${placed.top}px`;
+        menuEl.style.left = `${placed.left}px`;
+      }
+      return;
+    }
     row.style.visibility = "";
     if (spotEl) spotEl.style.display = "none";
     directSpotlightRect = null;
@@ -2476,6 +2492,22 @@ function refreshDirectSpotlight(): void {
     // Stack v0.5.70 (long-press bubble pendek): same restore as the
     // !clamped branch — never leave the original row hidden with no
     // clone to replace it; the menu falls back beside the point.
+    if (directSpotlightRect && spotEl) {
+      // Stack v0.5.74: live row shifted out of view (scroll restore
+      // drift) — keep the capture clone at its captured rect instead
+      // of vanishing; menu placed from that rect.
+      spotEl.style.display = "";
+      spotEl.style.left = `${directSpotlightRect.left}px`;
+      spotEl.style.top = `${directSpotlightRect.top}px`;
+      spotEl.style.width = `${directSpotlightRect.width}px`;
+      spotEl.style.height = `${directSpotlightRect.height}px`;
+      if (menuEl && menuEl.offsetWidth > 0 && menuEl.offsetHeight > 0) {
+        const placed = computeHeldMenuPlacement(directSpotlightRect, menuEl.offsetWidth, menuEl.offsetHeight, window.innerWidth, window.innerHeight);
+        menuEl.style.top = `${placed.top}px`;
+        menuEl.style.left = `${placed.left}px`;
+      }
+      return;
+    }
     row.style.visibility = "";
     if (spotEl) spotEl.style.display = "none";
     directSpotlightRect = null;
@@ -2841,6 +2873,7 @@ function spotlightHtmlForRow(row: HTMLElement): string {
   // if any) from the clone itself so it is always visible, however
   // many times openSheet runs.
   clone.style.visibility = "";
+  clone.style.removeProperty("contain-intrinsic-size");
   if (clone.style.display === "none") clone.style.display = "";
   // Stack v0.5.70 (read more): the clone always shows the FULL text —
   // strip the fold clip and drop the toggle button, or select-all in
@@ -2957,6 +2990,17 @@ function refreshHeldSpotlight(): void {
     // Stack v0.5.70 (long-press bubble pendek): the original row was
     // hidden above BEFORE validation — restore it here, or a
     // rejected short bubble disappears entirely with no clone.
+    if (heldSpotlightRect && spotEl) {
+      // Stack v0.5.74: keep capture clone (see direct twin).
+      spotEl.style.display = "";
+      spotEl.style.left = `${heldSpotlightRect.left}px`;
+      spotEl.style.top = `${heldSpotlightRect.top}px`;
+      spotEl.style.width = `${heldSpotlightRect.width}px`;
+      spotEl.style.height = `${heldSpotlightRect.height}px`;
+      positionHeldMenu();
+      logHeldSpotlightGeom("refresh-keep-capture");
+      return;
+    }
     row.style.visibility = "";
     if (spotEl) spotEl.style.display = "none";
     heldSpotlightRect = null;
@@ -2980,6 +3024,17 @@ function refreshHeldSpotlight(): void {
     // Stack v0.5.70 (long-press bubble pendek): same restore as the
     // !clamped branch — never leave the original row hidden with no
     // clone to replace it.
+    if (heldSpotlightRect && spotEl) {
+      // Stack v0.5.74: keep capture clone (see direct twin).
+      spotEl.style.display = "";
+      spotEl.style.left = `${heldSpotlightRect.left}px`;
+      spotEl.style.top = `${heldSpotlightRect.top}px`;
+      spotEl.style.width = `${heldSpotlightRect.width}px`;
+      spotEl.style.height = `${heldSpotlightRect.height}px`;
+      positionHeldMenu();
+      logHeldSpotlightGeom("refresh-keep-capture");
+      return;
+    }
     row.style.visibility = "";
     if (spotEl) spotEl.style.display = "none";
     heldSpotlightRect = null;
@@ -4209,7 +4264,7 @@ let navPillAnim: { from: number; to: number; startedAt: number } | null =
   null;
 
 function prefersReducedMotion(): boolean {
-  return prefersReducedMotion();
+  return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 }
 
 /** Tahap 6: every smooth scrollIntoView goes through here so
@@ -11804,20 +11859,24 @@ function renderWizardModal(state: ManagerSnapshot): string {
     bodyHtml = `
       <div class="modal-desc">${escapeHtml(step2Intro)}</div>
       ${choice.kind === "web" ? `
-        <label class="field-label" for="wizard-alias">${tHtml("别名（可选）")}</label>
-        <input id="wizard-alias" class="text-input" type="text" value="${escapeHtml(wiz.aliasDraft)}" placeholder="${escapeHtml(t("例如：工作用 Muse"))}" />
+        <div class="ext-field">
+          <label class="field-label" for="wizard-alias">${tHtml("别名（可选）")}</label>
+          <input id="wizard-alias" class="modal-input" type="text" value="${escapeHtml(wiz.aliasDraft)}" placeholder="${escapeHtml(t("例如：工作用 Muse"))}" />
+        </div>
         ${categoryAllowsEndpoint(providerCategoryOf(state, choice.id)) ? `
-        <label class="field-label" for="wizard-endpoint">${tHtml("专属链接（可选）")}</label>
-        <div class="endpoint-input-row">
-          <input id="wizard-endpoint" class="text-input" type="${wiz.endpointVisible ? "text" : "password"}" autocomplete="off" autocapitalize="off" spellcheck="false" value="${escapeHtml(wiz.endpointDraft ?? "")}" placeholder="https://…" />
-          <button id="wizard-endpoint-toggle" class="mini-btn" type="button">${wiz.endpointVisible ? tHtml("隐藏") : tHtml("显示")}</button>
+        <div class="ext-field">
+          <label class="field-label" for="wizard-endpoint">${tHtml("专属链接（可选）")}</label>
+          <div class="endpoint-input-row">
+          <input id="wizard-endpoint" class="modal-input" type="${wiz.endpointVisible ? "text" : "password"}" autocomplete="off" autocapitalize="off" spellcheck="false" value="${escapeHtml(wiz.endpointDraft ?? "")}" placeholder="https://…" />
+            <button id="wizard-endpoint-toggle" class="mini-btn" type="button">${wiz.endpointVisible ? tHtml("隐藏") : tHtml("显示")}</button>
+          </div>
         </div>
         <div class="modal-hint">${tHtml("每个账号自己的入口链接，可包含密钥；请勿分享。不会随同步发送。")} ${tHtml("链接域名必须与站点一致（HTTPS）。")}</div>
         ` : ""}
       ` : ""}
       ${extFormHtml}
       ${wiz.error && choice.kind !== "api" ? `<div class="field-error">${escapeHtml(wiz.error)}</div>` : ""}
-      <div class="modal-actions">
+      <div class="modal-footer">
         <button id="wizard-back-btn" class="btn" type="button">${tHtml("返回")}</button>
         <button id="wizard-next-btn" class="btn primary" type="button" ${wiz.busy ? "disabled" : ""}>${escapeHtml(wiz.busy ? t("处理中…") : actionLabel)}</button>
       </div>`;
@@ -11830,7 +11889,7 @@ function renderWizardModal(state: ManagerSnapshot): string {
         <div class="wizard-done-icon">✓</div>
         <div class="modal-desc">${escapeHtml(t("Member added"))} — ${escapeHtml(t("{0} is ready. Open the chat to start.", wiz.addedExtName ?? ""))}</div>
       </div>
-      <div class="modal-actions">
+      <div class="modal-footer">
         <button id="wizard-open-ext-chat-btn" class="btn primary" type="button">${escapeHtml(t("Open chat"))}</button>
         <button id="wizard-done-btn" class="btn" type="button">${tHtml("完成")}</button>
       </div>`
@@ -11839,7 +11898,7 @@ function renderWizardModal(state: ManagerSnapshot): string {
         <div class="wizard-done-icon">✓</div>
         <div class="modal-desc">${escapeHtml(t("账号已创建。现在请在服务官网页面登录。"))}</div>
       </div>
-      <div class="modal-actions">
+      <div class="modal-footer">
         <button id="wizard-open-login-btn" class="btn primary" type="button">${tHtml("打开登录")}</button>
         <button id="wizard-done-btn" class="btn" type="button">${tHtml("完成")}</button>
       </div>`;
@@ -11848,7 +11907,7 @@ function renderWizardModal(state: ManagerSnapshot): string {
   const footerHtml =
     wiz.step === 1
       ? `
-      <div class="modal-actions">
+      <div class="modal-footer">
         <button id="wizard-cancel-btn" class="btn" type="button">${tHtml("取消")}</button>
         <button id="wizard-next-btn" class="btn primary" type="button" ${wiz.choice ? "" : "disabled"}>${tHtml("下一步")}</button>
       </div>`
@@ -11920,7 +11979,7 @@ function renderSharePickModal(state: ManagerSnapshot): string {
           ${accountRows || ""}
           ${!groupRows && !accountRows ? `<div class="modal-desc">${escapeHtml(t("还没有群聊或账号。请先在 Messages 中创建群聊。"))}</div>` : ""}
         </div>
-        <div class="modal-actions">
+        <div class="modal-footer">
           <button id="share-pick-cancel-btn" class="btn" type="button">${tHtml("取消")}</button>
         </div>
       </div>
@@ -15862,8 +15921,10 @@ function renderMobileMessagesTab(state: ManagerSnapshot): string {
     ${conflictsHtml}
     ${verifyBannerHtml}
     ${renderChatSelectBar()}
-    ${renderPtrIndicatorHtml()}
-    <div class="mobile-im-scroll">${bodyHtml}</div>
+    <div class="ptr-clip">
+      ${renderPtrIndicatorHtml()}
+      <div class="mobile-im-scroll">${bodyHtml}</div>
+    </div>
   `;
 }
 
@@ -16092,10 +16153,12 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
       ${mobileContactQuery ? `<button id="mobile-contact-search-clear" class="mini-link-btn" type="button">${tHtml("清空")}</button>` : ""}
     </div>
     ${conflictsHtml}
-    ${renderPtrIndicatorHtml()}
-    <div class="mobile-im-scroll">
-      <div class="qq-group-list">
-        ${contactsBodyHtml}
+    <div class="ptr-clip">
+      ${renderPtrIndicatorHtml()}
+      <div class="mobile-im-scroll">
+        <div class="qq-group-list">
+          ${contactsBodyHtml}
+        </div>
       </div>
     </div>
   `;

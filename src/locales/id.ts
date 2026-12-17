@@ -1128,7 +1128,7 @@ export const indonesian: Readonly<Record<string, string>> = {
   "使用 API key / CLI 命令。": "Pakai API key / perintah CLI.",
   "其他网站": "Situs web lain",
   "列表中没有的其他 AI 网站。": "Situs AI apa pun yang belum ada di daftar.",
-  "将创建 {0} 账号，之后请在 {0} 官网页面登录。别名可以留空。": "Akun {0} akan dibuat, lalu kamu login lewat halaman web {0}. Alias boleh dikosongkan.",
+  "将创建 {0} 账号，之后请在 {0} 官网页面登录。别名可以留空。": "Akun baru untuk {0} akan dibuat, lalu login lewat halaman web {0}. Alias boleh dikosongkan.",
   "将把 DeepSeek 添加为网站 (chat.deepseek.com)，之后请在 DeepSeek 官网页面登录。": "DeepSeek akan ditambahkan sebagai situs web (chat.deepseek.com). Setelah itu, login lewat halaman web DeepSeek.",
   "请在以下表单中填写 API key 或 CLI 命令。": "Isi API key atau perintah CLI di formulir berikut.",
   "请填写要添加的 AI 网站地址。": "Isi alamat situs AI yang mau ditambahkan.",
