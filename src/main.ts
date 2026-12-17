@@ -1037,14 +1037,6 @@ const ICON_DASHBOARD = `<svg width="20" height="20" viewBox="0 0 24 24" fill="no
 const ICON_TEMPLATE = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z"/></svg>`;
 const ICON_HISTORY = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>`;
 
-const CUSTOM_SITE_PRESETS: Array<{ name: string; shortName: string; entryUrl: string; allowedHosts: string }> = [
-  { name: "ChatGPT", shortName: "GPT", entryUrl: "https://chatgpt.com/", allowedHosts: "auth.openai.com, openai.com" },
-  { name: "Claude", shortName: "Claude", entryUrl: "https://claude.ai/", allowedHosts: "accounts.google.com" },
-  { name: "Gemini", shortName: "Gemini", entryUrl: "https://gemini.google.com/", allowedHosts: "accounts.google.com" },
-  { name: "Kimi", shortName: "Kimi", entryUrl: "https://kimi.moonshot.cn/", allowedHosts: "kimi.com" },
-  { name: "Grok", shortName: "Grok", entryUrl: "https://grok.com/", allowedHosts: "x.ai, accounts.x.ai" },
-];
-
 function customProviderBadgeColor(providerId: string): string {
   const palette = ["#2563eb", "#7c3aed", "#059669", "#d97706", "#db2777", "#0891b2"];
   let hash = 0;
@@ -12445,20 +12437,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           <div class="modal-title">${tHtml("自定义隔离网页站点")}</div>
           <div class="modal-desc">${tHtml("添加任意 AI 网站（需 HTTPS），享受多号 Cookie 隔离与独立代理路由。")}</div>
           <div class="update-error-box custom-site-warning">⚠️ ${tHtml("警告：通过应用内 WebView 登录不是普通浏览器访问。服务商可能检测到这种访问并标记或封停您的账号——就像 DeepSeek 那样。请确认您接受这一风险后再继续。")}</div>
-          <div class="skill-presets-row custom-site-presets">
-            <span class="skill-presets-label">${tHtml("常用站点预设：")}</span>
-            ${CUSTOM_SITE_PRESETS.map(
-              (preset, idx) =>
-                `<button class="preset-chip" data-custom-site-preset="${idx}" type="button" ${saving ? "disabled" : ""}>${escapeHtml(preset.name)}</button>`
-            ).join("")}
-          </div>
           <div class="skill-editor-box">
             <div class="sync-inline-row">
-              <input id="custom-site-name" class="modal-input" maxlength="32" placeholder="${tHtml("站点名称（如 ChatGPT）")}" value="${escapeHtml(cpModal.nameDraft)}" ${saving ? "disabled" : ""} />
-              <input id="custom-site-short" class="modal-input" maxlength="12" placeholder="${tHtml("简称（如 GPT）")}" value="${escapeHtml(cpModal.shortNameDraft)}" ${saving ? "disabled" : ""} />
+              <input id="custom-site-name" class="modal-input" maxlength="32" placeholder="${tHtml("站点名称")}" value="${escapeHtml(cpModal.nameDraft)}" ${saving ? "disabled" : ""} />
+              <input id="custom-site-short" class="modal-input" maxlength="12" placeholder="${tHtml("简称")}" value="${escapeHtml(cpModal.shortNameDraft)}" ${saving ? "disabled" : ""} />
             </div>
-            <input id="custom-site-url" class="modal-input" maxlength="256" placeholder="${tHtml("入口网址（如 https://chatgpt.com/）")}" value="${escapeHtml(cpModal.entryUrlDraft)}" ${saving ? "disabled" : ""} />
-            <input id="custom-site-hosts" class="modal-input" maxlength="256" placeholder="${tHtml("附加 OAuth 登录域名（逗号分隔，如 accounts.google.com，可选）")}" value="${escapeHtml(cpModal.allowedHostsDraft)}" ${saving ? "disabled" : ""} />
+            <input id="custom-site-url" class="modal-input" maxlength="256" placeholder="${tHtml("入口网址（如 https://example.com/）")}" value="${escapeHtml(cpModal.entryUrlDraft)}" ${saving ? "disabled" : ""} />
+            <input id="custom-site-hosts" class="modal-input" maxlength="256" placeholder="${tHtml("附加 OAuth 登录域名（逗号分隔，可选）")}" value="${escapeHtml(cpModal.allowedHostsDraft)}" ${saving ? "disabled" : ""} />
             <div class="skill-editor-actions">
               <label class="custom-site-risk-ack"><input id="custom-site-risk-ack" type="checkbox" ${cpModal.riskAck ? "checked" : ""} ${saving ? "disabled" : ""} /> ${tHtml("我了解这一风险")}</label>
               <button id="custom-site-save-btn" class="btn primary" type="button" ${saving || !cpModal.riskAck ? "disabled" : ""}>${saving ? t("添加中...") : t("+ 添加自定义站点")}</button>
@@ -13789,7 +13774,7 @@ function renderMobileMeTab(state: ManagerSnapshot): string {
             <span class="me-cell-icon">${ICON_PLUS}</span>
             <span class="me-cell-main">
               <span class="me-cell-label">${tHtml("自定义隔离网页站点")}</span>
-              <span class="me-cell-sub">${tHtml("添加 ChatGPT / Claude / Gemini 或任意 AI 网站")}</span>
+              <span class="me-cell-sub">${tHtml("手动添加任意 AI 网站（需 HTTPS）")}</span>
             </span>
             <span class="me-cell-val">${(state.customProviders ?? []).length}</span>
             <span class="me-cell-arrow">›</span>
@@ -27426,20 +27411,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     });
   });
 
-  document.querySelectorAll<HTMLButtonElement>("[data-custom-site-preset]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      if (modal.kind !== "custom-provider" || modal.saving) return;
-      const idx = Number(btn.dataset.customSitePreset ?? "-1");
-      const preset = CUSTOM_SITE_PRESETS[idx];
-      if (!preset) return;
-      modal.nameDraft = preset.name;
-      modal.shortNameDraft = preset.shortName;
-      modal.entryUrlDraft = preset.entryUrl;
-      modal.allowedHostsDraft = preset.allowedHosts;
-      modal.error = undefined;
-      render();
-    });
-  });
   document.querySelector<HTMLInputElement>("#custom-site-name")?.addEventListener("input", (ev) => {
     if (modal.kind === "custom-provider") modal.nameDraft = (ev.currentTarget as HTMLInputElement).value;
   });

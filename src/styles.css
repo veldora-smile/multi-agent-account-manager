@@ -11673,10 +11673,6 @@ body.wx-col-resizing * {
   z-index: 25;
 }
 
-.custom-site-presets {
-  flex-wrap: wrap;
-}
-
 .tpl-list {
   display: flex;
   flex-direction: column;
