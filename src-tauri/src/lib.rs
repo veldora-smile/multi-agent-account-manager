@@ -1203,6 +1203,7 @@ async fn update_app_settings(
   minimize_to_tray: bool,
   global_shortcut: String,
   auto_approve: Option<bool>,
+  run_in_background: Option<bool>,
   isolate_same_proxy_keep_alive: Option<bool>,
   silent_sync_interval_mins: Option<u16>,
   enable_protocol_transport: Option<bool>,
@@ -1225,6 +1226,7 @@ async fn update_app_settings(
       minimize_to_tray,
       &global_shortcut,
       auto_approve,
+      run_in_background,
       isolate_same_proxy_keep_alive,
       silent_sync_interval_mins,
       enable_protocol_transport,
@@ -3210,6 +3212,29 @@ pub fn run() {
     .build(tauri::generate_context!())
     .expect("error while building tauri application")
     .run(|app_handle, event| {
+      // Stack v0.5.70 (tahap 5): mobile foreground tracking for the
+      // run-in-background toggle (Android onPause/onResume via
+      // WindowEvent::Suspended/Resumed, mobile-only variants).
+      #[cfg(mobile)]
+      match &event {
+        tauri::RunEvent::WindowEvent {
+          event: tauri::WindowEvent::Suspended,
+          ..
+        } => {
+          if let Some(mgr) = app_handle.try_state::<Arc<SessionManager>>() {
+            mgr.set_app_foreground(false);
+          }
+        }
+        tauri::RunEvent::WindowEvent {
+          event: tauri::WindowEvent::Resumed,
+          ..
+        } => {
+          if let Some(mgr) = app_handle.try_state::<Arc<SessionManager>>() {
+            mgr.set_app_foreground(true);
+          }
+        }
+        _ => {}
+      }
       if matches!(event, tauri::RunEvent::Exit) {
         singbox_sidecar::shutdown_all();
       }

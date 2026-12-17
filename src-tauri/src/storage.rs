@@ -182,6 +182,14 @@ pub struct AppSettings {
   pub ui_zoom_percent: u16,
   #[serde(default = "default_true")]
   pub auto_approve: bool,
+  /// Stack v0.5.70 (tahap 5): run-in-background toggle (mobile).
+  /// Default ON = pre-0.5.70 behaviour. OFF only gates work that
+  /// has not started yet (next group turn, approval monitor) while
+  /// the app is not in the foreground; a running turn finishes,
+  /// silent-sync/WebDAV keep running. Stored value always honoured,
+  /// no forced migration (same rule as auto_approve).
+  #[serde(default = "default_true")]
+  pub run_in_background: bool,
   #[serde(default = "default_true")]
   pub isolate_same_proxy_keep_alive: bool,
   #[serde(default = "default_silent_sync_interval_mins")]
@@ -243,6 +251,7 @@ impl Default for AppSettings {
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
       auto_approve: true,
+      run_in_background: true,
       isolate_same_proxy_keep_alive: true,
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
       enable_protocol_transport: true,
@@ -2285,6 +2294,13 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     {
       settings.auto_approve = auto_approve;
     }
+    if let Some(run_in_background) = settings_obj
+      .get("runInBackground")
+      .or_else(|| settings_obj.get("run_in_background"))
+      .and_then(|v| v.as_bool())
+    {
+      settings.run_in_background = run_in_background;
+    }
     if let Some(isolate) = settings_obj
       .get("isolateSameProxyKeepAlive")
       .or_else(|| settings_obj.get("isolate_same_proxy_keep_alive"))
@@ -4296,6 +4312,51 @@ mod tests {
     assert!(!kept_off.settings.auto_approve);
     // Fresh stores default to on.
     assert!(super::AppSettings::default().auto_approve);
+  }
+
+  #[test]
+  fn migrate_run_in_background_defaults_on_and_keeps_explicit_choice() {
+    // Stack v0.5.70 (tahap 5): old store without the key gets the
+    // ON default (pre-0.5.70 behaviour); explicit false/true are
+    // honoured as stored, camelCase and snake_case both parse,
+    // and the value roundtrips through serialization.
+    let missing = serde_json::json!({
+      "version": 3,
+      "accounts": [],
+      "settings": { "autoApprove": true }
+    });
+    let (migrated, _) = migrate_from_value(missing).expect("migrate store without key");
+    assert!(migrated.settings.run_in_background);
+    let off = serde_json::json!({
+      "version": 3,
+      "accounts": [],
+      "settings": { "runInBackground": false }
+    });
+    let (migrated_off, _) = migrate_from_value(off).expect("migrate store toggle off");
+    assert!(!migrated_off.settings.run_in_background);
+    let off_snake = serde_json::json!({
+      "version": 3,
+      "accounts": [],
+      "settings": { "run_in_background": false }
+    });
+    let (migrated_snake, _) =
+      migrate_from_value(off_snake).expect("migrate store toggle off snake_case");
+    assert!(!migrated_snake.settings.run_in_background);
+    let on = serde_json::json!({
+      "version": 3,
+      "accounts": [],
+      "settings": { "runInBackground": true }
+    });
+    let (migrated_on, _) = migrate_from_value(on).expect("migrate store toggle on");
+    assert!(migrated_on.settings.run_in_background);
+    let reserialized = serde_json::to_value(&migrated_off).expect("serialize store");
+    assert_eq!(
+      reserialized["settings"]["runInBackground"],
+      serde_json::json!(false)
+    );
+    let (roundtrip, _) = migrate_from_value(reserialized).expect("roundtrip migrate");
+    assert!(!roundtrip.settings.run_in_background);
+    assert!(super::AppSettings::default().run_in_background);
   }
 
   #[test]

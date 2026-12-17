@@ -399,6 +399,8 @@ export const indonesian: Readonly<Record<string, string>> = {
   "关闭主窗口时最小化到系统托盘": "Minimize ke tray saat jendela utama ditutup",
   "自动审批权限请求（协议模式）": "Otomatis setujui permintaan izin (mode protokol)",
   "自动审批权限请求（前台与后台保活账号）": "Otomatis setujui permintaan izin (akun aktif & latar belakang)",
+  "在后台继续运行": "Jalankan di background",
+  "关闭后，正在进行的回复会完成；下一轮回复与后台审批将等到打开应用后再继续。同步与 WebDAV 不受影响。": "Kalau mati, balasan yang sedang berjalan selesai utuh; turn berikutnya dan approval monitor menunggu sampai app dibuka. Sync dan WebDAV tetap jalan.",
   "开启后，单聊/群聊协议模式的工具授权请求将自动允许，并跳过删除/退出/支付等高危操作。": "Setelah aktif, permintaan izin tool di mode protokol chat pribadi / grup akan otomatis disetujui, kecuali tindakan berisiko seperti menghapus, keluar, atau membayar.",
   "开启后，单聊/群聊协议模式与保活网页的工具授权请求将自动允许，并跳过删除/退出/支付等高危操作。": "Setelah aktif, permintaan izin tool di mode protokol chat pribadi / grup dan halaman web latar belakang akan otomatis disetujui, kecuali tindakan berisiko seperti menghapus, keluar, atau membayar.",
   "同代理仅保活当前账号（防多号同 IP 限流）": "Satu proxy hanya menjaga satu akun tetap aktif (cegah limit karena banyak akun pakai IP yang sama)",

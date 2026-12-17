@@ -6541,6 +6541,8 @@ pub struct SessionManager {
   last_sync_timestamp: AtomicU64,
   minimize_to_tray: AtomicBool,
   auto_approve: AtomicBool,
+  run_in_background: AtomicBool,
+  app_foreground: AtomicBool,
   ui_zoom_percent: AtomicU16,
   protocol_capture: AtomicBool,
   main_window_focused: AtomicBool,
@@ -6633,6 +6635,7 @@ impl SessionManager {
     crate::providers::sync_custom_providers(&loaded.store.custom_providers);
     let initial_minimize = loaded.store.settings.minimize_to_tray;
     let initial_auto_approve = loaded.store.settings.auto_approve;
+    let initial_run_in_background = loaded.store.settings.run_in_background;
     let initial_ui_zoom = normalize_ui_zoom_percent(loaded.store.settings.ui_zoom_percent);
     let sync_server_state = {
       let path = app_data_dir.join("sync-server.json");
@@ -6662,6 +6665,8 @@ impl SessionManager {
       last_sync_timestamp: AtomicU64::new(0),
       minimize_to_tray: AtomicBool::new(initial_minimize),
       auto_approve: AtomicBool::new(initial_auto_approve),
+      run_in_background: AtomicBool::new(initial_run_in_background),
+      app_foreground: AtomicBool::new(true),
       ui_zoom_percent: AtomicU16::new(initial_ui_zoom),
       protocol_capture: AtomicBool::new(false),
       main_window_focused: AtomicBool::new(true),
@@ -6763,6 +6768,36 @@ impl SessionManager {
   #[cfg_attr(not(desktop), allow(dead_code))]
   pub fn set_main_window_focused(&self, focused: bool) {
     self.main_window_focused.store(focused, Ordering::SeqCst);
+  }
+
+  /// Stack v0.5.70 (tahap 5): mobile foreground tracking, fed by
+  /// WindowEvent::Suspended/Resumed in lib.rs (Android onPause /
+  /// onResume). Starts true; desktop never flips it.
+  pub fn set_app_foreground(&self, foreground: bool) {
+    let previous = self.app_foreground.swap(foreground, Ordering::SeqCst);
+    if previous != foreground {
+      crate::diag_log::diag_log(&format!(
+        "[background] app foreground={foreground} run_in_background={}",
+        self.run_in_background.load(Ordering::SeqCst)
+      ));
+    }
+  }
+
+  /// Stack v0.5.70 (tahap 5): the single gate predicate. Desktop
+  /// always allows; on mobile work may start in the background
+  /// only when the toggle is on, and always while foregrounded.
+  /// This is an AND gate in front of the existing auto-approve /
+  /// turn logic — it never changes those decisions themselves.
+  fn background_work_allowed_for(desktop: bool, run_in_background: bool, foreground: bool) -> bool {
+    desktop || run_in_background || foreground
+  }
+
+  fn background_work_allowed(&self) -> bool {
+    Self::background_work_allowed_for(
+      cfg!(desktop),
+      self.run_in_background.load(Ordering::SeqCst),
+      self.app_foreground.load(Ordering::SeqCst),
+    )
   }
 
   pub(crate) fn format_notification_preview(content: &str, has_media: bool) -> String {
@@ -7752,6 +7787,12 @@ impl SessionManager {
       if !self.auto_approve.load(Ordering::SeqCst) {
         continue;
       }
+      // Stack v0.5.70 (tahap 5): toggle OFF + app backgrounded —
+      // the monitor waits; the next tick after foreground resumes
+      // it (<=2 s). Auto-approve logic itself is untouched.
+      if !self.background_work_allowed() {
+        continue;
+      }
       self.sweep_pending_muse_approvals(app).await;
     }
   }
@@ -7793,6 +7834,14 @@ impl SessionManager {
       crate::diag_log::diag_log_throttled(
         "approval-monitor-off",
         "[muse-approval] monitor skipped: auto_approve off",
+        5 * 60 * 1000,
+      );
+      return;
+    }
+    if !self.background_work_allowed() {
+      crate::diag_log::diag_log_throttled(
+        "approval-monitor-background-off",
+        "[muse-approval] monitor skipped: run_in_background off and app not in foreground",
         5 * 60 * 1000,
       );
       return;
@@ -7891,6 +7940,19 @@ impl SessionManager {
         );
         continue;
       };
+      // Stack v0.5.70 (tahap 5): last check before deciding — the
+      // user may have backgrounded the app mid-sweep. The approval
+      // stays pending and is picked up once the app is foregrounded
+      // (or immediately, toggle permitting). In-turn approval
+      // resolution is a different path and is not gated.
+      if !self.background_work_allowed() {
+        crate::diag_log::diag_log_throttled(
+          "approval-monitor-background-off-decide",
+          "[muse-approval] monitor decide held: run_in_background off and app not in foreground",
+          5 * 60 * 1000,
+        );
+        break;
+      }
       match crate::protocol_muse::decide_muse_approval(
         proxy_url.as_ref(),
         &cookie_header,
@@ -17066,6 +17128,7 @@ impl SessionManager {
     minimize_to_tray: bool,
     raw_shortcut: &str,
     auto_approve: Option<bool>,
+    run_in_background: Option<bool>,
     isolate_same_proxy_keep_alive: Option<bool>,
     silent_sync_interval_mins: Option<u16>,
     enable_protocol_transport: Option<bool>,
@@ -17130,6 +17193,8 @@ impl SessionManager {
     };
 
     let next_auto_approve = auto_approve.unwrap_or_else(|| self.auto_approve.load(Ordering::SeqCst));
+    let next_run_in_background =
+      run_in_background.unwrap_or_else(|| self.run_in_background.load(Ordering::SeqCst));
 
     let (snap, warm_labels, became_unisolated) = {
       let mut locked = self.inner.lock().await;
@@ -17170,6 +17235,7 @@ impl SessionManager {
       locked.store.settings.minimize_to_tray = minimize_to_tray;
       locked.store.settings.global_shortcut = shortcut;
       locked.store.settings.auto_approve = next_auto_approve;
+      locked.store.settings.run_in_background = next_run_in_background;
       locked.store.settings.isolate_same_proxy_keep_alive = next_isolate;
       locked.store.settings.silent_sync_interval_mins = next_interval;
       locked.store.settings.enable_protocol_transport = next_protocol;
@@ -17214,6 +17280,9 @@ impl SessionManager {
       }
       self.minimize_to_tray.store(minimize_to_tray, Ordering::SeqCst);
       self.auto_approve.store(next_auto_approve, Ordering::SeqCst);
+      self
+        .run_in_background
+        .store(next_run_in_background, Ordering::SeqCst);
       self.ui_zoom_percent.store(next_ui_zoom, Ordering::SeqCst);
       locked.global_shortcut_active = global_shortcut_active;
       locked.global_shortcut_error = global_shortcut_error;
@@ -36854,6 +36923,29 @@ impl SessionManager {
       return None;
     }
 
+    // Stack v0.5.70 (tahap 5): run-in-background toggle OFF + app
+    // backgrounded — a turn that has NOT started waits here, before
+    // the member lock (bubble stays Queued, watchdog leaves empty
+    // Queued bubbles alone, the 660 s lock timeout is not burning).
+    // One funnel covers Review stages, Relay hops, Ngobrol speakers,
+    // failover and retries. A turn already running is never gated
+    // and finishes whole; silent-sync/WebDAV are not gated either.
+    if !self.background_work_allowed() {
+      crate::diag_log::diag_log_throttled(
+        &format!("background-turn-wait:{group_id}:{msg_id}"),
+        &format!(
+          "[background] group turn waiting for foreground group={group_id} msg_id={msg_id} (run_in_background off)"
+        ),
+        5 * 60 * 1000,
+      );
+      while !self.background_work_allowed() {
+        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
+      }
+      crate::diag_log::diag_log(&format!(
+        "[background] group turn released group={group_id} msg_id={msg_id}"
+      ));
+    }
+
     // Stack v0.5.24 (F8): serialize turns per member on ALL platforms.
     // The lock used to exist only around the desktop webview turn, so a
     // mobile side-chat turn for a member could start while that member's
@@ -42858,6 +42950,21 @@ struct DesktopProbeResult {
 
 #[cfg(test)]
 mod tests {
+
+  #[test]
+  fn background_work_allowed_matrix() {
+    // Stack v0.5.70 (tahap 5): desktop always; mobile needs the
+    // toggle on OR the app in the foreground.
+    for run_bg in [false, true] {
+      for fg in [false, true] {
+        assert!(SessionManager::background_work_allowed_for(true, run_bg, fg));
+      }
+    }
+    assert!(SessionManager::background_work_allowed_for(false, true, false));
+    assert!(SessionManager::background_work_allowed_for(false, true, true));
+    assert!(SessionManager::background_work_allowed_for(false, false, true));
+    assert!(!SessionManager::background_work_allowed_for(false, false, false));
+  }
   use super::*;
   // Stack v0.5.28: the w3 helpers use DirectApprovalOption, which the
   // parent module never imported (it imports only DirectApprovalRequest)

@@ -351,6 +351,7 @@ type ModalMode =
       minimizeToTray: boolean;
       globalShortcut: string;
       autoApprove: boolean;
+      runInBackground: boolean;
       isolateSameProxyKeepAlive: boolean;
       silentSyncIntervalMins: number;
       enableProtocolTransport: boolean;
@@ -1026,6 +1027,8 @@ const ICON_POOL_RAIL = `<svg width="20" height="20" viewBox="0 0 24 24" fill="no
 const ICON_MORE_DOTS = `<svg width="17" height="17" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>`;
 const ICON_CHEVRON_DOWN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
 const ICON_CHEVRON_RIGHT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
+/** Stack v0.5.70 (tahap 5): back chevron as SVG (stroke 2.4) — the old text glyph rendered far thinner than the search/dots SVGs at the same color, so it looked dim. */
+const ICON_BACK = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>`;
 const ICON_COMMUNITY = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M20 14v7h-6"/></svg>`;
 const ICON_WIN_MIN = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4"><line x1="2" y1="6" x2="10" y2="6"/></svg>`;
 const ICON_WIN_MAX = `<svg width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.2"><rect x="2.5" y="2.5" width="7" height="7" rx="0.8"/></svg>`;
@@ -11305,6 +11308,13 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </label>
           <div class="modal-hint">${isMobile ? t("开启后，单聊/群聊协议模式的工具授权请求将自动允许，并跳过删除/退出/支付等高危操作。") : t("开启后，单聊/群聊协议模式与保活网页的工具授权请求将自动允许，并跳过删除/退出/支付等高危操作。")}</div>
           <div class="modal-hint auto-approve-risk">${t("自动审批会用已登录的账号自动轮询审批——账号可能被系统标记，仅在你了解风险时开启。")}</div>
+          ${isMobile ? `
+          <label class="setting-row" for="modal-run-in-background-checkbox">
+            <span class="setting-label">${tHtml("在后台继续运行")}</span>
+            <input id="modal-run-in-background-checkbox" class="setting-checkbox" type="checkbox" ${modal.runInBackground ? "checked" : ""} ${saving ? "disabled" : ""} />
+          </label>
+          <div class="modal-hint">${tHtml("关闭后，正在进行的回复会完成；下一轮回复与后台审批将等到打开应用后再继续。同步与 WebDAV 不受影响。")}</div>
+          ` : ""}
           ${!isMobile ? `
           <label class="setting-row" for="modal-isolate-proxy-checkbox">
             <span class="setting-label">${tHtml("同代理仅保活当前账号（防多号同 IP 限流）")}</span>
@@ -14531,7 +14541,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       : `
       <div class="group-chat-header cue-direct-header wx-mob-chat-header">
         <div class="cue-direct-identity wx-mob-direct-ident">
-          ${isMobile && cfg.isModal ? `<button id="modal-cancel-btn" class="ghost-icon-btn mobile-chat-back-btn" type="button" aria-label="${tHtml("返回")}">←</button>` : ""}
+          ${isMobile && cfg.isModal ? `<button id="modal-cancel-btn" class="ghost-icon-btn mobile-chat-back-btn" type="button" aria-label="${tHtml("返回")}">${ICON_BACK}</button>` : ""}
           ${cfg.headerAvatarHtml ?? cfg.presenceDotHtml ?? ""}
           <div class="cue-direct-title-col">
             <div class="cue-direct-title-row">
@@ -17712,7 +17722,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         `
             : `
           <div class="wx-mob-group-left">
-            <button id="mobile-group-back-btn" class="ghost-icon-btn mobile-chat-back-btn" type="button" title="${tHtml("返回消息列表")}">‹</button>
+            <button id="mobile-group-back-btn" class="ghost-icon-btn mobile-chat-back-btn" type="button" title="${tHtml("返回消息列表")}">${ICON_BACK}</button>
             <div class="wx-mob-group-avatars">${headerAvatarStackHtml}</div>
             <button id="wx-mob-group-title-btn" class="wx-mob-group-title-btn" type="button" title="${tHtml("编辑群成员与名称")}">
               <span class="wx-mob-group-title-line">
@@ -17770,7 +17780,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
     return `
       <main class="group-chat-stage wx-mob-settings-full">
         <header class="wx-mob-settings-full-head">
-          <button id="wx-mob-group-tools-close-btn" class="wx-mob-settings-full-back" type="button" aria-label="${tHtml("关闭")}">‹</button>
+          <button id="wx-mob-group-tools-close-btn" class="wx-mob-settings-full-back" type="button" aria-label="${tHtml("关闭")}">${ICON_BACK}</button>
           <div class="wx-mob-group-avatars">${headerAvatarStackHtml}</div>
           <div class="group-settings-head-text">
             <span class="group-settings-head-name">${escapeHtml(activeGroup.name)}</span>
@@ -22571,6 +22581,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       minimizeToTray: state.settings.minimizeToTray,
       globalShortcut: state.settings.globalShortcut,
       autoApprove: Boolean(state.settings.autoApprove),
+      runInBackground: state.settings.runInBackground ?? true,
       isolateSameProxyKeepAlive: state.settings.isolateSameProxyKeepAlive ?? true,
       silentSyncIntervalMins: state.settings.silentSyncIntervalMins ?? 15,
       enableProtocolTransport: state.settings.enableProtocolTransport ?? true,
@@ -25862,6 +25873,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
+  document.querySelector<HTMLInputElement>("#modal-run-in-background-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.runInBackground = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+
   document.querySelector<HTMLInputElement>("#modal-isolate-proxy-checkbox")?.addEventListener("change", (ev) => {
     if (modal.kind === "settings") {
       modal.isolateSameProxyKeepAlive = (ev.currentTarget as HTMLInputElement).checked;
@@ -27119,6 +27136,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           minimizeToTray: currentModal.minimizeToTray,
           globalShortcut: currentModal.globalShortcut.trim(),
           autoApprove: currentModal.autoApprove,
+          runInBackground: currentModal.runInBackground,
           isolateSameProxyKeepAlive: currentModal.isolateSameProxyKeepAlive,
           silentSyncIntervalMins: currentModal.silentSyncIntervalMins,
           enableProtocolTransport: currentModal.enableProtocolTransport,

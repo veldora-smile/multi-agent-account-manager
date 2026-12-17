@@ -399,6 +399,8 @@ export const english = {
   "关闭主窗口时最小化到系统托盘": "Minimize to the system tray when closing the main window",
   "自动审批权限请求（协议模式）": "Auto-approve permission requests in direct mode",
   "自动审批权限请求（前台与后台保活账号）": "Auto-approve permission requests in active and background sessions",
+  "在后台继续运行": "Run in background",
+  "关闭后，正在进行的回复会完成；下一轮回复与后台审批将等到打开应用后再继续。同步与 WebDAV 不受影响。": "When off, a reply already running finishes; the next turn and background approvals wait until you open the app. Sync and WebDAV keep running.",
   "开启后，单聊/群聊协议模式的工具授权请求将自动允许，并跳过删除/退出/支付等高危操作。": "Automatically approves tool requests in direct and group chats, except sensitive actions such as deleting, signing out, or paying.",
   "开启后，单聊/群聊协议模式与保活网页的工具授权请求将自动允许，并跳过删除/退出/支付等高危操作。": "Automatically approves tool requests in direct chats, group chats, and background web sessions, except sensitive actions such as deleting, signing out, or paying.",
   "同代理仅保活当前账号（防多号同 IP 限流）": "Keep only one account active per proxy to reduce rate limits",

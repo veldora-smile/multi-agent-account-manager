@@ -79,6 +79,8 @@ export interface AppSettings {
   minimizeToTray: boolean;
   globalShortcut: string;
   autoApprove: boolean;
+  // Stack v0.5.70 (tahap 5): absent in old snapshots = on.
+  runInBackground?: boolean;
   isolateSameProxyKeepAlive: boolean;
   silentSyncIntervalMins: number;
   enableProtocolTransport?: boolean;
