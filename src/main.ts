@@ -3268,6 +3268,21 @@ function classifySwipeGesture(
   return "pending";
 }
 
+/** v0.5.77 tahap 3: scrollTop delta (layout px) for manual
+ * scroll-follow after an engaged swipe/pull turns vertical.
+ * preventDefault already cancelled native scroll for this touch,
+ * so the container follows the finger programmatically instead:
+ * finger up (y drops) scrolls content up (scrollTop grows).
+ * Visual finger travel -> layout scrollTop, so divide by zoom.
+ * Pure, Node-tested. */
+function manualScrollDeltaLayout(
+  prevClientY: number,
+  clientY: number,
+  zoom: number
+): number {
+  return visualToLayoutPx(prevClientY - clientY, zoom);
+}
+
 function swipeGestureShouldFire(dx: number, dy: number, dtMs: number): boolean {
   return (
     Number.isFinite(dx) &&
@@ -24142,6 +24157,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     let ptrPendingDy = 0;
     let ptrLastTransform = "";
     let ptrLastReady: boolean | null = null;
+    // v0.5.77 tahap 3: engaged pull = active gesture (cap-proof
+    // hold); manualScrollLastY releases the scroll lock when an
+    // engaged pull turns back up / sideways — preventDefault
+    // already cancelled native scroll for this touch.
+    const ptrGestureToken = {};
+    let ptrPreventedScroll = false;
+    let ptrManualScrollLastY: number | null = null;
+    // ptrReset clears ptrTouchId, so manual follow keeps its own.
+    let ptrManualTouchId: number | null = null;
     const ptrApplyDist = (dy: number) => {
       // v0.5.77 tahap 1: ptrDist/ready stay visual (finger travel);
       // the transform is layout: rest offset -44 layout px plus the
@@ -24163,6 +24187,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
     };
     const ptrReset = () => {
+      endActiveGesture(ptrGestureToken);
       ptrPulling = false;
       ptrTouchId = null;
       ptrDist = 0;
@@ -24203,6 +24228,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           ptrStartX = touch.clientX;
           ptrStartY = touch.clientY;
           ptrPulling = true;
+          ptrPreventedScroll = false;
+          ptrManualScrollLastY = null;
+          ptrManualTouchId = null;
           holdSnapshotRenders(400); // 0.5.48 (A): indicator sticks to finger
           ptrDist = 0;
           ptrIndicatorEl.classList.remove("ptr-snap");
@@ -24217,6 +24245,24 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     ptrScrollEl.addEventListener(
       "touchmove",
       (e) => {
+        if (ptrManualScrollLastY !== null) {
+          let touch: Touch | null = null;
+          for (let i = 0; i < e.changedTouches.length; i++) {
+            if (e.changedTouches[i].identifier === ptrManualTouchId) {
+              touch = e.changedTouches[i];
+              break;
+            }
+          }
+          if (!touch) return;
+          e.preventDefault();
+          ptrScrollEl.scrollTop += manualScrollDeltaLayout(
+            ptrManualScrollLastY,
+            touch.clientY,
+            uiZoomFactor()
+          );
+          ptrManualScrollLastY = touch.clientY;
+          return;
+        }
         if (!ptrPulling) return;
         const touch = ptrTrackedTouch(e);
         if (!touch) return;
@@ -24224,16 +24270,30 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const dy = touch.clientY - ptrStartY;
         // Horizontally dominant = swipe, not a pull: hand it back.
         if (Math.abs(dx) > 12 && Math.abs(dx) > Math.abs(dy)) {
+          const prevented = ptrPreventedScroll;
           ptrReset();
+          if (prevented) {
+            ptrManualScrollLastY = touch.clientY;
+            ptrManualTouchId = touch.identifier;
+          }
           return;
         }
         if (dy > 0 && ptrScrollEl.scrollTop <= 0) {
           e.preventDefault();
+          ptrPreventedScroll = true;
+          beginActiveGesture(ptrGestureToken);
           holdSnapshotRenders(400); // 0.5.48 (A)
           ptrPendingDy = dy;
           if (!ptrRafId) ptrRafId = requestAnimationFrame(ptrApplyFrame);
         } else if (dy <= 0) {
+          const prevented = ptrPreventedScroll;
           ptrReset();
+          // Pull turned back up: hand the rest of the touch to
+          // manual scroll-follow instead of a locked list.
+          if (prevented) {
+            ptrManualScrollLastY = touch.clientY;
+            ptrManualTouchId = touch.identifier;
+          }
         }
       },
       { passive: false }
@@ -24241,6 +24301,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     ptrScrollEl.addEventListener(
       "touchend",
       async (e) => {
+        ptrManualScrollLastY = null;
+        ptrManualTouchId = null;
+        ptrPreventedScroll = false;
         if (!ptrPulling) return;
         const touch = ptrTrackedTouch(e);
         // Flush: the final finger position decides, even if the
@@ -24266,6 +24329,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     ptrScrollEl.addEventListener(
       "touchcancel",
       (e) => {
+        ptrManualScrollLastY = null;
+        ptrManualTouchId = null;
+        ptrPreventedScroll = false;
         if (ptrTrackedTouch(e)) ptrReset();
       },
       { passive: true }
@@ -25178,6 +25244,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     let gesture: SwipeGestureState = "pending";
     let lastDx = 0;
     let lastDy = 0;
+    // v0.5.77 tahap 3: active-gesture token from touchstart
+    // (pending included — it had no hold, so a render could kill
+    // the gesture before the engage decision) until release;
+    // manualScrollLastY drives scroll-follow after an engaged
+    // swipe turns vertical (native scroll already cancelled).
+    const swipeGestureToken = {};
+    let swipePreventedScroll = false;
+    let manualScrollLastY: number | null = null;
     let hintEl: HTMLElement | null = null;
     const ensureHint = (): HTMLElement => {
       if (!hintEl) {
@@ -25217,6 +25291,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (msgId) {
       groupSwipeCancelByMsgId.set(msgId, () => {
         gesture = "rejected";
+        endActiveGesture(swipeGestureToken);
         resetSlide(false);
       });
     }
@@ -25233,6 +25308,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         gesture = groupActionSheet ? "rejected" : "pending";
         lastDx = 0;
         lastDy = 0;
+        swipePreventedScroll = false;
+        manualScrollLastY = null;
+        if (gesture === "pending") beginActiveGesture(swipeGestureToken);
         col.style.transition = "";
         ensureHint();
       },
@@ -25241,13 +25319,28 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     el.addEventListener(
       "touchmove",
       (e) => {
+        const t0 = e.changedTouches[0];
+        if (manualScrollLastY !== null) {
+          // Engaged-then-vertical: follow the finger manually.
+          e.preventDefault();
+          const list = el.closest<HTMLElement>(".group-messages");
+          if (list) {
+            list.scrollTop += manualScrollDeltaLayout(
+              manualScrollLastY,
+              t0.clientY,
+              uiZoomFactor()
+            );
+          }
+          manualScrollLastY = t0.clientY;
+          return;
+        }
         if (gesture === "rejected") return;
         if (groupActionSheet) {
           gesture = "rejected";
+          endActiveGesture(swipeGestureToken);
           resetSlide(false);
           return;
         }
-        const t0 = e.changedTouches[0];
         const dx = t0.clientX - startX;
         const dy = t0.clientY - startY;
         if (gesture === "pending") {
@@ -25257,6 +25350,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           const scroller = (e.target as HTMLElement | null)?.closest?.("pre, table") as HTMLElement | null;
           if (scroller && scroller.scrollWidth > scroller.clientWidth + 4) {
             gesture = "rejected";
+            endActiveGesture(swipeGestureToken);
             return;
           }
         }
@@ -25264,7 +25358,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (next === "rejected") {
           const wasEngaged = gesture === "engaged";
           gesture = "rejected";
-          if (wasEngaged) resetSlide(true);
+          endActiveGesture(swipeGestureToken);
+          if (wasEngaged) {
+            resetSlide(true);
+            // Release the scroll lock: native scroll is dead for
+            // this touch (preventDefault while engaged), so hand
+            // the rest of the touch to manual scroll-follow.
+            if (swipePreventedScroll) manualScrollLastY = t0.clientY;
+          }
           return;
         }
         if (next === "pending") return;
@@ -25280,6 +25381,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           return;
         }
         e.preventDefault();
+        swipePreventedScroll = true;
         holdSnapshotRenders(300); // 0.5.48 (A): bubble stays with finger
         lastDx = dx;
         lastDy = dy;
@@ -25288,6 +25390,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       { passive: false }
     );
     const finishSwipe = () => {
+      endActiveGesture(swipeGestureToken);
+      manualScrollLastY = null;
+      swipePreventedScroll = false;
       if (gesture !== "engaged") return;
       gesture = "pending";
       // Tahap 1 mutual exclusion: a long-press that fired for this
@@ -25309,6 +25414,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     };
     el.addEventListener("touchend", finishSwipe, { passive: true });
     el.addEventListener("touchcancel", () => {
+      endActiveGesture(swipeGestureToken);
+      manualScrollLastY = null;
+      swipePreventedScroll = false;
       gesture = "pending";
       resetSlide(false);
     }, { passive: true });
@@ -25429,6 +25537,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     let lpFired = false;
     let lpStartX = 0;
     let lpStartY = 0;
+    // v0.5.77 tahap 3: pending long-press = active gesture, so a
+    // hold past the 900 ms gesture cap cannot let a rebuild land
+    // mid-press (the sheet gate takes over once it fires).
+    const lpGestureToken = {};
     const openSheet = () => {
       // Stack v0.5.75 tahap 1: opening the sheet (timer or
       // contextmenu) cancels this row's swipe and marks the gesture
@@ -25631,8 +25743,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (textSelectMode?.msgId === msgId) return;
         row.classList.add("lp-pressing");
         holdSnapshotRenders(650); // 0.5.48 (A): no rebuild mid-press
+        beginActiveGesture(lpGestureToken);
         if (lpTimer !== null) window.clearTimeout(lpTimer);
         lpTimer = window.setTimeout(() => {
+          lpTimer = null;
+          endActiveGesture(lpGestureToken);
           lpFired = true;
           openSheet();
         }, 500);
@@ -25641,6 +25756,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     );
     const cancelLp = () => {
       row.classList.remove("lp-pressing");
+      endActiveGesture(lpGestureToken);
       if (lpTimer !== null) {
         window.clearTimeout(lpTimer);
         lpTimer = null;
@@ -25684,6 +25800,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       heldMenuFallbackPoint = pointToLayout({ x: e.clientX, y: e.clientY });
       // Tahap 1: contextmenu is a long-press too — mark it fired so
       // the release cannot arm swipe-reply (openSheet also cancels).
+      endActiveGesture(lpGestureToken);
       lpFired = true;
       openSheet();
     });
@@ -25711,6 +25828,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     let gesture: SwipeGestureState = "pending";
     let lastDx = 0;
     let lastDy = 0;
+    // v0.5.77 tahap 3: one active-gesture token for the pending
+    // long-press + pending/engaged swipe (group twins), plus
+    // manual scroll-follow state for engage-then-vertical.
+    const gestureToken = {};
+    let swipePreventedScroll = false;
+    let manualScrollLastY: number | null = null;
     let suppressClickUntil = 0;
     let hintEl: HTMLElement | null = null;
     const ensureHint = (): HTMLElement => {
@@ -25842,6 +25965,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         gesture = directActionSheet ? "rejected" : "pending";
         lastDx = 0;
         lastDy = 0;
+        swipePreventedScroll = false;
+        manualScrollLastY = null;
+        if (gesture === "pending") beginActiveGesture(gestureToken);
         lpFired = false;
         if (col) col.style.transition = "";
         ensureHint();
@@ -25850,6 +25976,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         holdSnapshotRenders(650); // 0.5.48 (A): no rebuild mid-press
         if (lpTimer !== null) window.clearTimeout(lpTimer);
         lpTimer = window.setTimeout(() => {
+          lpTimer = null;
+          endActiveGesture(gestureToken);
           lpFired = true;
           openDirectSheet();
         }, 500);
@@ -25868,10 +25996,26 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           lpTimer = null;
           row.classList.remove("lp-pressing");
         }
+        if (manualScrollLastY !== null) {
+          // Engaged-then-vertical: native scroll is dead for this
+          // touch (preventDefault while engaged) — follow manually.
+          e.preventDefault();
+          const list = row.closest<HTMLElement>(".group-messages");
+          if (list) {
+            list.scrollTop += manualScrollDeltaLayout(
+              manualScrollLastY,
+              touch.clientY,
+              uiZoomFactor()
+            );
+          }
+          manualScrollLastY = touch.clientY;
+          return;
+        }
         if (directTextSelectMode?.msgId === msgId) return;
         if (gesture === "rejected") return;
         if (lpFired || directActionSheet) {
           gesture = "rejected";
+          endActiveGesture(gestureToken);
           resetSlide(false);
           return;
         }
@@ -25881,6 +26025,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           const scroller = (e.target as HTMLElement | null)?.closest?.("pre, table") as HTMLElement | null;
           if (scroller && scroller.scrollWidth > scroller.clientWidth + 4) {
             gesture = "rejected";
+            endActiveGesture(gestureToken);
             return;
           }
         }
@@ -25888,7 +26033,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (next === "rejected") {
           const wasEngaged = gesture === "engaged";
           gesture = "rejected";
-          if (wasEngaged) resetSlide(true);
+          endActiveGesture(gestureToken);
+          if (wasEngaged) {
+            resetSlide(true);
+            if (swipePreventedScroll) manualScrollLastY = touch.clientY;
+          }
           return;
         }
         if (next === "pending") return;
@@ -25904,6 +26053,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           return;
         }
         e.preventDefault();
+        swipePreventedScroll = true;
         holdSnapshotRenders(300); // 0.5.48 (A)
         lastDx = dx;
         lastDy = dy;
@@ -25912,6 +26062,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       { passive: false }
     );
     const finishTouch = (e: TouchEvent) => {
+      endActiveGesture(gestureToken);
+      manualScrollLastY = null;
+      swipePreventedScroll = false;
       row.classList.remove("lp-pressing");
       if (lpTimer !== null) {
         window.clearTimeout(lpTimer);
@@ -25937,6 +26090,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     };
     bubble.addEventListener("touchend", finishTouch);
     bubble.addEventListener("touchcancel", () => {
+      endActiveGesture(gestureToken);
+      manualScrollLastY = null;
+      swipePreventedScroll = false;
       row.classList.remove("lp-pressing");
       if (lpTimer !== null) {
         window.clearTimeout(lpTimer);
@@ -25952,6 +26108,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       directMenuFallbackPoint = pointToLayout({ x: e.clientX, y: e.clientY });
       // Tahap 1: contextmenu counts as long-press-fired, so the
       // release cannot arm swipe-reply behind the sheet.
+      endActiveGesture(gestureToken);
       lpFired = true;
       openDirectSheet();
     });
