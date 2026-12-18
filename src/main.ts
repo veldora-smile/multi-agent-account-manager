@@ -986,6 +986,11 @@ function isAnyInputComposing(): boolean {
 let asyncRenderPending = false;
 const asyncRenderQueue: Array<() => void> = [];
 let asyncRenderTimer: number | undefined;
+// v0.5.77 tahap 3: when the current plain async paint first hit a
+// paint gate (sheet/composing/scroll/typing/gesture) — anchors the
+// scroll/typing starvation caps so a gated paint is deferred, never
+// dropped and never held past the caps the snapshot path uses.
+let asyncRenderDeferStartedAt = 0;
 
 function armAsyncRenderTimer(delayMs = 150): void {
   // Keep the earliest recheck: repeated async triggers while
@@ -1010,30 +1015,39 @@ function flushAsyncRender(): boolean {
   const actions = asyncRenderQueue.splice(0, asyncRenderQueue.length);
   const needPlainRender = asyncRenderPending;
   asyncRenderPending = false;
+  const seqBefore = renderSeq;
   // Actions always run (a surface-close finish must not wait);
-  // only the plain paint below is sheet-gated (tahap 2).
+  // only the plain paint below is paint-gated.
   for (const action of actions) action();
-  // Actions render as part of their work (surface-close / dismiss),
-  // but a queued plain render still runs after them: an action that
-  // turned into a no-op meanwhile (notice already dismissed by tap)
-  // must not swallow state another trigger queued a paint for.
-  if (needPlainRender) {
-    // Stack v0.5.75 tahap 2: a plain async paint (toast/unread/
-    // stream-fallback) is non-critical — while a long-press sheet
-    // is open it waits, rechecking every 250 ms, instead of
-    // rebuilding #app under the sheet (blink). The pending flag
-    // guarantees the paint still lands with the latest state once
-    // the sheet closes.
-    if (actionSheetOpen()) {
+  // An action that rendered already painted the latest state
+  // wholesale — the queued plain paint is superseded, not owed a
+  // second rebuild in the same tick (v0.5.77 tahap 3: sheet-close
+  // double wholesale). An action that turned into a no-op rendered
+  // nothing, so the plain paint below still runs for the state
+  // another trigger queued it for.
+  if (needPlainRender && renderSeq === seqBefore) {
+    // Stack v0.5.75 tahap 2 + v0.5.77 tahap 3: a plain async paint
+    // (toast/unread/stream-fallback/quota summary) is non-critical
+    // — it waits out the same gates a snapshot paint does (sheet,
+    // scroll, typing, active gesture) instead of rebuilding #app
+    // under the sheet / mid-fling / mid-typing (blink, double
+    // typing). The pending flag guarantees the paint still lands
+    // with the latest state once the gates clear; scroll/typing
+    // keep their starvation caps via the defer-start anchor.
+    if (!asyncRenderDeferStartedAt) asyncRenderDeferStartedAt = Date.now();
+    const gateDelay = currentPaintGateDelayMs(asyncRenderDeferStartedAt);
+    if (gateDelay > 0) {
       asyncRenderPending = true;
-      logSheetGateDefer("async-flush");
-      armAsyncRenderTimer(250);
-      return actions.length > 0;
+      if (actionSheetOpen()) logSheetGateDefer("async-flush");
+      armAsyncRenderTimer(gateDelay);
+      return renderSeq !== seqBefore;
     }
+    asyncRenderDeferStartedAt = 0;
     rerenderPreservingScroll();
     return true;
   }
-  return actions.length > 0;
+  if (needPlainRender) asyncRenderDeferStartedAt = 0;
+  return renderSeq !== seqBefore;
 }
 
 function flushAsyncRenderOnCompositionEnd(): void {
@@ -1065,13 +1079,17 @@ function scheduleAsyncRender(action?: () => void): void {
     armAsyncRenderTimer();
     return;
   }
-  if (isAnyInputComposing() || actionSheetOpen()) {
-    // Tahap 2: sheet-open plain paints queue like composing ones.
+  if (!asyncRenderDeferStartedAt) asyncRenderDeferStartedAt = Date.now();
+  const gateDelay = currentPaintGateDelayMs(asyncRenderDeferStartedAt);
+  if (gateDelay > 0) {
+    // Tahap 2 sheet gate, widened tahap 3 to every paint gate:
+    // plain paints queue like composing ones, never dropped.
     asyncRenderPending = true;
     if (actionSheetOpen()) logSheetGateDefer("async-schedule");
-    armAsyncRenderTimer(actionSheetOpen() ? 250 : 150);
+    armAsyncRenderTimer(gateDelay);
     return;
   }
+  asyncRenderDeferStartedAt = 0;
   if (asyncRenderThrottleTimer !== undefined) {
     // Coalesced into the already-armed paint.
     asyncRenderPending = true;
@@ -1082,12 +1100,15 @@ function scheduleAsyncRender(action?: () => void): void {
   asyncRenderThrottleTimer = window.setTimeout(() => {
     asyncRenderThrottleTimer = undefined;
     if (!asyncRenderPending) return;
-    if (isAnyInputComposing() || actionSheetOpen()) {
+    if (!asyncRenderDeferStartedAt) asyncRenderDeferStartedAt = Date.now();
+    const gateDelay = currentPaintGateDelayMs(asyncRenderDeferStartedAt);
+    if (gateDelay > 0) {
       if (actionSheetOpen()) logSheetGateDefer("async-throttle");
-      armAsyncRenderTimer(actionSheetOpen() ? 250 : 150);
+      armAsyncRenderTimer(gateDelay);
       return;
     }
     asyncRenderPending = false;
+    asyncRenderDeferStartedAt = 0;
     rerenderPreservingScroll();
   }, ASYNC_RENDER_THROTTLE_MS);
 }
@@ -2007,6 +2028,9 @@ function bindDebouncedSearchInput(
   // from destroying the input node for nothing.
   let lastRenderedValue = opts.current();
   let lastInputAt = 0;
+  // v0.5.77 tahap 3: when this flush first hit a paint gate —
+  // anchors the scroll cap like the snapshot path.
+  let gateDeferStartedAt = 0;
   const composingNow = (): boolean =>
     searchInputComposing.has(key) || isAnyInputComposing();
   const flush = (force: boolean): void => {
@@ -2016,6 +2040,25 @@ function bindDebouncedSearchInput(
     if (!partial && !force && composingNow()) {
       schedule(150);
       return;
+    }
+    if (!partial) {
+      // v0.5.77 tahap 3: the debounce/idle flush is an async paint —
+      // it waits out sheet/scroll/gesture like a snapshot paint
+      // instead of rebuilding #app under an open sheet or mid-fling.
+      // Composing keeps its own bridge above (force = idle commit),
+      // Enter stays the user's explicit immediate commit, and
+      // partial results never touch the input node. Re-armed, never
+      // dropped: lastRenderedValue only advances on a real flush.
+      if (!gateDeferStartedAt) gateDeferStartedAt = Date.now();
+      const gateDelay = currentPaintGateDelayMs(gateDeferStartedAt, {
+        ignoreComposing: true,
+        ignoreTyping: true,
+      });
+      if (gateDelay > 0) {
+        schedule(gateDelay);
+        return;
+      }
+      gateDeferStartedAt = 0;
     }
     lastRenderedValue = input.value;
     if (opts.renderResults && opts.renderResults()) return;
@@ -3098,6 +3141,11 @@ function logSheetGateDefer(where: string): void {
  * the same state twice. */
 let flushDeferredSnapshotPaintHook: ((renderedAlready: boolean) => void) | null =
   null;
+/** v0.5.77 tahap 3: registered by bootstrap — any wholesale render
+ * paints the latest snapshot, so a deferred snapshot/streaming
+ * paint still pending at that moment is superseded and cancelled
+ * instead of painting the same state a second time. */
+let cancelDeferredSnapshotPaintHook: (() => void) | null = null;
 let sheetCloseFlushInFlight = false;
 function flushDeferredPaintsOnSheetClose(): void {
   if (actionSheetOpen() || sheetCloseFlushInFlight) return;
@@ -4369,7 +4417,24 @@ function loadSavedThemeMode(): ThemeMode {
   return "system";
 }
 
+// v0.5.77 tahap 3: a system-theme flip is deferred behind the
+// paint gates (sheet/composing/typing/scroll/gesture) instead of
+// landing applyTheme+wholesale immediately — a scheduled dark
+// mode change under an open sheet or mid-composition blinked and
+// risked the IME double-commit. While pending, effectiveTheme()
+// reports the theme actually painted, so a render that does land
+// (urgent approval) stays consistent with dataset.theme. The
+// pending flip is never dropped: it polls until the gates clear,
+// and a manual cycleThemeMode supersedes it at once.
+let appliedEffectiveTheme: "light" | "dark" | null = null;
+let systemThemePaintPending = false;
+let systemThemePaintTimer: number | undefined;
+let systemThemeDeferStartedAt = 0;
+
 function effectiveTheme(): "light" | "dark" {
+  if (systemThemePaintPending && appliedEffectiveTheme) {
+    return appliedEffectiveTheme;
+  }
   if (themeMode === "system") {
     return systemDarkQuery.matches ? "dark" : "light";
   }
@@ -4377,12 +4442,41 @@ function effectiveTheme(): "light" | "dark" {
 }
 
 function applyTheme(): void {
+  systemThemePaintPending = false;
+  systemThemeDeferStartedAt = 0;
+  if (systemThemePaintTimer !== undefined) {
+    window.clearTimeout(systemThemePaintTimer);
+    systemThemePaintTimer = undefined;
+  }
   const effective = effectiveTheme();
+  appliedEffectiveTheme = effective;
   document.documentElement.dataset.theme = effective;
   void invoke("set_app_theme", {
     mode: themeMode,
     effectiveDark: effective === "dark",
   }).catch(() => {});
+}
+
+function scheduleSystemThemePaint(): void {
+  systemThemePaintPending = true;
+  if (!systemThemeDeferStartedAt) systemThemeDeferStartedAt = Date.now();
+  const gateDelay = currentPaintGateDelayMs(systemThemeDeferStartedAt);
+  if (systemThemePaintTimer !== undefined) {
+    window.clearTimeout(systemThemePaintTimer);
+    systemThemePaintTimer = undefined;
+  }
+  if (gateDelay <= 0) {
+    applyTheme();
+    if (snapshot) rerenderPreservingScroll();
+    return;
+  }
+  systemThemePaintTimer = window.setTimeout(() => {
+    systemThemePaintTimer = undefined;
+    // A manual theme choice meanwhile already applied and cleared
+    // the pending flag — never repaint over it.
+    if (!systemThemePaintPending || themeMode !== "system") return;
+    scheduleSystemThemePaint();
+  }, gateDelay);
 }
 
 function themeLabel(mode: ThemeMode): string {
@@ -4664,10 +4758,8 @@ async function handleChatBackgroundPhoto(file: File): Promise<void> {
 
 systemDarkQuery.addEventListener("change", () => {
   if (themeMode === "system") {
-    applyTheme();
-    if (snapshot) {
-      rerenderPreservingScroll();
-    }
+    // v0.5.77 tahap 3: gated, deferred, never dropped (above).
+    scheduleSystemThemePaint();
   }
 });
 
@@ -5025,10 +5117,126 @@ function clampUiZoomPercent(v?: number | null): number {
   return Math.max(UI_ZOOM_MIN, Math.min(UI_ZOOM_MAX, Math.round(raw)));
 }
 
+// v0.5.77 tahap 3: the zoom actually applied to the document
+// (null before the first sync). uiZoomFactor() falls back to the
+// saved setting, so it cannot tell "not applied yet" from
+// "applied" — this tracker can.
+let appliedAndroidZoomPercent: number | null = null;
+
 function syncAndroidDocumentZoom(zoomPercent: number): void {
   if (snapshot?.platform !== "android") return;
   const clamped = clampUiZoomPercent(zoomPercent);
+  if (clamped === appliedAndroidZoomPercent) return;
+  // v0.5.77 tahap 3 (RO bottom-pin): a zoom change reflows every
+  // chat list (layout width/height move with the factor). Capture
+  // each list's anchor / at-bottom BEFORE the change and restore
+  // after, so reading history keeps its row and a bottom reader
+  // keeps the bottom — the ResizeObserver no longer has to guess
+  // from the shrink alone (see resizeObserverShouldPinBottom).
+  const lists =
+    appliedAndroidZoomPercent === null
+      ? []
+      : Array.from(
+          document.querySelectorAll<HTMLElement>(
+            ".group-messages[data-chat-scroll-key]"
+          )
+        ).map((el) => ({
+          el,
+          atBottom: chatListAtBottom.get(el) === true,
+          anchor:
+            chatListAtBottom.get(el) === true
+              ? null
+              : captureChatListAnchor(el),
+        }));
+  appliedAndroidZoomPercent = clamped;
   document.documentElement.style.zoom = clamped === 100 ? "" : String(clamped / 100);
+  for (const { el, atBottom, anchor } of lists) {
+    if (!el.isConnected) continue;
+    if (atBottom) {
+      el.scrollTop = el.scrollHeight;
+      chatListAtBottom.set(el, true);
+      syncJumpPillForScroller(el);
+    } else {
+      compensateChatListAnchor(el, anchor);
+      noteChatListScroll(el);
+    }
+  }
+}
+
+/** Pure: which zoom a snapshot sync may apply — an active
+ * Settings preview draft always wins over the saved value, so a
+ * reply landing mid-slider-drag can no longer snap the preview
+ * back to the old zoom while the slider still shows the draft.
+ * Node-tested. */
+function resolveSnapshotZoomPercent(
+  savedPercent: number,
+  settingsDraftPercent: number | null
+): number {
+  return settingsDraftPercent ?? savedPercent;
+}
+
+// v0.5.77 tahap 3: a snapshot-carried zoom change (saved value
+// moved while this device was busy) lands behind the paint gates
+// like any other non-critical paint — under an open sheet /
+// mid-composition / mid-scroll it defers and polls, never drops.
+// User-driven zoom (slider, preset, reset, cancel-revert, save)
+// applies immediately through applyFrontendUiZoom and supersedes
+// any pending snapshot zoom.
+let pendingSnapshotZoomPercent: number | null = null;
+let pendingSnapshotZoomTimer: number | undefined;
+let pendingSnapshotZoomDeferStartedAt = 0;
+
+function cancelPendingSnapshotZoom(): void {
+  pendingSnapshotZoomPercent = null;
+  pendingSnapshotZoomDeferStartedAt = 0;
+  if (pendingSnapshotZoomTimer !== undefined) {
+    window.clearTimeout(pendingSnapshotZoomTimer);
+    pendingSnapshotZoomTimer = undefined;
+  }
+}
+
+function syncZoomFromSnapshot(savedPercent: number | null | undefined): void {
+  if (snapshot?.platform !== "android") return;
+  const draft =
+    modal.kind === "settings" ? clampUiZoomPercent(modal.uiZoomPercent) : null;
+  const target = resolveSnapshotZoomPercent(
+    clampUiZoomPercent(savedPercent),
+    draft
+  );
+  if (draft !== null) {
+    // Preview draft owns the document zoom while Settings is open.
+    cancelPendingSnapshotZoom();
+    syncAndroidDocumentZoom(draft);
+    return;
+  }
+  if (target === appliedAndroidZoomPercent) {
+    cancelPendingSnapshotZoom();
+    return;
+  }
+  pendingSnapshotZoomPercent = target;
+  if (!pendingSnapshotZoomDeferStartedAt) {
+    pendingSnapshotZoomDeferStartedAt = Date.now();
+  }
+  const gateDelay = currentPaintGateDelayMs(
+    pendingSnapshotZoomDeferStartedAt
+  );
+  if (pendingSnapshotZoomTimer !== undefined) {
+    window.clearTimeout(pendingSnapshotZoomTimer);
+    pendingSnapshotZoomTimer = undefined;
+  }
+  if (gateDelay <= 0) {
+    cancelPendingSnapshotZoom();
+    syncAndroidDocumentZoom(target);
+    return;
+  }
+  pendingSnapshotZoomTimer = window.setTimeout(() => {
+    pendingSnapshotZoomTimer = undefined;
+    const pending = pendingSnapshotZoomPercent;
+    if (pending === null) return;
+    // Re-resolve at fire time: Settings may have opened meanwhile
+    // (draft wins) or a newer snapshot may have moved the target.
+    syncZoomFromSnapshot(pending);
+  }, gateDelay);
 }
 
 /** Stack v0.5.77 tahap 1: THE single zoom conversion layer.
@@ -5123,6 +5331,9 @@ function scheduleDesktopLayoutSyncAfterZoom(): void {
 
 async function applyFrontendUiZoom(zoomPercent: number, persist: boolean): Promise<void> {
   const clamped = clampUiZoomPercent(zoomPercent);
+  // User-driven zoom is immediate and supersedes a gated
+  // snapshot zoom still waiting for the paint gates.
+  cancelPendingSnapshotZoom();
   syncAndroidDocumentZoom(clamped);
   try {
     const nextSnap = await invoke<ManagerSnapshot>("set_ui_zoom", {
@@ -5490,6 +5701,10 @@ function markAnimZeroPending(key: string): void {
  * composer menus restored during bindEvents mark pending-zero,
  * menus shown from an input handler (already painted) do not. */
 let renderInFlight = 0;
+/** v0.5.77 tahap 3: wholesale renders actually painted — lets a
+ * caller tell whether work it ran already rendered (sheet-close
+ * coalesce) instead of painting the same state twice in one tick. */
+let renderSeq = 0;
 function rebasePendingAnimZeros(): void {
   if (pendingAnimZeroKeys.size === 0) return;
   const now = Date.now();
@@ -5765,7 +5980,8 @@ function snapshotRenderDelayMs(
   scrollActiveUntilMs: number,
   gestureActiveUntilMs: number,
   deferStartedAtMs: number,
-  urgent: boolean = false
+  urgent: boolean = false,
+  gestureActive: boolean = false
 ): number {
   const scrollDelay = snapshotScrollRenderDelayMs(
     nowMs,
@@ -5773,6 +5989,12 @@ function snapshotRenderDelayMs(
     deferStartedAtMs,
     urgent ? URGENT_DEFER_CAP_MS : SCROLL_DEFER_CAP_MS
   );
+  // v0.5.77 tahap 3: a gesture that is still physically active
+  // (engaged swipe, pending long-press, pull) polls instead of
+  // expiring through the 900 ms cap — a long hold used to let the
+  // rebuild land mid-gesture and kill it. Urgent approval paints
+  // keep the capped path and stay immediate.
+  if (gestureActive && !urgent) return Math.max(scrollDelay, 250);
   if (nowMs >= gestureActiveUntilMs) return scrollDelay;
   const capMs = deferStartedAtMs ? deferStartedAtMs + 900 - nowMs : 900;
   const gestureDelay = Math.max(0, Math.min(gestureActiveUntilMs - nowMs + 16, capMs));
@@ -5782,6 +6004,95 @@ function snapshotRenderDelayMs(
 let gestureRenderHoldUntilMs = 0;
 function holdSnapshotRenders(ms: number): void {
   gestureRenderHoldUntilMs = Math.max(gestureRenderHoldUntilMs, Date.now() + ms);
+}
+
+/** v0.5.77 tahap 3 (sync audit): ONE paint gate for every
+ * non-critical async paint — snapshot, plain async, search flush,
+ * system-theme change, snapshot zoom landing. Before this each
+ * path honoured a different subset (theme/zoom/async/search
+ * bypassed sheet/scroll/typing gates the snapshot path respected),
+ * so the same reply could blink twice: once gated, once not.
+ * Sheet/composing/active-gesture poll (bounded by the user's own
+ * finger/IME); scroll and typing keep their starvation caps via
+ * deferStartedAtMs. Urgent approval paints never come through
+ * here. Pure over the state record, Node-tested. */
+interface PaintGateState {
+  sheetOpen: boolean;
+  composing: boolean;
+  gestureActive: boolean;
+  scrollActiveUntilMs: number;
+  gestureHoldUntilMs: number;
+  typingDelayMs: number;
+  deferStartedAtMs: number;
+}
+function paintGateDelayMs(nowMs: number, gate: PaintGateState): number {
+  let delay = snapshotRenderDelayMs(
+    nowMs,
+    gate.scrollActiveUntilMs,
+    gate.gestureHoldUntilMs,
+    gate.deferStartedAtMs,
+    false,
+    gate.gestureActive
+  );
+  if (gate.sheetOpen) delay = Math.max(delay, 250);
+  if (gate.composing) delay = Math.max(delay, 150);
+  delay = Math.max(delay, gate.typingDelayMs);
+  return delay;
+}
+
+/** Last scroll activity on any registry scroller / chat list,
+ * stamped by the bootstrap scroll listener. Global (was a
+ * bootstrap closure) so every gated path reads the same clock. */
+let scrollActiveUntilMs = 0;
+
+/** v0.5.77 tahap 3: physically-active gestures, by token. A token
+ * is registered while a long-press timer is pending, a swipe is
+ * pending/engaged, or a pull is engaged, and removed on
+ * release/cancel/fire. The 10 s prune bounds a token whose
+ * touchend never arrives (node destroyed by an urgent paint) so
+ * renders can never defer forever. Pure prune rule, Node-tested. */
+const GESTURE_TOKEN_MAX_MS = 10_000;
+function gestureTokenActive(startedAtMs: number, nowMs: number): boolean {
+  return nowMs - startedAtMs >= 0 && nowMs - startedAtMs < GESTURE_TOKEN_MAX_MS;
+}
+const activeGestureTokens = new Map<object, number>();
+function beginActiveGesture(token: object): void {
+  if (!activeGestureTokens.has(token)) {
+    activeGestureTokens.set(token, Date.now());
+  }
+}
+function endActiveGesture(token: object): void {
+  activeGestureTokens.delete(token);
+}
+function isGestureActive(): boolean {
+  const now = Date.now();
+  for (const [token, startedAt] of activeGestureTokens) {
+    if (!gestureTokenActive(startedAt, now)) {
+      activeGestureTokens.delete(token);
+    }
+  }
+  return activeGestureTokens.size > 0;
+}
+
+/** Current paint-gate delay for a non-critical async paint.
+ * ignoreComposing/ignoreTyping exist for the search flush, whose
+ * composing bridge and explicit Enter commit are its own. */
+function currentPaintGateDelayMs(
+  deferStartedAtMs: number,
+  opts: { ignoreComposing?: boolean; ignoreTyping?: boolean } = {}
+): number {
+  const now = Date.now();
+  return paintGateDelayMs(now, {
+    sheetOpen: actionSheetOpen(),
+    composing: !opts.ignoreComposing && isAnyInputComposing(),
+    gestureActive: isGestureActive(),
+    scrollActiveUntilMs,
+    gestureHoldUntilMs: gestureRenderHoldUntilMs,
+    typingDelayMs: opts.ignoreTyping
+      ? 0
+      : typingWholesaleDelayMs(now, deferStartedAtMs),
+    deferStartedAtMs,
+  });
 }
 
 /** Pure: which surfaces newly opened (or changed identity) between two
@@ -5814,8 +6125,13 @@ function finishSurfaceClose(key: SurfaceMotionKey): boolean {
   if (!surfaceClosingKeys.has(key)) return false;
   const apply = surfaceCloseApply.get(key);
   cancelSurfaceClose(key);
+  // v0.5.77 tahap 3: applyClose for a sheet flushes deferred
+  // paints (which render) and runs the tapped action (which may
+  // render) — the trailing render only paints when neither did,
+  // so one close is one wholesale rebuild, not two in one tick.
+  const seqBefore = renderSeq;
   if (apply) apply();
-  render();
+  if (renderSeq === seqBefore) render();
   return true;
 }
 
@@ -5846,8 +6162,12 @@ function beginSurfaceClose(key: SurfaceMotionKey, applyClose: () => void): void 
       surfaceClosingIdentity.delete(key);
       surfaceCloseApply.delete(key);
       surfaceCloseStartedAt.delete(key);
+      // v0.5.77 tahap 3: same coalesce as finishSurfaceClose —
+      // the deferred-paint flush / action inside applyClose may
+      // already have rendered the closed state.
+      const seqBefore = renderSeq;
       applyClose();
-      render();
+      if (renderSeq === seqBefore) render();
     };
     // Tahap 6: the exit-finish render of an auto-dismissed toast
     // is itself an async trigger — if the user started composing
@@ -7883,17 +8203,43 @@ function bindChatRowMenuOnce(): void {
   let timer: number | null = null;
   let startX = 0;
   let startY = 0;
+  // v0.5.77 tahap 3: the pending long-press is an active gesture —
+  // snapshot/async paints defer behind it instead of rebuilding
+  // the list mid-press (this path had no hold at all, so the
+  // 450 ms timer could fire on a detached row: rect 0, clone of a
+  // dead node, menu stranded at the corner).
+  const lpGestureToken = {};
   const cancel = () => {
     if (timer !== null) window.clearTimeout(timer);
     timer = null;
+    endActiveGesture(lpGestureToken);
   };
   const openForRow = (row: HTMLElement) => {
     const id = row.dataset.chatRowId;
     if (!id || modal.kind !== "none" || chatRowMenu) return;
-    const rect = row.getBoundingClientRect();
+    // Detached by a render that did land (urgent paint): re-query
+    // the live row by id and only open when the press point is
+    // still on it — never clone/measure the dead node.
+    const liveRow = row.isConnected
+      ? row
+      : document.querySelector<HTMLElement>(
+          `.wx-chat-row[data-chat-row-id="${CSS.escape(id)}"]`
+        );
+    if (!liveRow) return;
+    const liveRect = liveRow.getBoundingClientRect();
+    if (
+      !row.isConnected &&
+      (startX < liveRect.left ||
+        startX > liveRect.right ||
+        startY < liveRect.top ||
+        startY > liveRect.bottom)
+    ) {
+      return;
+    }
+    const rect = liveRect;
     const title =
-      row.querySelector(".wx-chat-name")?.textContent?.trim() || id;
-    const clone = row.cloneNode(true) as HTMLElement;
+      liveRow.querySelector(".wx-chat-name")?.textContent?.trim() || id;
+    const clone = liveRow.cloneNode(true) as HTMLElement;
     clone.querySelectorAll("button").forEach((b) => b.remove());
     chatRowMenu = {
       id,
@@ -7919,7 +8265,12 @@ function bindChatRowMenuOnce(): void {
     startX = e.clientX;
     startY = e.clientY;
     cancel();
-    timer = window.setTimeout(() => openForRow(row), 450);
+    beginActiveGesture(lpGestureToken);
+    timer = window.setTimeout(() => {
+      timer = null;
+      endActiveGesture(lpGestureToken);
+      openForRow(row);
+    }, 450);
   });
   document.addEventListener("pointermove", (e) => {
     if (timer !== null && Math.hypot(e.clientX - startX, e.clientY - startY) > 12) cancel();
@@ -12604,6 +12955,27 @@ const SCROLL_QUIET_CLASSES = new Set<string>([
  * (distance-to-bottom grows by exactly the shrink) from reading
  * history (distance already large). */
 const chatMessagesPrevHeight = new WeakMap<HTMLElement, number>();
+const chatMessagesPrevZoom = new WeakMap<HTMLElement, number>();
+/** Pure: bottom-pin decision for a chat-list shrink. A keyboard /
+ * composer shrink pins only when the reader was at (or within the
+ * shrink of) the bottom. A ZOOM-caused shrink is different: the
+ * layout viewport itself moved, distance-to-bottom grows by the
+ * shrink even mid-history, and the old rule teleported history
+ * readers to the bottom when the zoom slider moved. Zoom shrinks
+ * pin only a reader who was at the bottom before the change
+ * (anchor restore in syncAndroidDocumentZoom owns the rest).
+ * Node-tested. */
+function resizeObserverShouldPinBottom(
+  prevHeight: number,
+  height: number,
+  distanceToBottom: number,
+  zoomChanged: boolean,
+  wasAtBottom: boolean
+): boolean {
+  if (height >= prevHeight) return false;
+  if (zoomChanged) return wasAtBottom;
+  return distanceToBottom <= 64 + (prevHeight - height);
+}
 let chatMessagesResizeObserver: ResizeObserver | null = null;
 function bindChatMessagesResizeObserver(): void {
   if (typeof ResizeObserver === "undefined") return;
@@ -12614,16 +12986,27 @@ function bindChatMessagesResizeObserver(): void {
         if (!el.isConnected) {
           chatMessagesResizeObserver?.unobserve(el);
           chatMessagesPrevHeight.delete(el);
+          chatMessagesPrevZoom.delete(el);
           continue;
         }
         const prevHeight = chatMessagesPrevHeight.get(el);
         const height = el.clientHeight;
         chatMessagesPrevHeight.set(el, height);
-        if (prevHeight === undefined || height >= prevHeight) continue;
-        const shrink = prevHeight - height;
+        const zoom = uiZoomFactor();
+        const prevZoom = chatMessagesPrevZoom.get(el);
+        chatMessagesPrevZoom.set(el, zoom);
+        if (prevHeight === undefined) continue;
         const distanceToBottom =
           el.scrollHeight - el.scrollTop - height;
-        if (distanceToBottom <= 64 + shrink) {
+        if (
+          resizeObserverShouldPinBottom(
+            prevHeight,
+            height,
+            distanceToBottom,
+            prevZoom !== undefined && Math.abs(zoom - prevZoom) > 0.001,
+            chatListAtBottom.get(el) === true
+          )
+        ) {
           el.scrollTop = el.scrollHeight;
           chatListAtBottom.set(el, true);
           syncJumpPillForScroller(el);
@@ -12636,6 +13019,7 @@ function bindChatMessagesResizeObserver(): void {
     .forEach((el) => {
       if (!chatMessagesPrevHeight.has(el)) {
         chatMessagesPrevHeight.set(el, el.clientHeight);
+        chatMessagesPrevZoom.set(el, uiZoomFactor());
         chatMessagesResizeObserver?.observe(el);
       }
       syncJumpPillForScroller(el);
@@ -22939,6 +23323,18 @@ function render(): void {
   const root = document.querySelector<HTMLElement>("#app");
   if (!root || !snapshot) return;
   renderInFlight += 1;
+  renderSeq += 1;
+  // v0.5.77 tahap 3: this wholesale paint carries the latest
+  // state, so a plain async paint / deferred snapshot paint still
+  // queued for older state is superseded — cancel both instead of
+  // rebuilding the same state again in a later tick. Queued async
+  // ACTIONS (dismissals whose state change has not happened yet)
+  // are untouched.
+  if (asyncRenderPending) {
+    asyncRenderPending = false;
+    asyncRenderDeferStartedAt = 0;
+  }
+  cancelDeferredSnapshotPaintHook?.();
   // Stack v0.5.72 tahap 3 (item 1): wholesale duration for [perf].
   const perfRenderStartedAt = performance.now();
   // The rebuild below paints the latest snapshot content (chunk
@@ -33400,7 +33796,8 @@ async function bootstrap(): Promise<void> {
   // Stack v0.5.47: wholesale snapshot renders wait for chat-scroll
   // quiet (see snapshotScrollRenderDelayMs) — rebuilding the scroll
   // container mid-fling painted ghost duplicate rows on the phone.
-  let chatScrollActiveUntil = 0;
+  // scrollActiveUntilMs is global now (v0.5.77 tahap 3) — every
+  // paint gate reads the same scroll clock.
   let chatScrollDeferStartedAt = 0;
   document.addEventListener(
     "scroll",
@@ -33410,7 +33807,7 @@ async function bootstrap(): Promise<void> {
       // Tahap 7: scroll-quiet for every registry scroller.
       for (const cls of el.classList) {
         if (SCROLL_QUIET_CLASSES.has(cls)) {
-          chatScrollActiveUntil = Date.now() + 180;
+          scrollActiveUntilMs = Date.now() + 180;
           break;
         }
       }
@@ -33457,9 +33854,9 @@ async function bootstrap(): Promise<void> {
     const delay = Math.max(
       minDelayMs,
       snapshotRenderDelayMs(now,
-        chatScrollActiveUntil,
+        scrollActiveUntilMs,
         gestureRenderHoldUntilMs, chatScrollDeferStartedAt,
-        deferredSnapshotCritical
+        deferredSnapshotCritical, isGestureActive()
       ),
       isAnyInputComposing() ? 150 : 0,
       // Tahap 3 item 4: non-critical wholesale waits for typing
@@ -33482,9 +33879,9 @@ async function bootstrap(): Promise<void> {
       if (
         isAnyInputComposing() ||
         snapshotRenderDelayMs(Date.now(),
-          chatScrollActiveUntil,
+          scrollActiveUntilMs,
           gestureRenderHoldUntilMs, chatScrollDeferStartedAt,
-          deferredSnapshotCritical
+          deferredSnapshotCritical, isGestureActive()
         ) > 0 ||
         typingWholesaleDelayMs(Date.now(), chatScrollDeferStartedAt) > 0
       ) {
@@ -33510,9 +33907,9 @@ async function bootstrap(): Promise<void> {
     if (
       isAnyInputComposing() ||
       snapshotRenderDelayMs(Date.now(),
-        chatScrollActiveUntil,
+        scrollActiveUntilMs,
         gestureRenderHoldUntilMs, chatScrollDeferStartedAt,
-        deferredSnapshotCritical
+        deferredSnapshotCritical, isGestureActive()
       ) > 0 ||
       typingWholesaleDelayMs(Date.now(), chatScrollDeferStartedAt) > 0
     ) {
@@ -33526,6 +33923,22 @@ async function bootstrap(): Promise<void> {
       lastFullRenderAt = Date.now();
       render();
     }
+  };
+
+  // v0.5.77 tahap 3: render() cancels a superseded deferred /
+  // streaming-coalesce paint (see cancelDeferredSnapshotPaintHook).
+  cancelDeferredSnapshotPaintHook = () => {
+    if (pendingFullRenderTimer !== null) {
+      window.clearTimeout(pendingFullRenderTimer);
+      pendingFullRenderTimer = null;
+    }
+    if (streamingRenderTimer !== null) {
+      window.clearTimeout(streamingRenderTimer);
+      streamingRenderTimer = null;
+    }
+    chatScrollDeferStartedAt = 0;
+    deferredSnapshotCritical = false;
+    criticalCoalesceUntilMs = 0;
   };
 
   // Stack v0.5.66 (perf tahap 2): light streaming chunks. Rust no
@@ -33671,7 +34084,12 @@ async function bootstrap(): Promise<void> {
     quotaSyncSummaryTimer = window.setTimeout(() => {
       quotaSyncSummaryTimer = null;
       if (!ptrRefreshing && !contactsRefreshing && modal.kind === "none") {
-        render();
+        // v0.5.77 tahap 3: async paint — paint-gated like the
+        // others instead of a direct wholesale render that could
+        // land under a sheet / mid-scroll / mid-typing. A render
+        // that lands meanwhile supersedes it (summary expiry is
+        // time-based, so that paint already hides it).
+        scheduleAsyncRender();
       }
     }, 5100);
     const waiters = quotaSyncWaiters.splice(0);
@@ -33692,6 +34110,7 @@ async function bootstrap(): Promise<void> {
     // is in flight, just take the newest state and render once at the end.
     if (ptrRefreshing) {
       snapshot = nextSnapshot;
+      syncZoomFromSnapshot(snapshot.settings.uiZoomPercent);
       syncViewModeFromSnapshot(snapshot);
       if (snapshot.activeAccount || !snapshot.switchingAccount) {
         optimisticSwitching = null;
@@ -33705,6 +34124,7 @@ async function bootstrap(): Promise<void> {
       groupModalVisualSignature(prevSnapshot) === groupModalVisualSignature(nextSnapshot)
     ) {
       snapshot = nextSnapshot;
+      syncZoomFromSnapshot(snapshot.settings.uiZoomPercent);
       syncViewModeFromSnapshot(snapshot);
       if (snapshot.activeAccount || !snapshot.switchingAccount) {
         optimisticSwitching = null;
@@ -33723,7 +34143,7 @@ async function bootstrap(): Promise<void> {
     if (streamingPlan !== null) {
       if (tryUpdateStreamingBubblesInPlace(nextSnapshot, streamingPlan)) {
         snapshot = nextSnapshot;
-        syncAndroidDocumentZoom(clampUiZoomPercent(snapshot.settings.uiZoomPercent));
+        syncZoomFromSnapshot(snapshot.settings.uiZoomPercent);
         syncViewModeFromSnapshot(snapshot);
         if (snapshot.activeAccount || !snapshot.switchingAccount) {
           optimisticSwitching = null;
@@ -33750,7 +34170,10 @@ async function bootstrap(): Promise<void> {
       }
     }
     snapshot = nextSnapshot;
-    syncAndroidDocumentZoom(clampUiZoomPercent(snapshot.settings.uiZoomPercent));
+    // v0.5.77 tahap 3: draft-aware + paint-gated zoom landing
+    // (was an unconditional sync before every gate — it snapped
+    // the Settings preview back and landed under sheet/scroll).
+    syncZoomFromSnapshot(snapshot.settings.uiZoomPercent);
     syncViewModeFromSnapshot(snapshot);
     if (snapshot.activeAccount || !snapshot.switchingAccount) {
       optimisticSwitching = null;
@@ -33821,9 +34244,9 @@ async function bootstrap(): Promise<void> {
     }
     if (
       snapshotRenderDelayMs(Date.now(),
-        chatScrollActiveUntil,
+        scrollActiveUntilMs,
         gestureRenderHoldUntilMs, chatScrollDeferStartedAt,
-        urgentChange
+        urgentChange, isGestureActive()
       ) > 0
     ) {
       scheduleDeferredSnapshotRender(0, urgentChange);
@@ -33844,8 +34267,9 @@ async function bootstrap(): Promise<void> {
         if (
           isAnyInputComposing() ||
           snapshotRenderDelayMs(Date.now(),
-            chatScrollActiveUntil,
-            gestureRenderHoldUntilMs, chatScrollDeferStartedAt
+            scrollActiveUntilMs,
+            gestureRenderHoldUntilMs, chatScrollDeferStartedAt,
+            false, isGestureActive()
           ) > 0 ||
           typingWholesaleDelayMs(Date.now(), chatScrollDeferStartedAt) > 0
         ) {
@@ -33907,9 +34331,9 @@ async function bootstrap(): Promise<void> {
         if (
           isAnyInputComposing() ||
           snapshotRenderDelayMs(Date.now(),
-            chatScrollActiveUntil,
+            scrollActiveUntilMs,
             gestureRenderHoldUntilMs, chatScrollDeferStartedAt,
-            deferredSnapshotCritical
+            deferredSnapshotCritical, isGestureActive()
           ) > 0
         ) {
           scheduleDeferredSnapshotRender();
