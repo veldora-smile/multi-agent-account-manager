@@ -1655,6 +1655,45 @@ function criticalCoalesceDelayMs(
   return CRITICAL_COALESCE_MS;
 }
 
+/** Konflik 9 (pure): deferred-snapshot timer ownership. The old
+ * scheduler returned early when ANY timer was pending, so a
+ * coalesce minDelay was defeated by an older sooner timer (paint
+ * landed inside the coalesce window) and an urgent approval never
+ * accelerated a pending coalesce/poll timer. Rules: no timer ->
+ * arm at max(desired, floor); urgent -> rearm sooner when the
+ * urgent desired time beats the pending fire (floor dropped by
+ * the caller — approval immediacy is never coalesced); a floor
+ * (minDelay) beyond the pending fire -> rearm at the floor;
+ * otherwise keep the pending timer (its fire-time gate recheck
+ * still polls). Node-tested. */
+function decideDeferredSnapshotTimer(
+  existingFireAtMs: number | null,
+  desiredFireAtMs: number,
+  floorUntilMs: number,
+  urgent: boolean
+): { action: "arm" | "keep" | "rearm"; fireAtMs: number } {
+  if (existingFireAtMs === null) {
+    return {
+      action: "arm",
+      fireAtMs: urgent
+        ? desiredFireAtMs
+        : Math.max(desiredFireAtMs, floorUntilMs),
+    };
+  }
+  if (urgent) {
+    return desiredFireAtMs < existingFireAtMs - 1
+      ? { action: "rearm", fireAtMs: desiredFireAtMs }
+      : { action: "keep", fireAtMs: existingFireAtMs };
+  }
+  if (floorUntilMs > existingFireAtMs + 1) {
+    return {
+      action: "rearm",
+      fireAtMs: Math.max(desiredFireAtMs, floorUntilMs),
+    };
+  }
+  return { action: "keep", fireAtMs: existingFireAtMs };
+}
+
 /** Stack v0.5.76 tahap 2: a busy -> done transition in the active
  * group patches in place (status pill off, markdown, fold) instead
  * of a wholesale render. Only the clean done shape qualifies:
@@ -5389,6 +5428,10 @@ function syncAndroidDocumentZoom(zoomPercent: number): void {
       noteChatListScroll(el);
     }
   }
+  // Konflik 8: composer autosize height is an inline layout px
+  // measured at the old zoom's wrap width; without a render it
+  // stayed stale (clipped/oversized) after a zoom change.
+  refreshComposerHeightsAfterZoom();
 }
 
 /** Pure: which zoom a snapshot sync may apply — an active
@@ -6423,8 +6466,29 @@ function surfaceMotionClass(key: SurfaceMotionKey): string {
  * the re-show after a rebuild: no pop-in replay for it. */
 const composerMenuOpenState = new Map<
   string,
-  { caret: number; idx: number; restore: boolean; animStartedAt?: number }
+  {
+    caret: number;
+    idx: number;
+    restore: boolean;
+    animStartedAt?: number;
+    /** Konflik 8: chat identity (composer draft stamp
+     * "group:<gid>" / "direct:<pid>:<uuid>") the menu was opened
+     * in. Keyed by menu id alone, switching chats restored the
+     * old chat's caret/idx into the new chat's composer. */
+    chatKey?: string;
+  }
 >();
+/** Pure: a saved composer menu may only restore into the chat it
+ * was opened in. Node-tested. */
+function composerMenuRestoreAllowed(
+  savedChatKey: string | undefined,
+  currentChatKey: string
+): boolean {
+  return (savedChatKey ?? "") === currentChatKey;
+}
+function composerMenuChatKey(inputEl: HTMLTextAreaElement | null): string {
+  return inputEl?.dataset.composerDraftKey ?? "";
+}
 function showComposerMenu(el: HTMLElement): void {
   const wasHidden = el.hidden;
   el.hidden = false;
@@ -21692,6 +21756,19 @@ function measureAutoGrowComposerInput(el: HTMLTextAreaElement): void {
   el.style.height = nextHeight === prevHeight ? prevHeight : nextHeight;
   autoGrowState.set(el, { value: el.value, heightPx, rafId: null });
 }
+/** Konflik 8: re-measure every live composer after a zoom change
+ * (wrap width moved; the unchanged-value skip in autoGrow would
+ * keep the stale height, and the cached max-height may have been
+ * read at the old zoom). */
+function refreshComposerHeightsAfterZoom(): void {
+  cachedComposerMaxHeight = null;
+  document
+    .querySelectorAll<HTMLTextAreaElement>(".group-chat-input")
+    .forEach((el) => {
+      autoGrowState.delete(el);
+      measureAutoGrowComposerInput(el);
+    });
+}
 function autoGrowComposerInput(el: HTMLTextAreaElement, immediate = false): void {
   const prev = autoGrowState.get(el);
   if (prev && prev.value === el.value && el.style.height) return;
@@ -27986,7 +28063,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       if (menuEl) {
         // Stack v0.5.48 (A): a hide from a detached pre-render node
         // (blur timer) must not kill the restored menu's state.
-        if (menuEl.isConnected) composerMenuOpenState.delete(menuEl.id);
+        // Konflik 8: nor may a hide from another chat's menu.
+        const savedSlash = composerMenuOpenState.get(menuEl.id);
+        if (
+          menuEl.isConnected &&
+          (!savedSlash ||
+            composerMenuRestoreAllowed(
+              savedSlash.chatKey,
+              composerMenuChatKey(inputEl)
+            ))
+        ) {
+          composerMenuOpenState.delete(menuEl.id);
+        }
         menuEl.hidden = true;
         menuEl.innerHTML = "";
         menuEl.classList.remove("animate-in");
@@ -28103,13 +28191,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       activeStart = slashStart;
       filtered = matched.slice(0, 12);
+      const chatKey = composerMenuChatKey(inputEl);
       const prevSlash = menuEl ? composerMenuOpenState.get(menuEl.id) : undefined;
-      activeIdx = prevSlash?.restore ? Math.min(prevSlash.idx, filtered.length - 1) : 0;
+      const prevSlashSameChat =
+        prevSlash && composerMenuRestoreAllowed(prevSlash.chatKey, chatKey)
+          ? prevSlash
+          : undefined;
+      activeIdx = prevSlashSameChat?.restore
+        ? Math.min(prevSlashSameChat.idx, filtered.length - 1)
+        : 0;
       if (menuEl) {
         composerMenuOpenState.set(menuEl.id, {
           caret: cursor,
           idx: activeIdx,
-          restore: prevSlash?.restore ?? false,
+          restore: prevSlashSameChat?.restore ?? false,
+          chatKey,
         });
       }
       scheduleSlashRender();
@@ -28133,6 +28229,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (!inputEl || !menuEl) return;
         const st = composerMenuOpenState.get(menuEl.id);
         if (!st) return;
+        if (!composerMenuRestoreAllowed(st.chatKey, composerMenuChatKey(inputEl))) {
+          composerMenuOpenState.delete(menuEl.id);
+          return;
+        }
         st.restore = true;
         try {
           inputEl.setSelectionRange(st.caret, st.caret);
@@ -28386,7 +28486,15 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         mentionMenuRenderTimer = null;
       }
       if (mentionMenuEl) {
-        if (mentionMenuEl.isConnected) {
+        const saved = composerMenuOpenState.get(mentionMenuEl.id);
+        if (
+          mentionMenuEl.isConnected &&
+          (!saved ||
+            composerMenuRestoreAllowed(
+              saved.chatKey,
+              composerMenuChatKey(groupInputEl)
+            ))
+        ) {
           composerMenuOpenState.delete(mentionMenuEl.id);
         }
         mentionMenuEl.hidden = true;
@@ -28515,17 +28623,24 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
       activeMentionStart = activeAt.start;
       filteredMentions = matched;
+      const mentionChatKey = composerMenuChatKey(groupInputEl);
       const prevMention = mentionMenuEl
         ? composerMenuOpenState.get(mentionMenuEl.id)
         : undefined;
-      activeMentionIdx = prevMention?.restore
-        ? Math.min(prevMention.idx, filteredMentions.length - 1)
+      const prevMentionSameChat =
+        prevMention &&
+        composerMenuRestoreAllowed(prevMention.chatKey, mentionChatKey)
+          ? prevMention
+          : undefined;
+      activeMentionIdx = prevMentionSameChat?.restore
+        ? Math.min(prevMentionSameChat.idx, filteredMentions.length - 1)
         : 0;
       if (mentionMenuEl) {
         composerMenuOpenState.set(mentionMenuEl.id, {
           caret: cursor,
           idx: activeMentionIdx,
-          restore: prevMention?.restore ?? false,
+          restore: prevMentionSameChat?.restore ?? false,
+          chatKey: mentionChatKey,
         });
       }
       scheduleMentionMenuRender();
@@ -28633,7 +28748,17 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     // Stack v0.5.48 (A): restore mention/slash menus that were open
     // before this wholesale render (same query/caret/item, no replay).
     const savedMention = composerMenuOpenState.get("group-mention-menu");
-    if (savedMention && mentionMenuEl) {
+    if (
+      savedMention &&
+      mentionMenuEl &&
+      !composerMenuRestoreAllowed(
+        savedMention.chatKey,
+        composerMenuChatKey(groupInputEl)
+      )
+    ) {
+      // Opened in another group — never restore its caret/idx here.
+      composerMenuOpenState.delete("group-mention-menu");
+    } else if (savedMention && mentionMenuEl) {
       savedMention.restore = true;
       try {
         groupInputEl.setSelectionRange(savedMention.caret, savedMention.caret);
@@ -34358,13 +34483,47 @@ async function bootstrap(): Promise<void> {
   // (see criticalCoalesceDelayMs). Cleared whenever a wholesale
   // paint lands, so the window always anchors to the last paint.
   let criticalCoalesceUntilMs = 0;
+  // Konflik 9: pending deferred timer's fire time + coalesce
+  // floor, so a later minDelay can push it out and an urgent
+  // approval can pull it in (decideDeferredSnapshotTimer).
+  let pendingFullRenderFireAtMs = 0;
+  let pendingFullRenderFloorUntilMs = 0;
+  const clearPendingFullRenderTimer = (): void => {
+    if (pendingFullRenderTimer !== null) {
+      window.clearTimeout(pendingFullRenderTimer);
+      pendingFullRenderTimer = null;
+    }
+    pendingFullRenderFireAtMs = 0;
+    pendingFullRenderFloorUntilMs = 0;
+  };
   const scheduleDeferredSnapshotRender = (
     minDelayMs = 0,
     urgent = false
   ): void => {
-    if (urgent) deferredSnapshotCritical = true;
-    if (pendingFullRenderTimer !== null) return;
+    if (urgent) {
+      deferredSnapshotCritical = true;
+      // Approval immediacy is never coalesced: drop any floor an
+      // earlier non-urgent critical armed.
+      pendingFullRenderFloorUntilMs = 0;
+    }
     const now = Date.now();
+    if (!urgent && minDelayMs > 0) {
+      // Raise the floor only when it is not already governing the
+      // pending timer — repeated minDelay calls (sheet poll,
+      // deferred-wholesale backstop) must not push the paint out
+      // forever; the coalesce caller anchors its own window and
+      // passes the remaining time, so its floor never needs to
+      // move once set.
+      if (
+        pendingFullRenderTimer === null ||
+        pendingFullRenderFloorUntilMs <= pendingFullRenderFireAtMs
+      ) {
+        pendingFullRenderFloorUntilMs = Math.max(
+          pendingFullRenderFloorUntilMs,
+          now + minDelayMs
+        );
+      }
+    }
     // Tahap 3 item 4: a defer start left over from an earlier cycle
     // (a critical snapshot rendered through another path meanwhile)
     // must not make every later cap read as already expired.
@@ -34378,7 +34537,7 @@ async function bootstrap(): Promise<void> {
     // composition can legitimately last seconds, and the render
     // always runs with the latest snapshot once it ends.
     const delay = Math.max(
-      minDelayMs,
+      urgent ? 0 : minDelayMs,
       snapshotRenderDelayMs(now,
         scrollActiveUntilMs,
         gestureRenderHoldUntilMs, chatScrollDeferStartedAt,
@@ -34391,8 +34550,22 @@ async function bootstrap(): Promise<void> {
       // never enter this path from the listener.
       typingWholesaleDelayMs(now, chatScrollDeferStartedAt)
     );
+    const decision = decideDeferredSnapshotTimer(
+      pendingFullRenderTimer !== null ? pendingFullRenderFireAtMs : null,
+      now + delay,
+      pendingFullRenderFloorUntilMs,
+      urgent
+    );
+    if (decision.action === "keep") return;
+    if (pendingFullRenderTimer !== null) {
+      window.clearTimeout(pendingFullRenderTimer);
+      pendingFullRenderTimer = null;
+    }
+    pendingFullRenderFireAtMs = decision.fireAtMs;
     pendingFullRenderTimer = window.setTimeout(() => {
       pendingFullRenderTimer = null;
+      pendingFullRenderFireAtMs = 0;
+      pendingFullRenderFloorUntilMs = 0;
       // Tahap 2 sheet gate: recheck at fire time — this timer may
       // have been armed before the sheet opened (scroll/gesture/
       // typing deferral, streaming wholesale coalesce). Poll at
@@ -34419,7 +34592,7 @@ async function bootstrap(): Promise<void> {
       criticalCoalesceUntilMs = 0;
       lastFullRenderAt = Date.now();
       render();
-    }, delay);
+    }, Math.max(0, decision.fireAtMs - now));
   };
   // Stack v0.5.76 tahap 1: sheet close flushes this deferred paint
   // immediately (see flushDeferredPaintsOnSheetClose) instead of
@@ -34441,8 +34614,7 @@ async function bootstrap(): Promise<void> {
     ) {
       return;
     }
-    window.clearTimeout(pendingFullRenderTimer);
-    pendingFullRenderTimer = null;
+    clearPendingFullRenderTimer();
     chatScrollDeferStartedAt = 0;
     deferredSnapshotCritical = false;
     if (!renderedAlready) {
@@ -34454,10 +34626,7 @@ async function bootstrap(): Promise<void> {
   // v0.5.77 tahap 3: render() cancels a superseded deferred /
   // streaming-coalesce paint (see cancelDeferredSnapshotPaintHook).
   cancelDeferredSnapshotPaintHook = () => {
-    if (pendingFullRenderTimer !== null) {
-      window.clearTimeout(pendingFullRenderTimer);
-      pendingFullRenderTimer = null;
-    }
+    clearPendingFullRenderTimer();
     if (streamingRenderTimer !== null) {
       window.clearTimeout(streamingRenderTimer);
       streamingRenderTimer = null;
@@ -34838,8 +35007,7 @@ async function bootstrap(): Promise<void> {
       // deferred paint is superseded — cancel it instead of
       // painting the same state again at sheet close.
       if (pendingFullRenderTimer !== null) {
-        window.clearTimeout(pendingFullRenderTimer);
-        pendingFullRenderTimer = null;
+        clearPendingFullRenderTimer();
         chatScrollDeferStartedAt = 0;
       }
       render();
@@ -34847,8 +35015,13 @@ async function bootstrap(): Promise<void> {
       // Tahap 2/3: remember if this burst paint is urgent, so the
       // sheet gate lets it through when the timer fires.
       if (urgentChange) deferredSnapshotCritical = true;
+      // Konflik 9: stamp the fire time so a later coalesce
+      // minDelay / urgent approval can rearm this timer too.
+      pendingFullRenderFireAtMs = nowMs + (150 - (nowMs - lastFullRenderAt));
       pendingFullRenderTimer = window.setTimeout(() => {
         pendingFullRenderTimer = null;
+        pendingFullRenderFireAtMs = 0;
+        pendingFullRenderFloorUntilMs = 0;
         if (actionSheetOpen() && !deferredSnapshotCritical) {
           logSheetGateDefer("burst-timer");
           scheduleDeferredSnapshotRender(250);
