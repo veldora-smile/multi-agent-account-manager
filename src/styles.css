@@ -13683,7 +13683,10 @@ body.wx-col-resizing * {
   top: 8px;
   left: 8px;
   min-width: 200px;
-  max-width: 260px;
+  /* v0.5.77 tahap 1: cap to the layout viewport — at 150% zoom the
+     layout viewport is ~240px wide and a 260px menu would overflow
+     the screen edge no matter where placement puts it. */
+  max-width: min(260px, calc(100vw - 16px));
   padding: 6px;
   /* Stack v0.5.58: raised panel surface + clear edge — the menu used
      the list background and melted into the blurred backdrop in
@@ -13938,7 +13941,10 @@ body.wx-col-resizing * {
   top: 8px;
   left: 8px;
   min-width: 200px;
-  max-width: 260px;
+  /* v0.5.77 tahap 1: cap to the layout viewport — at 150% zoom the
+     layout viewport is ~240px wide and a 260px menu would overflow
+     the screen edge no matter where placement puts it. */
+  max-width: min(260px, calc(100vw - 16px));
   padding: 6px;
   /* Stack v0.5.58: same raised surface + edge as the group/row menus. */
   background: var(--bg-panel, #ffffff);

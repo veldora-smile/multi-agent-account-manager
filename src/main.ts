@@ -1734,19 +1734,30 @@ function captureChatListAnchor(listEl: HTMLElement): ChatListAnchor | null {
       lo = mid + 1;
     }
   }
-  return found ? { row: found, offset: foundTop - cTop } : null;
+  // v0.5.77 tahap 1: rect tops are visual px; the stored offset is
+  // layout px so compensate can subtract it from a layout delta
+  // (and a zoom change between capture and compensate stays sane).
+  return found
+    ? { row: found, offset: visualToLayoutPx(foundTop - cTop) }
+    : null;
 }
 function compensateChatListAnchor(
   listEl: HTMLElement,
   anchor: ChatListAnchor | null
 ): void {
   if (!anchor || !anchor.row.isConnected || !listEl.isConnected) return;
+  // v0.5.77 tahap 1: visual rect delta -> layout before scrollTop
+  // (layout) is touched; at 70% the raw delta under-corrected by
+  // 30% and the reading row teleported on every patch.
   const delta = anchorCompensationDelta(
-    anchor.row.getBoundingClientRect().top,
-    listEl.getBoundingClientRect().top,
+    visualToLayoutPx(anchor.row.getBoundingClientRect().top),
+    visualToLayoutPx(listEl.getBoundingClientRect().top),
     anchor.offset
   );
-  if (Math.abs(delta) > 0.5) listEl.scrollTop += delta;
+  if (Math.abs(delta) > 0.5) {
+    listEl.scrollTop += delta;
+    logAnchorZoomDelta("compensate", delta);
+  }
 }
 function queueStreamBubblePatch(
   el: HTMLElement,
@@ -3294,13 +3305,15 @@ function refreshDirectSpotlight(): void {
   }
   if (row.style.visibility !== "hidden") row.style.visibility = "hidden";
   const r = row.getBoundingClientRect();
-  const candidate: HeldSpotlightRect = { left: r.left, top: r.top, width: r.width, height: r.height };
+  // v0.5.77 tahap 1: visual rect -> layout once, at the door.
+  const candidate: HeldSpotlightRect = rectToLayout(r);
+  const view = layoutViewport();
   const clampedRaw = isValidSpotlightRect(candidate)
     ? candidate
-    : clampSpotlightRectToViewport(candidate, window.innerWidth, window.innerHeight);
+    : clampSpotlightRectToViewport(candidate, view.width, view.height);
   // Tahap 3: live position, frozen width.
   const clamped = clampedRaw
-    ? spotlightRectWithIntrinsicWidth(clampedRaw, directSpotlightCapture, window.innerWidth)
+    ? spotlightRectWithIntrinsicWidth(clampedRaw, directSpotlightCapture, view.width)
     : null;
   if (!clamped) {
     // Stack v0.5.70 (long-press bubble pendek): no clone — give the
@@ -3318,7 +3331,7 @@ function refreshDirectSpotlight(): void {
       directSpotlightRect = spotlightRectWithIntrinsicWidth(
         directSpotlightRect,
         directSpotlightCapture,
-        window.innerWidth
+        view.width
       );
       spotEl.style.display = "";
       spotEl.style.left = `${directSpotlightRect.left}px`;
@@ -3326,7 +3339,7 @@ function refreshDirectSpotlight(): void {
       spotEl.style.width = `${directSpotlightRect.width}px`;
       spotEl.style.height = `${directSpotlightRect.height}px`;
       if (menuEl && menuEl.offsetWidth > 0 && menuEl.offsetHeight > 0) {
-        const placed = computeHeldMenuPlacement(directSpotlightRect, menuEl.offsetWidth, menuEl.offsetHeight, window.innerWidth, window.innerHeight);
+        const placed = computeHeldMenuPlacement(directSpotlightRect, menuEl.offsetWidth, menuEl.offsetHeight, view.width, view.height);
         menuEl.style.top = `${placed.top}px`;
         menuEl.style.left = `${placed.left}px`;
       }
@@ -3339,8 +3352,8 @@ function refreshDirectSpotlight(): void {
       const placed = computeHeldMenuFallbackPlacement(
         menuEl.offsetWidth,
         menuEl.offsetHeight,
-        window.innerWidth,
-        window.innerHeight,
+        view.width,
+        view.height,
         directMenuFallbackPoint
       );
       menuEl.style.top = `${placed.top}px`;
@@ -3354,8 +3367,8 @@ function refreshDirectSpotlight(): void {
     contentHeight,
     directActionSheet.hasText,
     directActionSheet.canReply,
-    window.innerWidth,
-    window.innerHeight
+    view.width,
+    view.height
   );
   if (layout && spotEl) {
     const menuSize: HeldMenuSize =
@@ -3369,8 +3382,8 @@ function refreshDirectSpotlight(): void {
       spotEl.scrollWidth,
       directSpotlightCapture,
       menuSize,
-      window.innerWidth,
-      window.innerHeight
+      view.width,
+      view.height
     );
   }
   if (!layout) {
@@ -3387,7 +3400,7 @@ function refreshDirectSpotlight(): void {
       directSpotlightRect = spotlightRectWithIntrinsicWidth(
         directSpotlightRect,
         directSpotlightCapture,
-        window.innerWidth
+        view.width
       );
       spotEl.style.display = "";
       spotEl.style.left = `${directSpotlightRect.left}px`;
@@ -3395,7 +3408,7 @@ function refreshDirectSpotlight(): void {
       spotEl.style.width = `${directSpotlightRect.width}px`;
       spotEl.style.height = `${directSpotlightRect.height}px`;
       if (menuEl && menuEl.offsetWidth > 0 && menuEl.offsetHeight > 0) {
-        const placed = computeHeldMenuPlacement(directSpotlightRect, menuEl.offsetWidth, menuEl.offsetHeight, window.innerWidth, window.innerHeight);
+        const placed = computeHeldMenuPlacement(directSpotlightRect, menuEl.offsetWidth, menuEl.offsetHeight, view.width, view.height);
         menuEl.style.top = `${placed.top}px`;
         menuEl.style.left = `${placed.left}px`;
       }
@@ -3408,8 +3421,8 @@ function refreshDirectSpotlight(): void {
       const placed = computeHeldMenuFallbackPlacement(
         menuEl.offsetWidth,
         menuEl.offsetHeight,
-        window.innerWidth,
-        window.innerHeight,
+        view.width,
+        view.height,
         directMenuFallbackPoint
       );
       menuEl.style.top = `${placed.top}px`;
@@ -3488,6 +3501,9 @@ function dismissGroupActionSheetAnimated(afterClose?: () => void): void {
  * now (avatar + name + bubble), so it is wider than the old
  * bubble-only rect — the 80 px floor still holds. */
 function isValidSpotlightRect(r: HeldSpotlightRect): boolean {
+  // v0.5.77 tahap 1: r is layout px (converted at capture) and
+  // innerWidth/Height are layout too, so the 80/40 floors and the
+  // viewport bounds compare like with like at any zoom.
   return (
     Number.isFinite(r.left) &&
     Number.isFinite(r.top) &&
@@ -3555,7 +3571,11 @@ function clampSpotlightRectToViewport(r: HeldSpotlightRect, vw: number, vh: numb
  * is the width its text wrapped at. Either way colWidth is the
  * one width at which the clone wraps identically to the original. */
 function captureSpotlightGeometry(row: HTMLElement): SpotlightCapture {
-  const rowWidth = row.getBoundingClientRect().width;
+  // v0.5.77 tahap 1: rect widths are visual px; the capture is
+  // frozen into inline layout px (clone column width), so convert
+  // once here — freezing the visual width was the 0.7x clone wrap.
+  const zoom = uiZoomFactor();
+  const rowWidth = visualToLayoutPx(row.getBoundingClientRect().width, zoom);
   const col = row.querySelector<HTMLElement>(
     ".group-msg-user-col, .group-msg-col, .group-msg-main"
   );
@@ -3563,9 +3583,15 @@ function captureSpotlightGeometry(row: HTMLElement): SpotlightCapture {
   const avatar = row.querySelector<HTMLElement>(
     ".chat-user-avatar, .group-msg-avatar-btn, .group-msg-avatar"
   );
-  const colWidth = col ? col.getBoundingClientRect().width : null;
-  const bubbleWidth = bubble ? bubble.getBoundingClientRect().width : null;
-  const avatarWidth = avatar ? avatar.getBoundingClientRect().width : 0;
+  const colWidth = col
+    ? visualToLayoutPx(col.getBoundingClientRect().width, zoom)
+    : null;
+  const bubbleWidth = bubble
+    ? visualToLayoutPx(bubble.getBoundingClientRect().width, zoom)
+    : null;
+  const avatarWidth = avatar
+    ? visualToLayoutPx(avatar.getBoundingClientRect().width, zoom)
+    : 0;
   const gap =
     colWidth !== null && avatarWidth > 0
       ? Math.max(0, rowWidth - colWidth - avatarWidth)
@@ -3843,8 +3869,8 @@ function logHeldSpotlightGeom(stage: string): void {
   const menuEl = document.querySelector<HTMLElement>(".group-action-menu");
   const r = heldSpotlightRect;
   const key = r
-    ? `${stage}|${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)}x${Math.round(r.height)}|menu ${menuEl?.style.top ?? "?"},${menuEl?.style.left ?? "?"}`
-    : `${stage}|null`;
+    ? `${stage}|zoom=${uiZoomFactor().toFixed(2)}|layout ${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)}x${Math.round(r.height)}|menu ${menuEl?.style.top ?? "?"},${menuEl?.style.left ?? "?"}`
+    : `${stage}|zoom=${uiZoomFactor().toFixed(2)}|null`;
   if (key === heldSpotlightLoggedGeom) return;
   heldSpotlightLoggedGeom = key;
   logDiag(`[muse-longpress] ${key}`);
@@ -3946,8 +3972,10 @@ function spotlightHtmlForRow(
 function positionHeldMenu(): void {
   const menuEl = document.querySelector<HTMLElement>(".group-action-menu");
   if (!menuEl) return;
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
+  // v0.5.77 tahap 1: heldSpotlightRect + fallback point are layout
+  // px (converted at capture), menu offset sizes and the viewport are
+  // layout too — placement output is inline layout px.
+  const { width: vw, height: vh } = layoutViewport();
   const mw = menuEl.offsetWidth;
   const mh = menuEl.offsetHeight;
   if (mw === 0 || mh === 0) return;
@@ -4013,18 +4041,15 @@ function refreshHeldSpotlight(): void {
   // through to the overlay. Restored by closeGroupActionSheet.
   if (row.style.visibility !== "hidden") row.style.visibility = "hidden";
   const r = row.getBoundingClientRect();
-  const candidate: HeldSpotlightRect = {
-    left: r.left,
-    top: r.top,
-    width: r.width,
-    height: r.height,
-  };
+  // v0.5.77 tahap 1: visual rect -> layout once, at the door.
+  const candidate: HeldSpotlightRect = rectToLayout(r);
+  const view = layoutViewport();
   const clampedRaw = isValidSpotlightRect(candidate)
     ? candidate
-    : clampSpotlightRectToViewport(candidate, window.innerWidth, window.innerHeight);
+    : clampSpotlightRectToViewport(candidate, view.width, view.height);
   // Tahap 3: live position, frozen width.
   const clamped = clampedRaw
-    ? spotlightRectWithIntrinsicWidth(clampedRaw, heldSpotlightCapture, window.innerWidth)
+    ? spotlightRectWithIntrinsicWidth(clampedRaw, heldSpotlightCapture, view.width)
     : null;
   if (!clamped) {
     // No usable visible part — hide only the clone; the menu goes
@@ -4038,7 +4063,7 @@ function refreshHeldSpotlight(): void {
       heldSpotlightRect = spotlightRectWithIntrinsicWidth(
         heldSpotlightRect,
         heldSpotlightCapture,
-        window.innerWidth
+        view.width
       );
       spotEl.style.display = "";
       spotEl.style.left = `${heldSpotlightRect.left}px`;
@@ -4067,15 +4092,15 @@ function refreshHeldSpotlight(): void {
       ? { width: menuEl.offsetWidth, height: menuEl.offsetHeight }
       : estimateHeldMenuSize(heldMenuItemCount(groupActionSheet));
   const contentHeight = spotEl ? spotEl.scrollHeight : clamped.height;
-  let layout = computeFinalSpotlightLayout(clamped, contentHeight, menuSize, window.innerWidth, window.innerHeight);
+  let layout = computeFinalSpotlightLayout(clamped, contentHeight, menuSize, view.width, view.height);
   if (layout && spotEl) {
     layout = widenSpotlightLayoutToContent(
       layout,
       spotEl.scrollWidth,
       heldSpotlightCapture,
       menuSize,
-      window.innerWidth,
-      window.innerHeight
+      view.width,
+      view.height
     );
   }
   if (!layout) {
@@ -4088,7 +4113,7 @@ function refreshHeldSpotlight(): void {
       heldSpotlightRect = spotlightRectWithIntrinsicWidth(
         heldSpotlightRect,
         heldSpotlightCapture,
-        window.innerWidth
+        view.width
       );
       spotEl.style.display = "";
       spotEl.style.left = `${heldSpotlightRect.left}px`;
@@ -5004,6 +5029,84 @@ function syncAndroidDocumentZoom(zoomPercent: number): void {
   if (snapshot?.platform !== "android") return;
   const clamped = clampUiZoomPercent(zoomPercent);
   document.documentElement.style.zoom = clamped === 100 ? "" : String(clamped / 100);
+}
+
+/** Stack v0.5.77 tahap 1: THE single zoom conversion layer.
+ * Android UI zoom is CSS `zoom` on the root (syncAndroidDocumentZoom
+ * above); desktop/iOS zoom natively in the webview, so every helper
+ * here is a no-op (factor 1) off Android — using the settings value
+ * there would break geometry that is already correct.
+ * Units under CSS zoom: getBoundingClientRect() / range rects /
+ * clientX/Y report VISUAL px (already zoomed), while inline styles,
+ * transforms, offset/scroll/client sizes and innerWidth/Height
+ * are LAYOUT px. Writing a visual value into a layout slot counts
+ * the zoom twice (v0.5.76 phone video: at 70% the long-press clone
+ * landed at 0.697x of the live row's right edge and re-wrapped).
+ * Rule: convert visual -> layout (divide by the factor) ONCE at the
+ * capture/entry point; everything downstream (pure placement math,
+ * inline styles, scrollTop) stays in layout px. Gesture thresholds
+ * stay visual on purpose (finger travel), only the transform that
+ * follows the finger is converted. */
+function uiZoomFactor(): number {
+  if (snapshot && snapshot.platform !== "android") return 1;
+  // currentCSSZoom is the zoom actually applied (it also covers the
+  // Settings preview draft, which is applied before it is saved);
+  // the saved setting is only a fallback for engines without it.
+  const cssZoom = document.documentElement.currentCSSZoom;
+  const raw =
+    Number.isFinite(cssZoom) && cssZoom > 0
+      ? cssZoom
+      : Number.parseFloat(document.documentElement.style.zoom) ||
+        clampUiZoomPercent(snapshot?.settings?.uiZoomPercent) / 100;
+  if (!Number.isFinite(raw) || raw <= 0) return 1;
+  return Math.max(UI_ZOOM_MIN / 100, Math.min(UI_ZOOM_MAX / 100, raw));
+}
+
+/** Visual px (rect / clientX/Y) -> layout px (inline style /
+ * transform / scrollTop). Pure given the factor. */
+function visualToLayoutPx(v: number, zoom: number = uiZoomFactor()): number {
+  return Number.isFinite(zoom) && zoom > 0 ? v / zoom : v;
+}
+
+/** A visual rect -> the same rect in layout px. Pure given zoom. */
+function rectToLayout(
+  r: { left: number; top: number; width: number; height: number },
+  zoom: number = uiZoomFactor()
+): HeldSpotlightRect {
+  return {
+    left: visualToLayoutPx(r.left, zoom),
+    top: visualToLayoutPx(r.top, zoom),
+    width: visualToLayoutPx(r.width, zoom),
+    height: visualToLayoutPx(r.height, zoom),
+  };
+}
+
+/** A visual point (finger clientX/Y) -> layout px. Pure given zoom. */
+function pointToLayout(
+  p: { x: number; y: number },
+  zoom: number = uiZoomFactor()
+): { x: number; y: number } {
+  return { x: visualToLayoutPx(p.x, zoom), y: visualToLayoutPx(p.y, zoom) };
+}
+
+/** The viewport in layout px — innerWidth/Height are NOT zoomed, so
+ * they already match converted rects and offset* menu sizes. */
+function layoutViewport(): { width: number; height: number } {
+  return { width: window.innerWidth, height: window.innerHeight };
+}
+
+/** v0.5.77 tahap 1: Diagnosis line for an anchor correction, gated
+ * on the rounded geometry so a wholesale render loop cannot flood
+ * the ring buffer with the same delta. */
+let lastAnchorZoomLogKey = "";
+function logAnchorZoomDelta(where: string, deltaLayout: number): void {
+  const zoom = uiZoomFactor();
+  const key = `${where}|${zoom.toFixed(2)}|${Math.round(deltaLayout)}`;
+  if (key === lastAnchorZoomLogKey) return;
+  lastAnchorZoomLogKey = key;
+  logDiag(
+    `[zoom-anchor] ${where} zoom=${zoom.toFixed(2)} deltaLayout=${deltaLayout.toFixed(1)}`
+  );
 }
 
 function scheduleDesktopLayoutSyncAfterZoom(): void {
@@ -5981,8 +6084,13 @@ let seenDirectChatKey: string | null = null;
  * container's top anchored in the scroll list (no scroll jump). */
 function animateExpandHeight(el: HTMLElement | null, fromPx: number): void {
   if (!el || !Number.isFinite(fromPx) || fromPx <= 0) return;
-  const toPx = el.getBoundingClientRect().height;
-  if (Math.abs(toPx - fromPx) < 2) return;
+  // v0.5.77 tahap 1: callers pass a rect height (visual px) and the
+  // target is a rect height too; inline height + scrollTop are
+  // layout px. Convert here, once — the five callers stay untouched.
+  const zoom = uiZoomFactor();
+  const fromLayout = visualToLayoutPx(fromPx, zoom);
+  const toPx = visualToLayoutPx(el.getBoundingClientRect().height, zoom);
+  if (Math.abs(toPx - fromLayout) < 2) return;
   const scroller = el.closest<HTMLElement>(".group-messages");
   const topBefore = el.getBoundingClientRect().top;
   // Stack v0.5.48 (A): interruption lands final — a snapshot render
@@ -5992,9 +6100,12 @@ function animateExpandHeight(el: HTMLElement | null, fromPx: number): void {
   const token = String(Number(el.dataset.expandToken ?? "0") + 1);
   el.dataset.expandToken = token;
   el.style.overflow = "hidden";
-  el.style.height = `${fromPx}px`;
+  el.style.height = `${fromLayout}px`;
   if (scroller) {
-    scroller.scrollTop += el.getBoundingClientRect().top - topBefore;
+    scroller.scrollTop += visualToLayoutPx(
+      el.getBoundingClientRect().top - topBefore,
+      zoom
+    );
   }
   void el.offsetHeight;
   el.style.transition = "height 180ms cubic-bezier(0.2, 0, 0, 1)";
@@ -6042,7 +6153,8 @@ function playReorderFlip(attr: string, before: Map<string, number>): void {
       const dy = oldTop - row.getBoundingClientRect().top;
       if (!dy) return;
       row.style.transition = "none";
-      row.style.transform = `translateY(${dy}px)`;
+      // v0.5.77 tahap 1: rect dy is visual px, translateY is layout.
+      row.style.transform = `translateY(${visualToLayoutPx(dy)}px)`;
       requestAnimationFrame(() => {
         // Stack v0.5.48 (A): render mid-FLIP lands final — never
         // write transform/transition onto a detached row.
@@ -7648,10 +7760,12 @@ function renderChatRowMenu(): string {
   const muted = chatRowIsMuted(menu.id);
   const archived = archivedChatIds.has(menu.id);
   const unread = getUnreadCount(chatRowUnreadKey(menu.id));
+  // v0.5.77 tahap 1: menu.rect is layout px (converted at capture),
+  // the menu estimate and viewport are layout too.
   const placement = computeChatRowMenuPlacement(
     menu.rect,
     { width: 240, height: 388 },
-    { width: window.innerWidth, height: window.innerHeight }
+    layoutViewport()
   );
   const item = (action: string, icon: string, label: string, danger = false) => `
       <button class="group-action-sheet-btn${danger ? " chat-row-menu-danger" : ""}" data-chat-row-action="${action}" type="button" role="menuitem">
@@ -7784,7 +7898,8 @@ function bindChatRowMenuOnce(): void {
     chatRowMenu = {
       id,
       title,
-      rect: { left: rect.left, top: rect.top, width: rect.width, height: rect.height },
+      // v0.5.77 tahap 1: visual rect -> layout for clone box + menu.
+      rect: rectToLayout(rect),
       // Strip ids so the clone never duplicates an id in the live DOM
       // (same as spotlightHtmlForRow for the bubble sheet).
       cloneHtml: clone.outerHTML.replace(/\sid="[^"]*"/g, "").replace(/\sid='[^']*'/g, ""),
@@ -12068,11 +12183,21 @@ function renderQuotaDetailPanel(
  * estimate error; with it, rows the user has actually seen keep
  * their real height across rebuilds. Width-keyed: a rotation /
  * resize invalidates by mismatch, never by wrong reuse. */
-const msgRowHeightCache = new Map<string, { h: number; w: number }>();
+// v0.5.77 tahap 1: h is LAYOUT px (rect height converted at
+// capture; contain-intrinsic-size is a layout slot) and the key
+// carries the zoom — a zoom change invalidates like a resize does,
+// instead of reusing a height measured at another zoom.
+const msgRowHeightCache = new Map<string, { h: number; w: number; z: number }>();
 const MSG_ROW_HEIGHT_CACHE_MAX = 600;
 function msgIntrinsicStyle(msgId: string): string {
   const entry = msgRowHeightCache.get(msgId);
-  if (!entry || entry.w !== window.innerWidth || entry.h <= 0) return "";
+  if (
+    !entry ||
+    entry.w !== window.innerWidth ||
+    entry.z !== uiZoomFactor() ||
+    entry.h <= 0
+  )
+    return "";
   return ` style="contain-intrinsic-size:auto ${Math.round(entry.h)}px"`;
 }
 function captureVisibleMsgRowHeights(msgEl: HTMLElement): void {
@@ -12105,7 +12230,11 @@ function captureVisibleMsgRowHeights(msgEl: HTMLElement): void {
     const id = rows[i].dataset.msgId;
     if (id && rect.height > 0) {
       msgRowHeightCache.delete(id);
-      msgRowHeightCache.set(id, { h: rect.height, w: window.innerWidth });
+      msgRowHeightCache.set(id, {
+        h: visualToLayoutPx(rect.height),
+        w: window.innerWidth,
+        z: uiZoomFactor(),
+      });
     }
   }
   while (msgRowHeightCache.size > MSG_ROW_HEIGHT_CACHE_MAX) {
@@ -12148,7 +12277,10 @@ function saveChatMessageScrollPositions(): void {
       }
       if (found) {
         anchorMsgId = found.dataset.msgId ?? null;
-        anchorOffset = foundTop - cTop;
+        // v0.5.77 tahap 1: store the offset in layout px (rect tops
+        // are visual), so restore subtracts like from like even if
+        // the zoom changed between save and restore.
+        anchorOffset = visualToLayoutPx(foundTop - cTop);
       }
     }
     chatScrollStates[key] = {
@@ -12190,11 +12322,19 @@ function restoreChatMessageScrollPositions(): void {
           `.group-msg[data-msg-id="${CSS.escape(saved.anchorMsgId)}"]`
         );
         if (row) {
+          // v0.5.77 tahap 1: visual rect delta -> layout, minus the
+          // layout anchorOffset; scrollTop is layout. The raw visual
+          // delta under-corrected by (1-zoom) — the post-sheet
+          // teleport in the v0.5.76 video.
           const delta =
-            row.getBoundingClientRect().top -
-            msgEl.getBoundingClientRect().top -
-            (saved.anchorOffset ?? 0);
-          if (Math.abs(delta) > 0.5) msgEl.scrollTop += delta;
+            visualToLayoutPx(
+              row.getBoundingClientRect().top -
+                msgEl.getBoundingClientRect().top
+            ) - (saved.anchorOffset ?? 0);
+          if (Math.abs(delta) > 0.5) {
+            msgEl.scrollTop += delta;
+            logAnchorZoomDelta("restore", delta);
+          }
         }
       }
     }
@@ -13454,12 +13594,21 @@ function positionSelectToolbar(): void {
     return;
   }
   const vv = window.visualViewport;
+  // v0.5.77 tahap 1: the range rect is visual px; bar offset sizes and
+  // visualViewport/inner* are layout px. Convert only the rect —
+  // the placed top/left are inline layout px.
+  const zoom = uiZoomFactor();
   const view = vv
     ? { left: vv.offsetLeft, top: vv.offsetTop, right: vv.offsetLeft + vv.width, bottom: vv.offsetTop + vv.height }
     : { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
   const size = { width: bar.offsetWidth || 240, height: bar.offsetHeight || 48 };
   const placed = computeSelectToolbarPlacement(
-    { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom },
+    {
+      left: visualToLayoutPx(rect.left, zoom),
+      top: visualToLayoutPx(rect.top, zoom),
+      right: visualToLayoutPx(rect.right, zoom),
+      bottom: visualToLayoutPx(rect.bottom, zoom),
+    },
     size,
     view
   );
@@ -23598,8 +23747,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     let ptrLastTransform = "";
     let ptrLastReady: boolean | null = null;
     const ptrApplyDist = (dy: number) => {
+      // v0.5.77 tahap 1: ptrDist/ready stay visual (finger travel);
+      // the transform is layout: rest offset -44 layout px plus the
+      // visual pull converted, so the indicator tracks the finger
+      // 1:1 at any zoom instead of lagging/leading it.
       ptrDist = Math.min(Math.max(dy, 0) * 0.6, 72);
-      const transform = `translateY(${Math.round(ptrDist - 44)}px)`;
+      const transform = `translateY(${Math.round(visualToLayoutPx(ptrDist) - 44)}px)`;
       if (transform !== ptrLastTransform) {
         ptrLastTransform = transform;
         ptrIndicatorEl.style.transform = transform;
@@ -24641,7 +24794,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       return hintEl;
     };
     const setSlide = (px: number) => {
-      col.style.transform = px ? `translateX(${px}px)` : "";
+      // v0.5.77 tahap 1: px is the visual slide (damped finger dx,
+      // thresholds stay visual); translateX is layout px.
+      col.style.transform = px ? `translateX(${visualToLayoutPx(px)}px)` : "";
       if (hintEl) hintEl.style.opacity = px > 4 ? String(Math.min(1, px / 56)) : "0";
     };
     const resetSlide = (animate: boolean) => {
@@ -24959,12 +25114,11 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         liveHeldRow(msgId) ?? (bubble.closest(".group-msg") as HTMLElement | null);
       if (liveRow && liveRow.isConnected) {
         const heldRect = liveRow.getBoundingClientRect();
-        const candidate: HeldSpotlightRect = {
-          left: heldRect.left,
-          top: heldRect.top,
-          width: heldRect.width,
-          height: heldRect.height,
-        };
+        // v0.5.77 tahap 1: visual rect -> layout once. candidate.height
+        // below is the open-path contentHeight, so it is layout too;
+        // the refresh path's scrollHeight was already layout and is
+        // NOT converted (scroll sizes untouched).
+        const candidate: HeldSpotlightRect = rectToLayout(heldRect);
         heldSpotlightCapture = captureSpotlightGeometry(liveRow);
         heldSpotlightHtml = spotlightHtmlForRow(liveRow, heldSpotlightCapture);
         // Stack v0.5.42 (L1b-clone): prove the clone fix in the phone
@@ -24991,7 +25145,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             )
           : null;
         logDiag(
-          `[muse-longpress] open capture rect=${Math.round(candidate.left)},${Math.round(candidate.top)},${Math.round(candidate.width)}x${Math.round(candidate.height)} outcome=${valid ? "valid" : heldSpotlightRect ? "clamped" : "null"} bubble=${Math.round(heldSpotlightCapture.bubbleWidth ?? 0)} col=${Math.round(heldSpotlightCapture.colWidth ?? 0)} avatar=${Math.round(heldSpotlightCapture.avatarWidth)} gap=${Math.round(heldSpotlightCapture.gap)} intrinsic=${Math.round(heldSpotlightCapture.intrinsicWidth)} finalWidth=${Math.round(heldSpotlightRect?.width ?? 0)}`
+          `[muse-longpress] open capture zoom=${uiZoomFactor().toFixed(2)} rawRect=${Math.round(heldRect.left)},${Math.round(heldRect.top)},${Math.round(heldRect.width)}x${Math.round(heldRect.height)} layoutRect=${Math.round(candidate.left)},${Math.round(candidate.top)},${Math.round(candidate.width)}x${Math.round(candidate.height)} outcome=${valid ? "valid" : heldSpotlightRect ? "clamped" : "null"} bubble=${Math.round(heldSpotlightCapture.bubbleWidth ?? 0)} col=${Math.round(heldSpotlightCapture.colWidth ?? 0)} avatar=${Math.round(heldSpotlightCapture.avatarWidth)} gap=${Math.round(heldSpotlightCapture.gap)} intrinsic=${Math.round(heldSpotlightCapture.intrinsicWidth)} finalWidth=${Math.round(heldSpotlightRect?.width ?? 0)}`
         );
         // Stack v0.5.41 (L1b): compute the FINAL layout BEFORE the first
         // render — grow + center + menu placement in one call — so the
@@ -25071,7 +25225,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         // rect is gone when the sheet opens, the menu goes here.
         const touch = e.touches[0];
         if (touch) {
-          heldMenuFallbackPoint = { x: touch.clientX, y: touch.clientY };
+          heldMenuFallbackPoint = pointToLayout({ x: touch.clientX, y: touch.clientY });
           lpStartX = touch.clientX;
           lpStartY = touch.clientY;
         }
@@ -25131,7 +25285,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       // Stack v0.5.41 (S1): no sheet on the bubble being text-selected.
       if (textSelectMode?.msgId === msgId) return;
       // Stack v0.5.39 (B2): press point for the menu fallback (desktop).
-      heldMenuFallbackPoint = { x: e.clientX, y: e.clientY };
+      heldMenuFallbackPoint = pointToLayout({ x: e.clientX, y: e.clientY });
       // Tahap 1: contextmenu is a long-press too — mark it fired so
       // the release cannot arm swipe-reply (openSheet also cancels).
       lpFired = true;
@@ -25174,7 +25328,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       return hintEl;
     };
     const setSlide = (px: number) => {
-      if (col) col.style.transform = px ? `translateX(${px}px)` : "";
+      // v0.5.77 tahap 1: visual slide -> layout transform (group twin).
+      if (col) col.style.transform = px ? `translateX(${visualToLayoutPx(px)}px)` : "";
       if (hintEl) hintEl.style.opacity = px > 4 ? String(Math.min(1, px / 56)) : "0";
     };
     const resetSlide = (animate: boolean) => {
@@ -25218,12 +25373,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const liveRow = liveHeldRow(msgId) ?? row;
       if (liveRow && liveRow.isConnected) {
         const heldRect = liveRow.getBoundingClientRect();
-        const candidate: HeldSpotlightRect = {
-          left: heldRect.left,
-          top: heldRect.top,
-          width: heldRect.width,
-          height: heldRect.height,
-        };
+        // v0.5.77 tahap 1: visual rect -> layout once (open-path
+        // contentHeight candidate.height included; refresh
+        // scrollHeight stays unconverted).
+        const candidate: HeldSpotlightRect = rectToLayout(heldRect);
         directSpotlightCapture = captureSpotlightGeometry(liveRow);
         directSpotlightHtml = spotlightHtmlForRow(liveRow, directSpotlightCapture);
         const directClamped = isValidSpotlightRect(candidate)
@@ -25237,7 +25390,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             )
           : null;
         logDiag(
-          `[direct-sheet] open capture rect=${Math.round(candidate.left)},${Math.round(candidate.top)},${Math.round(candidate.width)}x${Math.round(candidate.height)} bubble=${Math.round(directSpotlightCapture.bubbleWidth ?? 0)} col=${Math.round(directSpotlightCapture.colWidth ?? 0)} avatar=${Math.round(directSpotlightCapture.avatarWidth)} gap=${Math.round(directSpotlightCapture.gap)} intrinsic=${Math.round(directSpotlightCapture.intrinsicWidth)} finalWidth=${Math.round(directSpotlightRect?.width ?? 0)}`
+          `[direct-sheet] open capture zoom=${uiZoomFactor().toFixed(2)} rawRect=${Math.round(heldRect.left)},${Math.round(heldRect.top)},${Math.round(heldRect.width)}x${Math.round(heldRect.height)} layoutRect=${Math.round(candidate.left)},${Math.round(candidate.top)},${Math.round(candidate.width)}x${Math.round(candidate.height)} bubble=${Math.round(directSpotlightCapture.bubbleWidth ?? 0)} col=${Math.round(directSpotlightCapture.colWidth ?? 0)} avatar=${Math.round(directSpotlightCapture.avatarWidth)} gap=${Math.round(directSpotlightCapture.gap)} intrinsic=${Math.round(directSpotlightCapture.intrinsicWidth)} finalWidth=${Math.round(directSpotlightRect?.width ?? 0)}`
         );
         if (directSpotlightRect) {
           const openLayout = computeDirectSheetLayout(
@@ -25286,7 +25439,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       (e) => {
         const touch = e.touches[0];
         if (!touch) return;
-        directMenuFallbackPoint = { x: touch.clientX, y: touch.clientY };
+        directMenuFallbackPoint = pointToLayout({ x: touch.clientX, y: touch.clientY });
         startX = touch.clientX;
         startY = touch.clientY;
         startT = Date.now();
@@ -25400,7 +25553,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       e.preventDefault();
       if (lpFired) return;
       if (directTextSelectMode?.msgId === msgId) return;
-      directMenuFallbackPoint = { x: e.clientX, y: e.clientY };
+      directMenuFallbackPoint = pointToLayout({ x: e.clientX, y: e.clientY });
       // Tahap 1: contextmenu counts as long-press-fired, so the
       // release cannot arm swipe-reply behind the sheet.
       lpFired = true;
@@ -26597,7 +26750,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (!msDragging) return;
         const t0 = e.changedTouches[0];
         msDy = Math.max(0, t0.clientY - msStartY);
-        if (msDy > 0) modeSheet.style.transform = `translateY(${msDy}px)`;
+        // v0.5.77 tahap 1: msDy/threshold stay visual; transform layout.
+        if (msDy > 0)
+          modeSheet.style.transform = `translateY(${visualToLayoutPx(msDy)}px)`;
       },
       { passive: true }
     );
