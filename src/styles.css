@@ -16077,10 +16077,16 @@ button.direct-msg-quote {
    direct) are in the same :is() scope — they render as siblings
    OUTSIDE the stage, so without this the clone fell back to app
    theme tokens over the chat background (member white -> dark
-   green, user dark green -> light green on the phone). The menu
-   sibling and the chat-row clone deliberately stay OUT: menu color
-   is its own decision, chat rows live on the list surface. */
-:root[data-chat-bg-tone="light"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight),
+   green, user dark green -> light green on the phone).
+   v0.5.77 tahap akhir (konflik 7) menu decision: the long-press
+   MENU sibling (.group-action-menu/.direct-action-menu) joins the
+   same scope — it floats over the chat background next to the
+   clone, so its surface/text follow the stage tone, not the app
+   theme. The chat-row clone + menu deliberately stay OUT: chat
+   rows live on the list surface, whose theme colors are correct
+   there. Search marks inside the clone were already in scope
+   (spotlight selectors below); verified, not re-added. */
+:root[data-chat-bg-tone="light"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu),
 .chat-bg-preview[data-tone="light"] {
   --chat-tone-text: #1d2b1f;
   --chat-tone-sub: #3f5242;
@@ -16095,11 +16101,17 @@ button.direct-msg-quote {
   --chat-tone-bubble-user: #47604b;
   --chat-tone-bubble-user-text: #ffffff;
   --chat-tone-danger: #b91c1c;
+  --chat-tone-danger-soft: rgba(185, 28, 28, 0.08);
+  --chat-tone-warn-bg: rgba(180, 83, 9, 0.1);
+  --chat-tone-warn-border: rgba(180, 83, 9, 0.42);
+  --chat-tone-warn-text: #92400e;
+  --chat-tone-online: #047857;
   --chat-tone-accent-soft: rgba(53, 80, 60, 0.16);
   --chat-tone-bubble-user-time: rgba(255, 255, 255, 0.82);
   --chat-tone-shadow: 0 2px 14px rgba(29, 43, 31, 0.14);
+  --chat-tone-shadow-lg: 0 10px 30px rgba(29, 43, 31, 0.18);
 }
-:root[data-chat-bg-tone="dark"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight),
+:root[data-chat-bg-tone="dark"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu),
 .chat-bg-preview[data-tone="dark"] {
   --chat-tone-text: #eef4ec;
   --chat-tone-sub: #d3e0d2;
@@ -16114,19 +16126,38 @@ button.direct-msg-quote {
   --chat-tone-bubble-user: #9dbfa2;
   --chat-tone-bubble-user-text: #12200f;
   --chat-tone-danger: #fca5a5;
+  --chat-tone-danger-soft: rgba(239, 68, 68, 0.16);
+  --chat-tone-warn-bg: rgba(245, 158, 11, 0.16);
+  --chat-tone-warn-border: rgba(251, 191, 36, 0.38);
+  --chat-tone-warn-text: #fcd34d;
+  --chat-tone-online: #34d399;
   --chat-tone-accent-soft: rgba(183, 211, 186, 0.2);
   --chat-tone-bubble-user-time: rgba(18, 32, 15, 0.75);
   --chat-tone-shadow: 0 2px 14px rgba(0, 0, 0, 0.4);
+  --chat-tone-shadow-lg: 0 10px 30px rgba(0, 0, 0, 0.5);
 }
 /* Map the tone tokens onto every token family the stage reads
    (generic, mobile --wx-mob-*, desktop --wx-*), so components keep
    their existing var() references and simply follow the tone. */
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) {
   --text-main: var(--chat-tone-text);
   --text-sub: var(--chat-tone-sub);
   --text-muted: var(--chat-tone-muted);
   --primary: var(--chat-tone-accent);
+  --primary-hover: var(--chat-tone-accent);
   --primary-soft: var(--chat-tone-accent-soft);
+  /* Konflik 7: token families the map used to miss — danger/warn
+     kept app-theme values (dark theme = pale text) on an opposing
+     preset; online/shadow-lg/bg-soft likewise. */
+  --danger: var(--chat-tone-danger);
+  --danger-hover: var(--chat-tone-danger);
+  --danger-soft: var(--chat-tone-danger-soft);
+  --warn-bg: var(--chat-tone-warn-bg);
+  --warn-border: var(--chat-tone-warn-border);
+  --warn-text: var(--chat-tone-warn-text);
+  --online: var(--chat-tone-online);
+  --bg-soft: var(--chat-tone-surface-2);
+  --card-active-border: var(--chat-tone-divider);
   --border: var(--chat-tone-divider);
   --border-strong: var(--chat-tone-divider);
   --list-bg: var(--chat-tone-surface);
@@ -16151,6 +16182,10 @@ button.direct-msg-quote {
   --wx-mob-bubble-ai: var(--chat-tone-bubble-ai);
   --wx-mob-composer-bg: transparent;
   --wx-mob-shadow: var(--chat-tone-shadow);
+  --wx-mob-shadow-lg: var(--chat-tone-shadow-lg);
+  --wx-mob-bg: transparent;
+  --wx-mob-bar: transparent;
+  --wx-list-active: var(--chat-tone-surface-2);
   --wx-text: var(--chat-tone-text);
   --wx-text-sub: var(--chat-tone-sub);
   --wx-text-muted: var(--chat-tone-muted);
@@ -16167,72 +16202,72 @@ button.direct-msg-quote {
   color: var(--chat-tone-text);
 }
 /* Surfaces that hardcode a theme color instead of a token. */
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) :is(.group-chat-header, .cue-direct-header, .group-composer, .cue-direct-composer) {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) :is(.group-chat-header, .cue-direct-header, .group-composer, .cue-direct-composer) {
   border-color: var(--chat-tone-divider);
 }
 :root[data-chat-bg-tone] .wx-desktop :is(.group-chat-header, .cue-direct-header, .group-composer, .cue-direct-composer) {
   background: transparent;
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) .btn:not(.primary):not(.danger):not(.danger-outline) {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .btn:not(.primary):not(.danger):not(.danger-outline) {
   background: var(--chat-tone-surface);
   color: var(--chat-tone-text);
   border-color: var(--chat-tone-divider);
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) :is(.btn.primary, .group-send-btn) {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) :is(.btn.primary, .group-send-btn) {
   background: var(--chat-tone-bubble-user);
   border-color: transparent;
   color: var(--chat-tone-bubble-user-text);
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) :is(.ghost-icon-btn, .wx-hdr-btn, .mobile-chat-back-btn, .direct-attach-btn) {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) :is(.ghost-icon-btn, .wx-hdr-btn, .mobile-chat-back-btn, .direct-attach-btn) {
   background: var(--chat-tone-accent-soft);
   color: var(--chat-tone-accent);
   border-color: transparent;
 }
 /* Bubbles keep a visible edge against every preset: firm border +
    shadow on light tone, lighter surface + pale border on dark. */
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) .group-bubble.assistant {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .group-bubble.assistant {
   background: var(--chat-tone-bubble-ai);
   color: var(--chat-tone-text);
   border: 1px solid var(--chat-tone-bubble-ai-border);
   box-shadow: var(--chat-tone-shadow);
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) .group-bubble.user {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .group-bubble.user {
   background: var(--chat-tone-bubble-user);
   color: var(--chat-tone-bubble-user-text);
   border: 1px solid transparent;
   box-shadow: var(--chat-tone-shadow);
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) .group-bubble.user .group-msg-time {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .group-bubble.user .group-msg-time {
   color: var(--chat-tone-bubble-user-time);
 }
 /* Name / title / subtitle / divider / chips sit directly on the
    background or the pill — tone sub, never theme muted. */
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) :is(.group-msg-name, .group-chat-title, .cue-direct-name, .wx-mob-group-title) {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) :is(.group-msg-name, .group-chat-title, .cue-direct-name, .wx-mob-group-title) {
   color: var(--chat-tone-text);
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) :is(.cue-direct-sub, .wx-group-count-txt, .group-chip-provider, .group-composer-hint, .stack-search-count) {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) :is(.cue-direct-sub, .wx-group-count-txt, .group-chip-provider, .group-composer-hint, .stack-search-count) {
   color: var(--chat-tone-sub);
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) :is(.group-provider-tag, .chat-time-divider span, .group-target-chip, .group-member-chip, .group-reply-preview, .direct-attach-chip) {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) :is(.group-provider-tag, .chat-time-divider span, .group-target-chip, .group-member-chip, .group-reply-preview, .direct-attach-chip) {
   background: var(--chat-tone-chip);
   color: var(--chat-tone-sub);
   border: 1px solid var(--chat-tone-divider);
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) :is(.group-target-chip.active, .group-member-chip:hover) {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) :is(.group-target-chip.active, .group-member-chip:hover) {
   background: var(--chat-tone-accent-soft);
   color: var(--chat-tone-accent);
   border-color: var(--chat-tone-accent);
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) .chat-msg-actions .mini-link-btn {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .chat-msg-actions .mini-link-btn {
   color: var(--chat-tone-sub);
 }
 /* Composer text + placeholder on a tone surface. */
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) :is(.group-chat-input) {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) :is(.group-chat-input) {
   background: var(--chat-tone-surface);
   color: var(--chat-tone-text);
   border-color: var(--chat-tone-divider);
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) :is(.group-chat-input)::placeholder {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) :is(.group-chat-input)::placeholder {
   color: var(--chat-tone-muted);
   opacity: 1;
 }
@@ -16245,44 +16280,126 @@ button.direct-msg-quote {
 :root[data-chat-bg-tone] .wx-mobile .group-input-row .group-chat-input {
   background: transparent;
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) :is(.stack-search-bar-under, .group-mention-menu) {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) :is(.stack-search-bar-under, .group-mention-menu) {
   background: var(--chat-tone-surface);
   color: var(--chat-tone-text);
   border-color: var(--chat-tone-divider);
 }
 /* Stack v0.5.75 tahap 4: the shared search pill + chevron on a
    chat-background tone (replaces the old per-surface overrides). */
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) .stack-search--chat {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .stack-search--chat {
   background: var(--chat-tone-surface);
   color: var(--chat-tone-text);
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) .stack-search--chat .stack-search-input::placeholder {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .stack-search--chat .stack-search-input::placeholder {
   color: var(--chat-tone-muted);
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) .stack-search-close {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .stack-search-close {
   background: var(--chat-tone-accent-soft);
   color: var(--chat-tone-accent);
 }
 /* Banners + Ngobrol bar: solid tone chip, readable on any preset. */
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) :is(.group-ready-banner, .ngobrol-progress-bar) {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) :is(.group-ready-banner, .ngobrol-progress-bar) {
   background: var(--chat-tone-chip);
   color: var(--chat-tone-text);
   border: 1px solid var(--chat-tone-divider);
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) .ngobrol-stop-btn {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .ngobrol-stop-btn {
   background: var(--chat-tone-surface);
   color: var(--chat-tone-accent);
   border-color: var(--chat-tone-divider);
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) .wx-limit-banner {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .wx-limit-banner {
   background: var(--chat-tone-chip);
   color: var(--chat-tone-danger);
   border-bottom-color: var(--chat-tone-divider);
 }
-:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) .group-empty-chat {
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .group-empty-chat {
   background: var(--chat-tone-surface);
   border-color: var(--chat-tone-divider);
   color: var(--chat-tone-text);
+}
+
+/* Konflik 7: hardcoded dark-theme overrides (pale #fca5a5/#fcd34d
+   text, styles ~5263-5290) used to win over the tone tokens —
+   dark theme + light preset painted pale error/auth/approval text
+   on a white bubble (the user's exact case), and light theme +
+   dark preset kept dark-red/amber text on a dark bubble. These
+   tone-scoped rules (0,5,0) beat the dark overrides (0,3,0) in
+   both directions; values are the tone warn/danger tokens. */
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) :is(.group-error-box) {
+  background: var(--chat-tone-danger-soft);
+  border-color: var(--chat-tone-danger);
+  color: var(--chat-tone-danger);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) :is(.group-auth-card, .direct-approval-card) {
+  background: var(--chat-tone-warn-bg);
+  border-color: var(--chat-tone-warn-border);
+  color: var(--chat-tone-warn-text);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) :is(.group-status-pill.warn, .group-member-chip.warn) {
+  background: var(--chat-tone-warn-bg);
+  border-color: var(--chat-tone-warn-border);
+  color: var(--chat-tone-warn-text);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .group-status-pill.err {
+  background: var(--chat-tone-danger-soft);
+  color: var(--chat-tone-danger);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .group-status-pill.queued {
+  background: var(--chat-tone-accent-soft);
+  color: var(--chat-tone-sub);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .group-bubble.assistant.needs-auth {
+  border-color: var(--chat-tone-warn-border);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .group-bubble.assistant.has-error {
+  border-color: var(--chat-tone-danger);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .btn.danger {
+  background: var(--chat-tone-danger);
+  border-color: var(--chat-tone-danger);
+  color: var(--chat-tone-surface);
+}
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .btn.danger-outline {
+  border-color: var(--chat-tone-danger);
+}
+/* Konflik 7: badges whose background is the tone accent
+   (--wx-mob-accent remaps to bubble-user) kept hardcoded white
+   text — on dark tone that is white on #9dbfa2. The paired text
+   token is bubble-user-text in both tones. Jump pill included:
+   it lives inside the stage, so it follows the tone too. */
+:root[data-chat-bg-tone] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) :is(.chat-search-hit-badge, .chat-jump-bottom-count) {
+  background: var(--chat-tone-bubble-user);
+  color: var(--chat-tone-bubble-user-text);
+}
+/* Konflik 7: hardcoded white inside the USER bubble assumes the
+   dark-green bubble. Dark tone's user bubble is light (#9dbfa2,
+   dark text), so link/file-card/mention/pill white was ~1.9:1.
+   Light tone keeps white (dark-green bubble) untouched. */
+:root[data-chat-bg-tone="dark"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .group-bubble.user .md-link {
+  color: var(--chat-tone-bubble-user-text);
+}
+:root[data-chat-bg-tone="dark"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .group-bubble.user :is(.direct-file-card, .direct-user-file-pill) {
+  background: rgba(18, 32, 15, 0.14);
+  border-color: rgba(18, 32, 15, 0.3);
+  color: var(--chat-tone-bubble-user-text);
+}
+:root[data-chat-bg-tone="dark"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .group-bubble.user .direct-file-card :is(.group-media-file-icon) {
+  color: var(--chat-tone-bubble-user-text);
+}
+:root[data-chat-bg-tone="dark"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .group-bubble.user .direct-file-card .group-media-file-meta {
+  color: rgba(18, 32, 15, 0.72);
+}
+:root[data-chat-bg-tone="dark"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .group-msg.user .group-mention-tag {
+  background: rgba(18, 32, 15, 0.18);
+  color: var(--chat-tone-bubble-user-text);
+}
+:root[data-chat-bg-tone="dark"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .group-bubble.user .md-inline-code {
+  background: rgba(18, 32, 15, 0.12);
+}
+:root[data-chat-bg-tone="dark"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) :is(.direct-user-copy) {
+  color: rgba(18, 32, 15, 0.8);
 }
 
 /* Mini preview in the background panel (same tone tokens). */
@@ -16382,11 +16499,11 @@ button.direct-msg-quote {
   background: #47604b;
   color: #eef4ec;
 }
-:root[data-chat-bg-tone="light"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) .search-mark {
+:root[data-chat-bg-tone="light"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .search-mark {
   background: #b9d6ae;
   color: #1d2b1f;
 }
-:root[data-chat-bg-tone="dark"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) .search-mark {
+:root[data-chat-bg-tone="dark"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .search-mark {
   background: #47604b;
   color: #eef4ec;
 }
@@ -16538,11 +16655,11 @@ button.direct-msg-quote {
   color: #14250f;
   box-shadow: 0 0 0 1.5px #8fae94;
 }
-:root[data-chat-bg-tone="light"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) .search-mark.is-active {
+:root[data-chat-bg-tone="light"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .search-mark.is-active {
   background: #8fbf7f;
   color: #14250f;
 }
-:root[data-chat-bg-tone="dark"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight) .search-mark.is-active {
+:root[data-chat-bg-tone="dark"] :is(.group-chat-stage:not(.wx-mob-settings-full), .cue-direct-stage, .cue-direct-modal, .group-action-sheet-spotlight, .direct-action-sheet-spotlight, .group-action-menu, .direct-action-menu) .search-mark.is-active {
   background: #a8d69a;
   color: #14250f;
 }
