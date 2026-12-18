@@ -15980,6 +15980,9 @@ button.direct-msg-quote {
 }
 
 /* Stack v0.5.73 (kategori akun): category chips/headers, endpoint row. */
+.custom-site-presets {
+  margin-bottom: 10px;
+}
 .custom-site-cat-label {
   font-size: 12.5px;
   color: var(--text-sub);

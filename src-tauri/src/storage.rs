@@ -1778,22 +1778,106 @@ fn default_agent_category() -> String {
   "agent".to_string()
 }
 
-/// Stack v0.5.73: validate a per-account endpoint URL. HTTPS only,
-/// host must be the site entry host or one of the site's declared
-/// allowed hosts (the "*" wildcard custom sites carry for navigation
-/// never qualifies), no userinfo, bounded length. The query/fragment
-/// are kept verbatim — that is where a temp-mail email+key lives.
-/// Error strings never echo the URL itself.
-pub fn validate_account_endpoint(
-  raw: &str,
-  entry_url: &str,
-  allowed_hosts: &[String],
-) -> Result<String, String> {
+/// Stack v0.5.79: normalize a human-typed site address. Accepts
+/// `discord.com`, `Discord.com`, `www.discord.com`,
+/// `discord.com/login`, and upgrades `http://` to `https://`.
+/// Rejects whitespace inside the input, non-http(s) schemes,
+/// userinfo, and hosts without a dot (localhost / IPs excepted).
+pub fn normalize_site_url(raw: &str) -> Result<String, String> {
   let clean = raw.trim();
-  if clean.is_empty() || clean.len() > 4096 {
+  if clean.is_empty() || clean.len() > 2048 || clean.chars().any(char::is_whitespace) {
+    return Err(crate::ui_strings::tr("请输入站点地址（例如 discord.com 或 https://discord.com/login）"));
+  }
+  let lower = clean.to_ascii_lowercase();
+  let candidate = if let Some(rest) = lower.strip_prefix("http://") {
+    format!("https://{}", &clean[clean.len() - rest.len()..])
+  } else if lower.starts_with("https://") {
+    clean.to_string()
+  } else if let Some(rest) = clean.strip_prefix("//") {
+    format!("https://{rest}")
+  } else if clean.contains("://") {
+    return Err(crate::ui_strings::tr("请输入站点地址（例如 discord.com 或 https://discord.com/login）"));
+  } else {
+    format!("https://{clean}")
+  };
+  let parsed = url::Url::parse(&candidate)
+    .map_err(|_| crate::ui_strings::tr("请输入站点地址（例如 discord.com 或 https://discord.com/login）"))?;
+  let host = parsed.host_str().map(|h| h.trim().to_ascii_lowercase()).unwrap_or_default();
+  if parsed.scheme() != "https"
+    || !parsed.username().is_empty()
+    || parsed.password().is_some()
+    || !valid_site_host(&host)
+  {
+    return Err(crate::ui_strings::tr("请输入站点地址（例如 discord.com 或 https://discord.com/login）"));
+  }
+  Ok(parsed.to_string())
+}
+
+fn valid_site_host(host: &str) -> bool {
+  if host.is_empty() || host.starts_with('.') || host.ends_with('.') || host.contains("..") {
+    return false;
+  }
+  host == "localhost"
+    || host.contains('.')
+    || host.parse::<std::net::IpAddr>().is_ok()
+}
+
+/// Stack v0.5.79: normalize one extra allowed-host entry. Accepts a
+/// bare host or a full URL; scheme/path/port are dropped.
+pub fn normalize_allowed_host(raw: &str) -> Option<String> {
+  let clean = raw.trim();
+  if clean.is_empty() || clean.chars().any(char::is_whitespace) || clean.contains('@') {
+    return None;
+  }
+  let lower = clean.to_ascii_lowercase();
+  let without_scheme = if let Some(rest) = lower.strip_prefix("https://") {
+    &clean[clean.len() - rest.len()..]
+  } else if let Some(rest) = lower.strip_prefix("http://") {
+    &clean[clean.len() - rest.len()..]
+  } else if clean.contains("://") {
+    return None;
+  } else {
+    clean.trim_start_matches("//")
+  };
+  let host = without_scheme
+    .split(['/', '?', '#'])
+    .next()
+    .unwrap_or("")
+    .trim()
+    .trim_start_matches('.')
+    .split(':')
+    .next()
+    .unwrap_or("")
+    .to_ascii_lowercase();
+  if valid_site_host(&host) { Some(host) } else { None }
+}
+
+/// Stack v0.5.73, relaxed v0.5.79: validate a per-account endpoint
+/// (private link). The host may differ from the site — an OTP /
+/// temp-mail link lives on another host by design, and that is the
+/// main case this feature exists for. Still HTTPS only (a missing
+/// scheme is filled in), no userinfo, bounded length, host with a
+/// dot. Query/fragment are kept verbatim — that is where a
+/// temp-mail email+key lives. Errors never echo the URL itself.
+pub fn validate_account_endpoint(raw: &str) -> Result<String, String> {
+  let clean = raw.trim();
+  if clean.is_empty() || clean.len() > 4096 || clean.chars().any(char::is_whitespace) {
     return Err(crate::ui_strings::tr("账号入口地址无效"));
   }
-  let parsed = url::Url::parse(clean)
+  let lower = clean.to_ascii_lowercase();
+  if lower.starts_with("http://") {
+    return Err(crate::ui_strings::tr("账号入口地址必须使用 HTTPS"));
+  }
+  let candidate = if lower.starts_with("https://") {
+    clean.to_string()
+  } else if let Some(rest) = clean.strip_prefix("//") {
+    format!("https://{rest}")
+  } else if clean.contains("://") {
+    return Err(crate::ui_strings::tr("账号入口地址必须使用 HTTPS"));
+  } else {
+    format!("https://{clean}")
+  };
+  let parsed = url::Url::parse(&candidate)
     .map_err(|_| crate::ui_strings::tr("账号入口地址无效"))?;
   if parsed.scheme() != "https"
     || !parsed.username().is_empty()
@@ -1804,23 +1888,9 @@ pub fn validate_account_endpoint(
   let host = parsed
     .host_str()
     .map(|h| h.trim().to_ascii_lowercase())
-    .filter(|h| !h.is_empty())
-    .ok_or_else(|| crate::ui_strings::tr("账号入口地址无效"))?;
-  let entry_host = url::Url::parse(entry_url.trim())
-    .ok()
-    .and_then(|u| u.host_str().map(|h| h.trim().to_ascii_lowercase()))
     .unwrap_or_default();
-  let host_ok = host == entry_host
-    || allowed_hosts.iter().any(|allowed| {
-      let clean_allowed = allowed.trim().trim_start_matches('.').to_ascii_lowercase();
-      !clean_allowed.is_empty()
-        && clean_allowed != "*"
-        && crate::providers::host_matches(&host, &clean_allowed)
-    });
-  if !host_ok {
-    return Err(crate::ui_strings::tr(
-      "账号入口地址的主机必须与站点主机或已声明的允许主机一致",
-    ));
+  if !valid_site_host(&host) {
+    return Err(crate::ui_strings::tr("账号入口地址无效"));
   }
   Ok(parsed.to_string())
 }
@@ -2299,8 +2369,9 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
       // Stack v0.5.73: endpoint MUST be read here (manual loader) or
-      // it vanishes on every restart. It is re-validated against the
-      // site record loaded above; an invalid one is dropped (dirty)
+      // it vanishes on every restart. It is re-validated (HTTPS, no
+      // userinfo; host may differ from the site since v0.5.79); an
+      // invalid one is dropped (dirty)
       // and NEVER logged — the value may carry a secret key. A valid
       // endpoint is kept even if the site is currently agent/social
       // (dormant, never opened) so recategorizing back and forth
@@ -2312,10 +2383,10 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|raw| {
-          let site = custom_providers
+          custom_providers
             .iter()
             .find(|cp| cp.id == provider_id.as_str())?;
-          match validate_account_endpoint(raw, &site.entry_url, &site.allowed_hosts) {
+          match validate_account_endpoint(raw) {
             Ok(valid) => Some(valid),
             Err(_) => {
               dirty = true;
@@ -4092,7 +4163,7 @@ mod tests {
         {
           "providerId": "custom-mail1234",
           "uuid": "00000000-0000-4000-8000-000000000023",
-          "alias": "evil-host",
+          "alias": "other-host",
           "endpointUrl": "https://evil.example.net/inbox?key=SECRET-C"
         },
         {
@@ -4111,31 +4182,68 @@ mod tests {
     assert_eq!(store.accounts.len(), 4);
     assert!(store.accounts[0].endpoint_url.as_deref().unwrap().contains("SECRET-A"));
     assert!(store.accounts[1].endpoint_url.as_deref().unwrap().contains("SECRET-B"));
-    assert_eq!(store.accounts[2].endpoint_url, None, "host mismatch dropped");
+    assert!(store.accounts[2].endpoint_url.as_deref().unwrap().contains("SECRET-C"), "other-host endpoint kept since v0.5.79");
     assert_eq!(store.accounts[3].endpoint_url, None, "non-HTTPS dropped");
   }
 
   #[test]
   fn endpoint_validation_and_redaction() {
     use super::{redact_endpoint_url, validate_account_endpoint};
-    let entry = "https://mail.example.com/";
-    let allowed = vec!["inbox.example.com".to_string(), "*".to_string()];
-    assert!(validate_account_endpoint("https://mail.example.com/i?key=K", entry, &allowed).is_ok());
-    assert!(validate_account_endpoint("https://sub.inbox.example.com/i?key=K", entry, &allowed).is_ok());
-    // The "*" navigation wildcard never qualifies an endpoint host.
-    assert!(validate_account_endpoint("https://elsewhere.example.org/i?key=K", entry, &allowed).is_err());
-    assert!(validate_account_endpoint("http://mail.example.com/i?key=K", entry, &allowed).is_err());
-    assert!(validate_account_endpoint("https://user:pass@mail.example.com/i", entry, &allowed).is_err());
-    assert!(validate_account_endpoint("", entry, &allowed).is_err());
+    assert!(validate_account_endpoint("https://mail.example.com/i?key=K").is_ok());
+    // v0.5.79: a private link may live on another host (OTP link).
+    assert!(validate_account_endpoint("https://otp.example.org/read?email=a%40x.test&key=K").is_ok());
+    // Missing scheme is filled in.
+    assert_eq!(
+      validate_account_endpoint("otp.example.org/read?key=K").unwrap(),
+      "https://otp.example.org/read?key=K"
+    );
+    assert!(validate_account_endpoint("http://mail.example.com/i?key=K").is_err());
+    assert!(validate_account_endpoint("https://user:pass@mail.example.com/i").is_err());
+    assert!(validate_account_endpoint("").is_err());
+    assert!(validate_account_endpoint("https://nodot/i").is_err());
+    assert!(validate_account_endpoint("https://mail.example.com/a b").is_err());
     // Redaction keeps scheme+host only — never path/query/key.
     let redacted = redact_endpoint_url("https://mail.example.com/inbox?email=a%40x.test&key=SECRET-A");
     assert_eq!(redacted, "https://mail.example.com/…");
     assert!(!redacted.contains("SECRET"));
     assert_eq!(redact_endpoint_url("not a url"), "…");
     // Validation errors never echo the endpoint value.
-    let err = validate_account_endpoint("https://evil.example.net/i?key=SECRET-C", entry, &allowed)
-      .unwrap_err();
+    let err = validate_account_endpoint("http://evil.example.net/i?key=SECRET-C").unwrap_err();
     assert!(!err.contains("SECRET"));
+  }
+
+  #[test]
+  fn site_url_and_allowed_host_normalization() {
+    use super::{normalize_allowed_host, normalize_site_url};
+    assert_eq!(normalize_site_url("discord.com").unwrap(), "https://discord.com/");
+    assert_eq!(normalize_site_url("Discord.com").unwrap(), "https://discord.com/");
+    assert_eq!(normalize_site_url("www.discord.com").unwrap(), "https://www.discord.com/");
+    assert_eq!(
+      normalize_site_url("discord.com/login").unwrap(),
+      "https://discord.com/login"
+    );
+    assert_eq!(
+      normalize_site_url("http://discord.com/login").unwrap(),
+      "https://discord.com/login"
+    );
+    assert_eq!(
+      normalize_site_url("https://Discord.COM/Login").unwrap(),
+      "https://discord.com/Login"
+    );
+    assert!(normalize_site_url("nodot").is_err());
+    assert!(normalize_site_url("disc ord.com").is_err());
+    assert!(normalize_site_url("https://user:pass@discord.com/").is_err());
+    assert!(normalize_site_url("ftp://discord.com/").is_err());
+    assert!(normalize_site_url("").is_err());
+    assert_eq!(normalize_allowed_host("login.live.com").as_deref(), Some("login.live.com"));
+    assert_eq!(
+      normalize_allowed_host("https://Login.Live.com/oauth/authorize").as_deref(),
+      Some("login.live.com")
+    );
+    assert_eq!(normalize_allowed_host(".example.com:8443/x").as_deref(), Some("example.com"));
+    assert_eq!(normalize_allowed_host("nodot"), None);
+    assert_eq!(normalize_allowed_host("user@example.com"), None);
+    assert_eq!(normalize_allowed_host(""), None);
   }
 
   #[test]

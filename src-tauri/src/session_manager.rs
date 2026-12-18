@@ -19,7 +19,8 @@ use crate::storage::GroupChatMessage;
 use crate::storage::GroupThreadBinding;
 use crate::storage::{
   detect_conflicts, load_or_migrate_store, normalize_reply_sound_preset, normalize_ui_zoom_percent,
-  normalize_uuid, now_ms, save_store_atomic, validate_account_endpoint, AccountKey,
+  normalize_allowed_host, normalize_site_url, normalize_uuid, now_ms, save_store_atomic,
+  validate_account_endpoint, AccountKey,
   AccountRecord, AccountsStoreFile, AppSettings, AuthState, ConflictItem, CueDirectChatRecord,
   CustomProviderRecord, DirectApprovalRequest, DirectChatTopic, ExternalAgentKind,
   ExternalAgentRecord, GroupChatRecord, GroupMediaAttachment, GroupMemberRole, GroupReplyStatus,
@@ -107,7 +108,7 @@ fn validated_endpoint_input(
       "只有邮件或其他分类的站点可以设置账号入口地址",
     ));
   }
-  validate_account_endpoint(clean, &spec.info.entry_url, &spec.allowed_hosts).map(Some)
+  validate_account_endpoint(clean).map(Some)
 }
 
 /// Stack v0.5.73: the URL an account opens with. An explicit pending
@@ -124,9 +125,7 @@ fn account_open_url(
   }
   if category_allows_endpoint(&spec.info.category) {
     if let Some(endpoint) = account.endpoint_url.as_deref() {
-      if let Ok(valid) =
-        validate_account_endpoint(endpoint, &spec.info.entry_url, &spec.allowed_hosts)
-      {
+      if let Ok(valid) = validate_account_endpoint(endpoint) {
         return valid;
       }
     }
@@ -16706,13 +16705,13 @@ impl SessionManager {
     if name.is_empty() {
       return Err(crate::ui_strings::tr("站点名称不能为空"));
     }
-    let parsed_url = Url::parse(raw_entry_url.trim())
-      .map_err(|_| crate::ui_strings::tr("请输入合法的 HTTPS 站点地址（例如 https://chatgpt.com/）"))?;
-    if parsed_url.scheme() != "https"
-      || parsed_url.host_str().is_none_or(|h| h.trim().is_empty())
-    {
-      return Err(crate::ui_strings::tr("自定义站点仅支持 HTTPS 协议与有效域名"));
-    }
+    // Stack v0.5.79: human-typed addresses are normalized in the
+    // backend (discord.com / discord.com/login / http upgrade).
+    let entry_url = normalize_site_url(raw_entry_url)?;
+    let entry_host = Url::parse(&entry_url)
+      .ok()
+      .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+      .unwrap_or_default();
     let short_name = raw_short_name
       .map(str::trim)
       .filter(|s| !s.is_empty())
@@ -16720,21 +16719,27 @@ impl SessionManager {
       .unwrap_or_else(|| name.chars().take(12).collect());
     let mut allowed_hosts = Vec::new();
     for raw in raw_allowed_hosts {
-      let clean = raw
-        .trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_start_matches('.')
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-      if !clean.is_empty() && !allowed_hosts.contains(&clean) {
-        allowed_hosts.push(clean);
+      if let Some(clean) = normalize_allowed_host(&raw) {
+        if clean != entry_host && !allowed_hosts.contains(&clean) {
+          allowed_hosts.push(clean);
+        }
       }
     }
     let snap = {
       let mut locked = self.inner.lock().await;
+      // Stack v0.5.79: same host + category twice is a duplicate
+      // (preset chips land here too) — point at the existing site
+      // instead of creating a second copy.
+      if locked.store.custom_providers.iter().any(|cp| {
+        normalize_provider_category(Some(&cp.category)) == category
+          && Url::parse(&cp.entry_url)
+            .ok()
+            .and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase()))
+            .as_deref()
+            == Some(entry_host.as_str())
+      }) {
+        return Err(crate::ui_strings::tr("该站点已添加，无需重复添加"));
+      }
       if locked.store.custom_providers.len() >= 30 {
         return Err(crate::ui_strings::tr("最多支持添加 30 个自定义站点"));
       }
@@ -16746,7 +16751,7 @@ impl SessionManager {
         id: id.clone(),
         name: name.clone(),
         short_name,
-        entry_url: parsed_url.to_string(),
+        entry_url,
         allowed_hosts,
         created_at_ms: now_ms(),
         category,

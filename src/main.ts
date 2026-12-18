@@ -2493,6 +2493,33 @@ const EXTERNAL_AGENT_PRESETS: Array<{
   },
 ];
 
+// Stack v0.5.79: Social/Mail site presets. Chips only fill the
+// form — the risk acknowledgement and Add tap stay manual, and
+// nothing is automated. No agent sites, no GitHub (strictest on
+// multi-account use, per user decision 2026-12-18).
+const CUSTOM_SITE_PRESETS: Array<{
+  label: string;
+  name: string;
+  shortName: string;
+  entryUrl: string;
+  allowedHosts: string;
+  category: "social" | "mail";
+}> = [
+  { label: "Discord", name: "Discord", shortName: "DC", entryUrl: "https://discord.com/login", allowedHosts: "", category: "social" },
+  { label: "Telegram Web", name: "Telegram", shortName: "TG", entryUrl: "https://web.telegram.org/", allowedHosts: "", category: "social" },
+  { label: "WhatsApp Web", name: "WhatsApp", shortName: "WA", entryUrl: "https://web.whatsapp.com/", allowedHosts: "", category: "social" },
+  { label: "Instagram", name: "Instagram", shortName: "IG", entryUrl: "https://www.instagram.com/accounts/login/", allowedHosts: "", category: "social" },
+  { label: "Facebook", name: "Facebook", shortName: "FB", entryUrl: "https://www.facebook.com/login/", allowedHosts: "", category: "social" },
+  { label: "X", name: "X", shortName: "X", entryUrl: "https://x.com/login", allowedHosts: "", category: "social" },
+  { label: "TikTok", name: "TikTok", shortName: "TT", entryUrl: "https://www.tiktok.com/login", allowedHosts: "", category: "social" },
+  { label: "Reddit", name: "Reddit", shortName: "RD", entryUrl: "https://www.reddit.com/login/", allowedHosts: "", category: "social" },
+  { label: "Gmail", name: "Gmail", shortName: "GM", entryUrl: "https://mail.google.com/", allowedHosts: "accounts.google.com", category: "mail" },
+  { label: "Outlook", name: "Outlook", shortName: "OL", entryUrl: "https://outlook.live.com/mail/", allowedHosts: "login.live.com, login.microsoftonline.com", category: "mail" },
+  { label: "Yahoo Mail", name: "Yahoo Mail", shortName: "YH", entryUrl: "https://mail.yahoo.com/", allowedHosts: "login.yahoo.com", category: "mail" },
+  { label: "Proton Mail", name: "Proton Mail", shortName: "PM", entryUrl: "https://account.proton.me/", allowedHosts: "mail.proton.me", category: "mail" },
+  { label: "iCloud Mail", name: "iCloud Mail", shortName: "iC", entryUrl: "https://www.icloud.com/mail/", allowedHosts: "appleid.apple.com", category: "mail" },
+];
+
 const ICON_REFRESH = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>`;
 const ICON_EDIT = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>`;
 const ICON_TRASH = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>`;
@@ -14159,7 +14186,7 @@ function renderWizardModal(state: ManagerSnapshot): string {
             <button id="wizard-endpoint-toggle" class="mini-btn" type="button">${wiz.endpointVisible ? tHtml("隐藏") : tHtml("显示")}</button>
           </div>
         </div>
-        <div class="modal-hint">${tHtml("每个账号自己的入口链接，可包含密钥；请勿分享。不会随同步发送。")} ${tHtml("链接域名必须与站点一致（HTTPS）。")}</div>
+        <div class="modal-hint">${tHtml("每个账号自己的入口链接，可包含密钥；请勿分享。不会随同步发送。")} ${tHtml("链接可以是其他域名（如 OTP 链接），但必须使用 HTTPS。")}</div>
         ` : ""}
       ` : ""}
       ${extFormHtml}
@@ -16342,7 +16369,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <input id="modal-endpoint-input" class="modal-input" maxlength="4096" type="${modal.endpointVisible ? "text" : "password"}" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…" value="${escapeHtml(modal.endpointDraft ?? "")}" ${saving ? "disabled" : ""} />
               <button id="modal-endpoint-toggle" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${modal.endpointVisible ? tHtml("隐藏") : tHtml("显示")}</button>
             </div>
-            <div class="modal-hint">${tHtml("每个账号自己的入口链接，可包含密钥；请勿分享。不会随同步发送。")} ${tHtml("链接域名必须与站点一致（HTTPS）。")}${creating ? "" : ` ${tHtml("清空则回到站点入口。")}`}</div>
+            <div class="modal-hint">${tHtml("每个账号自己的入口链接，可包含密钥；请勿分享。不会随同步发送。")} ${tHtml("链接可以是其他域名（如 OTP 链接），但必须使用 HTTPS。")}${creating ? "" : ` ${tHtml("清空则回到站点入口。")}`}</div>
           ` : ""}
           ${supportsProxy ? `
             ${pools.length > 0 ? `
@@ -17117,10 +17144,14 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
       <div class="${modalOverlayClass()}" role="dialog" aria-modal="true">
         <div class="modal-card group-knowledge-modal-card">
           <div class="modal-title">${tHtml("自定义隔离网页站点")}</div>
-          <div class="modal-desc">${tHtml("添加任意网站（需 HTTPS），享受多号 Cookie 隔离与独立代理路由。")}</div>
+          <div class="modal-desc">${tHtml("添加任意网站（智能体、社交、邮箱或其他），享受多号 Cookie 隔离与独立代理路由。")}</div>
           <div class="update-error-box custom-site-warning">⚠️ ${tHtml("警告：通过应用内 WebView 登录不是普通浏览器访问。服务商可能检测到这种访问并标记或封停您的账号——就像 DeepSeek 那样。请确认您接受这一风险后再继续。")}</div>
           ${normalizeCategory(cpModal.categoryDraft) !== "agent" ? `<div class="update-error-box custom-site-warning">${tHtml("社交和邮箱站点只在隔离网页中手动打开，不会自动操作。")} ${tHtml("在网页中登录社交或邮箱可能触发平台的安全检查（如验证码或账号限制），请自行承担风险。")} ${tHtml("非智能体账号不参与群聊，旧成员将保持停用状态。")}</div>` : ""}
           <div class="skill-editor-box">
+            <div class="ext-presets-row custom-site-presets">
+              <span class="ext-presets-label">${tHtml("快速填充：")}</span>
+              ${CUSTOM_SITE_PRESETS.map((preset, idx) => `<button class="ext-preset-chip" data-custom-site-preset="${idx}" type="button" ${saving ? "disabled" : ""}>+ ${escapeHtml(preset.label)}</button>`).join("")}
+            </div>
             <div class="custom-site-cat-label">${tHtml("站点类别")}</div>
             <div class="custom-site-cat-chips" role="radiogroup" aria-label="${tHtml("站点类别")}">
               ${PROVIDER_CATEGORIES.map((cat) => `<button class="wx-tool-chip custom-site-cat-chip ${normalizeCategory(cpModal.categoryDraft) === cat ? "active" : ""}" data-custom-site-cat="${cat}" type="button" role="radio" aria-checked="${normalizeCategory(cpModal.categoryDraft) === cat}" ${saving ? "disabled" : ""}>${escapeHtml(categoryLabel(cat))}</button>`).join("")}
@@ -17129,7 +17160,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <input id="custom-site-name" class="modal-input" maxlength="32" placeholder="${tHtml("站点名称")}" value="${escapeHtml(cpModal.nameDraft)}" ${saving ? "disabled" : ""} />
               <input id="custom-site-short" class="modal-input" maxlength="12" placeholder="${tHtml("简称")}" value="${escapeHtml(cpModal.shortNameDraft)}" ${saving ? "disabled" : ""} />
             </div>
-            <input id="custom-site-url" class="modal-input" maxlength="256" placeholder="${tHtml("入口网址（如 https://example.com/）")}" value="${escapeHtml(cpModal.entryUrlDraft)}" ${saving ? "disabled" : ""} />
+            <input id="custom-site-url" class="modal-input" maxlength="256" placeholder="${tHtml("入口网址（如 discord.com 或 https://discord.com/login）")}" value="${escapeHtml(cpModal.entryUrlDraft)}" ${saving ? "disabled" : ""} />
             <input id="custom-site-hosts" class="modal-input" maxlength="256" placeholder="${tHtml("附加 OAuth 登录域名（逗号分隔，可选）")}" value="${escapeHtml(cpModal.allowedHostsDraft)}" ${saving ? "disabled" : ""} />
             <div class="skill-editor-actions">
               <label class="custom-site-risk-ack"><input id="custom-site-risk-ack" type="checkbox" ${cpModal.riskAck ? "checked" : ""} ${saving ? "disabled" : ""} /> ${tHtml("我了解这一风险")}</label>
@@ -34015,6 +34046,35 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     void openPromptTemplatesModal();
   });
 
+  document.querySelectorAll<HTMLElement>("[data-custom-site-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (modal.kind !== "custom-provider" || modal.saving) return;
+      const preset = CUSTOM_SITE_PRESETS[Number(btn.dataset.customSitePreset)];
+      if (!preset) return;
+      // Stack v0.5.79: same host + category already added — point at
+      // the existing site instead of filling a duplicate form.
+      const presetHost = (() => {
+        try { return new URL(preset.entryUrl).hostname.toLowerCase(); } catch { return ""; }
+      })();
+      const existing = (state.customProviders ?? []).some((cp) => {
+        if (normalizeCategory(cp.category) !== preset.category) return false;
+        try { return new URL(cp.entryUrl).hostname.toLowerCase() === presetHost; } catch { return false; }
+      });
+      if (existing) {
+        modal.error = t("该站点已添加，无需重复添加");
+        render();
+        return;
+      }
+      modal.nameDraft = preset.name;
+      modal.shortNameDraft = preset.shortName;
+      modal.entryUrlDraft = preset.entryUrl;
+      modal.allowedHostsDraft = preset.allowedHosts;
+      modal.categoryDraft = preset.category;
+      modal.riskAck = false;
+      modal.error = undefined;
+      render();
+    });
+  });
   document.querySelectorAll<HTMLElement>("[data-custom-site-cat]").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (modal.kind !== "custom-provider" || modal.saving) return;
