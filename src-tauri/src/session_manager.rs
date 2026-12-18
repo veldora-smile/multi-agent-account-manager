@@ -133,6 +133,163 @@ fn account_open_url(
   spec.info.entry_url.clone()
 }
 
+/// Stack v0.5.80 (grouping provider Mail): host part of a URL,
+/// lowercased. None when unparseable / hostless.
+fn url_host_lower(raw: &str) -> Option<String> {
+  Url::parse(raw.trim())
+    .ok()
+    .and_then(|u| u.host_str().map(|h| h.trim().to_ascii_lowercase()))
+    .filter(|h| !h.is_empty())
+}
+
+/// Stack v0.5.80: Some(endpoint host) when the private link lives on
+/// a different provider than the chosen site — i.e. its host matches
+/// neither the site entry host nor the site's declared allowed hosts
+/// (subdomains of either count as the same provider). Reads the raw
+/// CustomProviderRecord, never ProviderSpec.allowed_hosts: the spec
+/// list carries a "*" navigation wildcard that would make every
+/// host "allowed". A "*" smuggled into the record is ignored too.
+fn endpoint_mismatch_host(record: &CustomProviderRecord, endpoint: &str) -> Option<String> {
+  let host = url_host_lower(endpoint)?;
+  let entry_host = url_host_lower(&record.entry_url).unwrap_or_default();
+  if !entry_host.is_empty() && crate::providers::host_matches(&host, &entry_host) {
+    return None;
+  }
+  for raw in &record.allowed_hosts {
+    if let Some(allowed) = normalize_allowed_host(raw) {
+      if crate::providers::host_matches(&host, &allowed) {
+        return None;
+      }
+    }
+  }
+  Some(host)
+}
+
+/// Stack v0.5.80: find-or-create the custom site that owns an
+/// endpoint host, in the same category as the chosen site. Reuse is
+/// host+category exact (the v0.5.79 dedup rule); a created site
+/// carries the ORIGIN only — path/query/secret of the private link
+/// never enter the site record (sites sync, endpoints do not).
+/// Quota is checked before any mutation. Returns (id, created).
+fn ensure_endpoint_provider(
+  store: &mut AccountsStoreFile,
+  category: &str,
+  host: &str,
+) -> Result<(ProviderId, bool), String> {
+  let category = normalize_provider_category(Some(category));
+  for cp in &store.custom_providers {
+    if normalize_provider_category(Some(&cp.category)) == category
+      && url_host_lower(&cp.entry_url).as_deref() == Some(host)
+    {
+      if let Some(pid) = ProviderId::parse(&cp.id).filter(|p| p.is_custom()) {
+        return Ok((pid, false));
+      }
+    }
+  }
+  if store.custom_providers.len() >= 30 {
+    return Err(crate::ui_strings::tr("最多支持添加 30 个自定义站点"));
+  }
+  let id = loop {
+    let candidate = format!("custom-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    if !store.custom_providers.iter().any(|cp| cp.id == candidate) {
+      break candidate;
+    }
+  };
+  store.custom_providers.push(CustomProviderRecord {
+    id: id.clone(),
+    // Loader caps (storage.rs): name 40 / short_name 16 — apply the
+    // same caps now so the label does not change across a restart.
+    name: host.chars().take(40).collect(),
+    short_name: host.chars().take(16).collect(),
+    entry_url: format!("https://{host}/"),
+    allowed_hosts: Vec::new(),
+    created_at_ms: now_ms(),
+    category,
+  });
+  let pid = ProviderId::parse(&id)
+    .ok_or_else(|| crate::ui_strings::tr("无效的自定义站点标识"))?;
+  Ok((pid, true))
+}
+
+fn remap_key_slot(slot: &mut AccountKey, old: &AccountKey, new: &AccountKey) {
+  if slot == old {
+    *slot = new.clone();
+  }
+}
+
+fn remap_message_keys(messages: &mut [GroupChatMessage], old: &AccountKey, new: &AccountKey) {
+  for msg in messages {
+    if let Some(sender) = &mut msg.sender {
+      remap_key_slot(sender, old, new);
+    }
+    for target in &mut msg.targets {
+      remap_key_slot(target, old, new);
+    }
+  }
+}
+
+/// Stack v0.5.80: move every persisted reference to an account key
+/// when its provider changes (endpoint-host grouping). The account
+/// record itself is handled by the caller; uuid/endpoint/proxy/auth
+/// are untouched, so the per-uuid cookie profile survives. Group /
+/// direct references are defensive: a mail/other account normally
+/// has none, but a recategorized agent keeps its memberships.
+fn remap_account_key_in_store(store: &mut AccountsStoreFile, old: &AccountKey, new: &AccountKey) {
+  if old == new {
+    return;
+  }
+  if let Some(last) = &mut store.last_committed {
+    remap_key_slot(last, old, new);
+  }
+  for key in &mut store.pending_cleanup {
+    remap_key_slot(key, old, new);
+  }
+  store.pending_cleanup.dedup();
+  for group in &mut store.group_chats {
+    for member in &mut group.members {
+      remap_key_slot(member, old, new);
+    }
+    for role in &mut group.member_roles {
+      remap_key_slot(&mut role.member, old, new);
+    }
+    for binding in &mut group.thread_bindings {
+      remap_key_slot(&mut binding.member, old, new);
+    }
+    for member in &mut group.muted_members {
+      remap_key_slot(member, old, new);
+    }
+    if let Some(leader) = &mut group.leader {
+      remap_key_slot(leader, old, new);
+    }
+    for member in &mut group.summarizers {
+      remap_key_slot(member, old, new);
+    }
+    remap_message_keys(&mut group.messages, old, new);
+  }
+  for direct in &mut store.cue_direct_chats {
+    if direct.account_uuid == old.uuid
+      && direct.provider_id.as_ref() == Some(&old.provider_id)
+    {
+      direct.provider_id = Some(new.provider_id.clone());
+    }
+    remap_message_keys(&mut direct.messages, old, new);
+    for topic in &mut direct.archived_topics {
+      remap_message_keys(&mut topic.messages, old, new);
+    }
+  }
+}
+
+/// Stack v0.5.80: move one in-memory AccountKey-keyed map entry.
+fn remap_map_key<V>(
+  map: &mut HashMap<AccountKey, V>,
+  old: &AccountKey,
+  new: &AccountKey,
+) {
+  if let Some(value) = map.remove(old) {
+    map.entry(new.clone()).or_insert(value);
+  }
+}
+
 #[cfg(desktop)]
 const PROTOCOL_CAPTURE_INIT_JS: &str = r#"(() => {
   try {
@@ -8703,6 +8860,7 @@ impl SessionManager {
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
     raw_endpoint_url: Option<&str>,
+    group_by_endpoint_host: Option<bool>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| crate::ui_strings::tr("无效的服务标识"))?;
     let trimmed = raw_alias.trim();
@@ -8751,15 +8909,35 @@ impl SessionManager {
         return Err(crate::ui_strings::tr_fmt("{} 当前待接入，暂不支持添加内嵌账号", &[&(spec.info.name).to_string()]));
       }
       if let Some(raw_ck) = cookie_raw_opt {
-        let url = Url::parse(&spec.info.entry_url).map_err(|_| crate::ui_strings::tr("服务入口地址无效"))?;
-        let default_host = url
-          .host_str()
-          .ok_or_else(|| crate::ui_strings::tr("服务入口域名无效"))?
-          .to_string();
+        // Stack v0.5.80: grouping by endpoint host makes the endpoint
+        // host the account's own provider, so imported cookies are
+        // scoped to that host, not the chosen site's.
+        let endpoint_host = if group_by_endpoint_host == Some(true) {
+          endpoint_url.as_deref().and_then(url_host_lower)
+        } else {
+          None
+        };
+        let (url, default_host, cookie_allowed) = match &endpoint_host {
+          Some(host) => (
+            Url::parse(&format!("https://{host}/"))
+              .map_err(|_| crate::ui_strings::tr("服务入口地址无效"))?,
+            host.clone(),
+            vec![host.clone()],
+          ),
+          None => {
+            let url = Url::parse(&spec.info.entry_url)
+              .map_err(|_| crate::ui_strings::tr("服务入口地址无效"))?;
+            let default_host = url
+              .host_str()
+              .ok_or_else(|| crate::ui_strings::tr("服务入口域名无效"))?
+              .to_string();
+            (url, default_host, spec.allowed_hosts.clone())
+          }
+        };
         let specs = platform::parse_imported_cookies(
           raw_ck,
           &default_host,
-          &spec.allowed_hosts,
+          &cookie_allowed,
           (now_ms() / 1000) as i64,
         )?;
         let hint = platform::extract_identity_hint_from_cookies(&specs);
@@ -8770,7 +8948,7 @@ impl SessionManager {
     };
     let _ = spec_enabled_check;
 
-    let (created_key, profile_dir) = {
+    let (created_key, profile_dir, created_provider_id) = {
       let mut locked = self.inner.lock().await;
       if !locked.conflicts.is_empty() {
         return Err(crate::ui_strings::tr("请先处理 UUID 归属冲突后再新增账号"));
@@ -8797,8 +8975,37 @@ impl SessionManager {
         }
       }
 
+      // Stack v0.5.80 (grouping provider Mail): a private link on a
+      // foreign host gets its own provider group when the user left
+      // the toggle on. Backend re-verifies the mismatch against the
+      // raw site record; flag on + no mismatch = plain add. The
+      // provider is created in this same lock + save as the account.
+      let mut final_provider_id = provider_id.clone();
+      let mut created_provider_id: Option<ProviderId> = None;
+      if group_by_endpoint_host == Some(true) {
+        if let Some(endpoint) = endpoint_url.as_deref() {
+          let mismatch = locked
+            .store
+            .custom_providers
+            .iter()
+            .find(|cp| cp.id == provider_id.as_str())
+            .and_then(|record| {
+              endpoint_mismatch_host(record, endpoint)
+                .map(|host| (record.category.clone(), host))
+            });
+          if let Some((category, host)) = mismatch {
+            let (pid, created) =
+              ensure_endpoint_provider(&mut locked.store, &category, &host)?;
+            final_provider_id = pid.clone();
+            if created {
+              created_provider_id = Some(pid);
+            }
+          }
+        }
+      }
+
       let new_record = AccountRecord {
-        provider_id: provider_id.clone(),
+        provider_id: final_provider_id.clone(),
         uuid: uuid.clone(),
         alias,
         created_at_ms: now_ms(),
@@ -8815,7 +9022,7 @@ impl SessionManager {
         auth_state: initial_auth,
         cookie_expires_at_ms: None,
         cookie_session_only: false,
-        lightweight_chat: provider_id.is_xiaodou() || provider_id.is_dot(),
+        lightweight_chat: final_provider_id.is_xiaodou() || final_provider_id.is_dot(),
         cue_agents: Vec::new(),
         active_cue_agent_uid: None,
         endpoint_url,
@@ -8828,12 +9035,22 @@ impl SessionManager {
       locked.store.accounts.push(new_record);
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         locked.store.accounts.pop();
+        if let Some(pid) = &created_provider_id {
+          locked.store.custom_providers.retain(|cp| cp.id != pid.as_str());
+        }
         return Err(err);
       }
       self.mark_store_dirty();
-      locked.selected_provider_id = provider_id.clone();
+      if created_provider_id.is_some() {
+        crate::providers::sync_custom_providers(&locked.store.custom_providers);
+      }
+      locked.selected_provider_id = final_provider_id.clone();
       let dir = locked.app_data_dir.join("profiles").join(&uuid);
-      (AccountKey { provider_id, uuid }, dir)
+      (
+        AccountKey { provider_id: final_provider_id, uuid },
+        dir,
+        created_provider_id,
+      )
     };
 
     if effective_via_relay {
@@ -8853,7 +9070,15 @@ impl SessionManager {
             .store
             .accounts
             .retain(|a| !(a.provider_id == created_key.provider_id && a.uuid == created_key.uuid));
+          // Stack v0.5.80: a provider created for this account must
+          // not survive as an empty orphan when the add rolls back.
+          if let Some(pid) = &created_provider_id {
+            if !locked.store.accounts.iter().any(|a| &a.provider_id == pid) {
+              locked.store.custom_providers.retain(|cp| cp.id != pid.as_str());
+            }
+          }
           let _ = save_store_atomic(&locked.store_path, &locked.store);
+          crate::providers::sync_custom_providers(&locked.store.custom_providers);
           return Err(err);
         }
       };
@@ -9014,6 +9239,7 @@ impl SessionManager {
     raw_proxy_pool_node_id: Option<&str>,
     proxy_via_relay: Option<bool>,
     raw_endpoint_url: Option<&str>,
+    group_by_endpoint_host: Option<bool>,
   ) -> Result<ManagerSnapshot, String> {
     let provider_id = ProviderId::parse(raw_provider).ok_or_else(|| crate::ui_strings::tr("无效的服务标识"))?;
     let uuid = normalize_uuid(raw_uuid).ok_or_else(|| crate::ui_strings::tr("无效的账号 UUID"))?;
@@ -9022,6 +9248,7 @@ impl SessionManager {
       && raw_timezone.is_none()
       && raw_proxy_pool_id.is_none()
       && raw_endpoint_url.is_none()
+      && group_by_endpoint_host != Some(true)
       && (raw_proxy_url.is_none() || !platform::SUPPORTS_ACCOUNT_PROXY)
     {
       return Err(crate::ui_strings::tr("账号别名不能为空"));
@@ -9107,19 +9334,166 @@ impl SessionManager {
     if (proxy_changed || timezone_changed) && !locked.conflicts.is_empty() {
       return Err(crate::ui_strings::tr("请先处理 UUID 归属冲突后再修改代理或时区"));
     }
-    if updated == locked.store.accounts[index] {
+    // Stack v0.5.80 (grouping provider Mail): with the toggle on, an
+    // endpoint on a foreign host moves the account to that host's
+    // own provider group in this same lock + save. Backend
+    // re-verifies the mismatch; cleared/same-host/allowed-host
+    // endpoints never move. Uuid (cookie profile), endpoint, proxy
+    // and auth state are preserved.
+    let move_mismatch = if group_by_endpoint_host == Some(true) {
+      updated.endpoint_url.as_deref().and_then(|endpoint| {
+        locked
+          .store
+          .custom_providers
+          .iter()
+          .find(|cp| cp.id == provider_id.as_str())
+          .and_then(|record| {
+            endpoint_mismatch_host(record, endpoint)
+              .map(|host| (record.category.clone(), host))
+          })
+      })
+    } else {
+      None
+    };
+    if move_mismatch.is_some() && !locked.conflicts.is_empty() {
+      return Err(crate::ui_strings::tr("存在 UUID 归属冲突，请先完成归属裁决"));
+    }
+    if updated == locked.store.accounts[index] && move_mismatch.is_none() {
       return Ok(Self::snapshot_from_locked(&locked));
+    }
+    // Targeted rollback state for the move (group/direct records
+    // only; the rest of the store is untouched by a move).
+    let move_backup = move_mismatch.as_ref().map(|_| {
+      (
+        locked.store.last_committed.clone(),
+        locked.store.pending_cleanup.clone(),
+        locked.store.group_chats.clone(),
+        locked.store.cue_direct_chats.clone(),
+      )
+    });
+    let mut moved_keys: Option<(AccountKey, AccountKey)> = None;
+    let mut created_provider_id: Option<ProviderId> = None;
+    if let Some((category, host)) = &move_mismatch {
+      let (target_id, created) =
+        ensure_endpoint_provider(&mut locked.store, category, host)?;
+      if created {
+        created_provider_id = Some(target_id.clone());
+      }
+      if target_id != provider_id {
+        let old_key = AccountKey {
+          provider_id: provider_id.clone(),
+          uuid: uuid.clone(),
+        };
+        let new_key = AccountKey {
+          provider_id: target_id.clone(),
+          uuid: uuid.clone(),
+        };
+        remap_account_key_in_store(&mut locked.store, &old_key, &new_key);
+        updated.provider_id = target_id;
+        moved_keys = Some((old_key, new_key));
+      }
     }
     let previous = std::mem::replace(&mut locked.store.accounts[index], updated);
     if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
       locked.store.accounts[index] = previous;
+      if let Some((last_committed, pending_cleanup, group_chats, cue_direct_chats)) =
+        move_backup
+      {
+        locked.store.last_committed = last_committed;
+        locked.store.pending_cleanup = pending_cleanup;
+        locked.store.group_chats = group_chats;
+        locked.store.cue_direct_chats = cue_direct_chats;
+      }
+      if let Some(pid) = &created_provider_id {
+        locked.store.custom_providers.retain(|cp| cp.id != pid.as_str());
+      }
       return Err(err);
+    }
+    self.mark_store_dirty();
+    if created_provider_id.is_some() {
+      crate::providers::sync_custom_providers(&locked.store.custom_providers);
+    }
+    if let Some((old_key, new_key)) = &moved_keys {
+      // In-memory identity remap (persisted references were remapped
+      // in the store above, before the save).
+      if let Some(slot) = &mut locked.active_slot {
+        remap_key_slot(&mut slot.account_key, old_key, new_key);
+      }
+      if locked.last_active_per_provider.get(&old_key.provider_id) == Some(old_key) {
+        locked.last_active_per_provider.remove(&old_key.provider_id);
+        locked
+          .last_active_per_provider
+          .entry(new_key.provider_id.clone())
+          .or_insert_with(|| new_key.clone());
+      }
+      if locked.selected_provider_id == old_key.provider_id {
+        locked.selected_provider_id = new_key.provider_id.clone();
+      }
+      remap_map_key(&mut locked.account_page_errors, old_key, new_key);
+      remap_map_key(&mut locked.cookie_identity_hints, old_key, new_key);
+      remap_map_key(&mut locked.pending_open_urls, old_key, new_key);
+      remap_map_key(&mut locked.quota_checked_at, old_key, new_key);
+      remap_map_key(&mut locked.group_member_locks, old_key, new_key);
+      remap_map_key(&mut locked.account_last_assigned_ms, old_key, new_key);
+      remap_map_key(&mut locked.account_cooldown_until_ms, old_key, new_key);
+      if locked.quota_probe_in_flight.remove(old_key) {
+        locked.quota_probe_in_flight.insert(new_key.clone());
+      }
+      if locked.xiaodou_pending_clear.remove(old_key) {
+        locked.xiaodou_pending_clear.insert(new_key.clone());
+      }
+      for value in locked.group_channel_last_account.values_mut() {
+        remap_key_slot(value, old_key, new_key);
+      }
+      if let Some(pending) = &mut locked.pending_external_auth {
+        remap_key_slot(&mut pending.account_key, old_key, new_key);
+      }
+      let synced: Vec<(String, AccountKey)> = locked
+        .group_context_synced
+        .keys()
+        .filter(|(_, k)| k == old_key)
+        .cloned()
+        .collect();
+      for key in synced {
+        if let Some(value) = locked.group_context_synced.remove(&key) {
+          locked
+            .group_context_synced
+            .entry((key.0, new_key.clone()))
+            .or_insert(value);
+        }
+      }
+      let sweeps: Vec<(String, AccountKey)> = locked
+        .sweep_generation
+        .keys()
+        .filter(|(_, k)| k == old_key)
+        .cloned()
+        .collect();
+      for key in sweeps {
+        if let Some(value) = locked.sweep_generation.remove(&key) {
+          locked
+            .sweep_generation
+            .entry((key.0, new_key.clone()))
+            .or_insert(value);
+        }
+      }
+      #[cfg(desktop)]
+      {
+        if let Some(mut entry) = locked.warm_pool.remove(old_key) {
+          entry.account_key = new_key.clone();
+          locked.warm_pool.entry(new_key.clone()).or_insert(entry);
+        }
+        if locked.prewarm_failed.remove(old_key) {
+          locked.prewarm_failed.insert(new_key.clone());
+        }
+        remap_map_key(&mut locked.cookie_checked_at, old_key, new_key);
+        remap_map_key(&mut locked.in_flight_group_members, old_key, new_key);
+      }
     }
 
     #[cfg(desktop)]
     if proxy_changed || timezone_changed {
       let key = AccountKey {
-        provider_id: provider_id.clone(),
+        provider_id: locked.store.accounts[index].provider_id.clone(),
         uuid: uuid.clone(),
       };
       let native_stage = Self::uses_native_direct_stage(&locked.store.accounts[index]);
@@ -9146,8 +9520,14 @@ impl SessionManager {
     }
 
     if let Some(slot) = &locked.active_slot {
-      if slot.committed && slot.account_key.provider_id == provider_id && slot.account_key.uuid == uuid {
-        let title = format!("{} · {}", spec.info.short_name, locked.store.accounts[index].alias);
+      if slot.committed
+        && slot.account_key.provider_id == locked.store.accounts[index].provider_id
+        && slot.account_key.uuid == uuid
+      {
+        let short_name = resolve_provider(&locked.store.accounts[index].provider_id)
+          .map(|s| s.info.short_name)
+          .unwrap_or_else(|| spec.info.short_name.clone());
+        let title = format!("{} · {}", short_name, locked.store.accounts[index].alias);
         #[cfg(desktop)]
         if let Some(main_win) = app.get_window("main") {
           let _ = main_win.set_title(&title);
@@ -43516,12 +43896,13 @@ mod tests {
     }
     assert_eq!(validated_endpoint_input(None, &make_test_spec("mail")).unwrap(), None);
     assert_eq!(validated_endpoint_input(Some("  "), &make_test_spec("mail")).unwrap(), None);
-    // Host mismatch is rejected even for mail.
+    // Stack v0.5.79: a foreign host is accepted (OTP link case);
+    // grouping it under its own provider is the v0.5.80 toggle.
     assert!(validated_endpoint_input(
-      Some("https://evil.example.net/i?key=SECRET-C"),
+      Some("https://otp.example.net/i?key=SECRET-C"),
       &make_test_spec("mail")
     )
-    .is_err());
+    .is_ok());
   }
 
   #[test]
@@ -43551,6 +43932,184 @@ mod tests {
     // No endpoint: entry, exactly as before.
     acc.endpoint_url = None;
     assert_eq!(account_open_url(&acc, &mail, None), "https://mail.example.com/");
+  }
+
+  fn make_test_custom_record(id: &str, entry_url: &str, category: &str) -> CustomProviderRecord {
+    CustomProviderRecord {
+      id: id.to_string(),
+      name: "Site".to_string(),
+      short_name: "S".to_string(),
+      entry_url: entry_url.to_string(),
+      allowed_hosts: vec!["mail.proton.me".to_string()],
+      created_at_ms: 1,
+      category: category.to_string(),
+    }
+  }
+
+  #[test]
+  fn endpoint_mismatch_detection() {
+    let record = make_test_custom_record("custom-proton01", "https://account.proton.me/", "mail");
+    // Entry host + subdomain of entry: same provider.
+    assert_eq!(endpoint_mismatch_host(&record, "https://account.proton.me/i?k=1"), None);
+    assert_eq!(endpoint_mismatch_host(&record, "https://x.account.proton.me/i"), None);
+    // Allowed host + subdomain of allowed: same provider.
+    assert_eq!(endpoint_mismatch_host(&record, "https://mail.proton.me/i"), None);
+    assert_eq!(endpoint_mismatch_host(&record, "https://x.mail.proton.me/i"), None);
+    // Foreign host: mismatch, host returned.
+    assert_eq!(
+      endpoint_mismatch_host(&record, "https://otp.example.top/read?email=a%40x.top&key=K")
+        .as_deref(),
+      Some("otp.example.top")
+    );
+    // A "*" smuggled into the record must not allow everything.
+    let mut wild = record.clone();
+    wild.allowed_hosts.push("*".to_string());
+    assert_eq!(
+      endpoint_mismatch_host(&wild, "https://otp.example.top/read").as_deref(),
+      Some("otp.example.top")
+    );
+  }
+
+  #[test]
+  fn ensure_endpoint_provider_reuse_create_quota() {
+    let mut store = AccountsStoreFile::default();
+    store.custom_providers.push(make_test_custom_record(
+      "custom-proton01",
+      "https://account.proton.me/",
+      "mail",
+    ));
+    // Create: origin only, no path/query/secret from the endpoint.
+    let (pid, created) =
+      ensure_endpoint_provider(&mut store, "mail", "otp.example.top").unwrap();
+    assert!(created);
+    let rec = store.custom_providers.iter().find(|cp| cp.id == pid.as_str()).unwrap();
+    assert_eq!(rec.entry_url, "https://otp.example.top/");
+    assert_eq!(rec.name, "otp.example.top");
+    assert_eq!(rec.category, "mail");
+    assert!(rec.allowed_hosts.is_empty());
+    // Reuse: same host + category returns the same provider.
+    let (pid2, created2) =
+      ensure_endpoint_provider(&mut store, "mail", "otp.example.top").unwrap();
+    assert_eq!(pid, pid2);
+    assert!(!created2);
+    assert_eq!(store.custom_providers.len(), 2);
+    // Same host, different category: a separate site.
+    let (_, created3) =
+      ensure_endpoint_provider(&mut store, "other", "otp.example.top").unwrap();
+    assert!(created3);
+    // Quota: full store errors without mutating.
+    while store.custom_providers.len() < 30 {
+      let n = store.custom_providers.len();
+      store.custom_providers.push(make_test_custom_record(
+        &format!("custom-fill{n:04}"),
+        &format!("https://fill{n}.example.com/"),
+        "mail",
+      ));
+    }
+    let before = store.custom_providers.len();
+    assert!(ensure_endpoint_provider(&mut store, "mail", "new.example.top").is_err());
+    assert_eq!(store.custom_providers.len(), before);
+    // Reuse still works at quota.
+    assert!(ensure_endpoint_provider(&mut store, "mail", "otp.example.top").is_ok());
+  }
+
+  #[test]
+  fn remap_account_key_in_store_moves_references() {
+    let old = AccountKey {
+      provider_id: ProviderId::parse("custom-proton01").unwrap(),
+      uuid: "00000000-0000-4000-8000-000000000021".to_string(),
+    };
+    let new = AccountKey {
+      provider_id: ProviderId::parse("custom-otp00001").unwrap(),
+      uuid: old.uuid.clone(),
+    };
+    let mut store = AccountsStoreFile::default();
+    let mut acc = make_test_account(old.provider_id.clone(), &old.uuid, "otp-a");
+    acc.endpoint_url = Some("https://otp.example.top/read?key=K".to_string());
+    acc.proxy_url = Some("http://127.0.0.1:7890".to_string());
+    store.accounts.push(acc);
+    store.last_committed = Some(old.clone());
+    let mut group = GroupChatRecord {
+      id: "g1".to_string(),
+      name: "G".to_string(),
+      members: vec![old.clone()],
+      created_at_ms: 1,
+      messages: Vec::new(),
+      shared_context: String::new(),
+      rules: String::new(),
+      rules_migrated: true,
+      memory: String::new(),
+      auto_memory: true,
+      shared_skills: Vec::new(),
+      member_roles: Vec::new(),
+      workflow_mode: GroupWorkflowMode::default(),
+      max_relay_hops: 0,
+      max_chat_replies: 10,
+      muted: false,
+      muted_members: vec![old.clone()],
+      avatar: None,
+      leader: Some(old.clone()),
+      summarizers: vec![old.clone()],
+      summarizer_index: 0,
+      review_short_all: false,
+      use_side_chat: true,
+      thread_bindings: Vec::new(),
+    };
+    group.messages.push(GroupChatMessage {
+      id: "m1".to_string(),
+      role: "assistant".to_string(),
+      sender: Some(old.clone()),
+      sender_name: "otp-a".to_string(),
+      content: "hi".to_string(),
+      created_at_ms: 1,
+      status: GroupReplyStatus::Done,
+      targets: vec![old.clone()],
+      error: None,
+      stage_label: None,
+      hop_depth: 0,
+      auto_routed_channel: None,
+      media: Vec::new(),
+      attachments: Vec::new(),
+      pending_approval: None,
+      remote_id: None,
+      reply_to_msg_id: None,
+      reply_to_sender_name: String::new(),
+      reply_to_snippet: String::new(),
+    });
+    store.group_chats.push(group);
+    store.cue_direct_chats.push(CueDirectChatRecord {
+      provider_id: Some(old.provider_id.clone()),
+      account_uuid: old.uuid.clone(),
+      thread_url: None,
+      last_remote_event_id: None,
+      active_topic_id: None,
+      active_topic_title: None,
+      archived_topics: Vec::new(),
+      messages: Vec::new(),
+    });
+
+    remap_account_key_in_store(&mut store, &old, &new);
+
+    assert_eq!(store.last_committed.as_ref(), Some(&new));
+    let group = &store.group_chats[0];
+    assert_eq!(group.members, vec![new.clone()]);
+    assert_eq!(group.muted_members, vec![new.clone()]);
+    assert_eq!(group.leader.as_ref(), Some(&new));
+    assert_eq!(group.summarizers, vec![new.clone()]);
+    assert_eq!(group.messages[0].sender.as_ref(), Some(&new));
+    assert_eq!(group.messages[0].targets, vec![new.clone()]);
+    assert_eq!(
+      store.cue_direct_chats[0].provider_id.as_ref(),
+      Some(&new.provider_id)
+    );
+    // The account record itself is the caller's job; uuid/endpoint/
+    // proxy on it are untouched by the remap.
+    assert_eq!(store.accounts[0].uuid, old.uuid);
+    assert_eq!(
+      store.accounts[0].endpoint_url.as_deref(),
+      Some("https://otp.example.top/read?key=K")
+    );
+    assert!(store.accounts[0].proxy_url.is_some());
   }
 
   #[test]

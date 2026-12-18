@@ -112,6 +112,11 @@ type AccountDraft = {
   // input only, never rendered anywhere else.
   endpointDraft?: string;
   endpointVisible?: boolean;
+  // Stack v0.5.80 (grouping provider Mail): group a foreign-host
+  // private link under its own provider. Default ON (undefined =
+  // on); reset to on whenever the endpoint host changes.
+  endpointGroupOwn?: boolean;
+  endpointGroupHost?: string | null;
 };
 
 /* Stack v0.5.73 (kategori akun): fixed site categories. The category
@@ -178,6 +183,117 @@ function webSessionPreview(state: ManagerSnapshot, acc: AccountRecord): string {
   }
   const info = state.providers.find((p) => p.id === acc.providerId);
   return t("网页会话 · {0}", info?.shortName ?? info?.name ?? acc.providerId);
+}
+
+/** Stack v0.5.80 (grouping provider Mail): host of an endpoint
+ * draft as typed, mirroring backend validation (HTTPS or bare
+ * host; explicit http:// is invalid and shows no toggle). */
+function endpointDraftHost(draft: string): string | null {
+  const clean = draft.trim();
+  if (!clean || /\s/.test(clean) || /^http:\/\//i.test(clean)) return null;
+  const candidate = /^https:\/\//i.test(clean)
+    ? clean
+    : clean.startsWith("//")
+      ? `https:${clean}`
+      : clean.includes("://")
+        ? ""
+        : `https://${clean}`;
+  if (!candidate) return null;
+  try {
+    const url = new URL(candidate);
+    if (url.username || url.password) return null;
+    const host = url.hostname.toLowerCase();
+    return host.includes(".") ? host : null;
+  } catch {
+    return null;
+  }
+}
+
+function hostMatchesDomain(host: string, domain: string): boolean {
+  const d = domain.trim().replace(/^\./, "").toLowerCase();
+  return !!d && (host === d || host.endsWith(`.${d}`));
+}
+
+/** Stack v0.5.80: the endpoint host when it belongs to a different
+ * provider than the chosen site (matches neither entry host nor
+ * declared allowed hosts; subdomains count as same provider).
+ * Mirrors backend endpoint_mismatch_host — the backend re-verifies
+ * on save, this only drives the toggle row. */
+function endpointSplitHost(
+  state: ManagerSnapshot,
+  providerId: string,
+  draft: string
+): string | null {
+  if (!categoryAllowsEndpoint(providerCategoryOf(state, providerId))) return null;
+  const host = endpointDraftHost(draft);
+  if (!host) return null;
+  const site = (state.customProviders ?? []).find((cp) => cp.id === providerId);
+  if (!site) return null;
+  let entryHost = "";
+  try {
+    entryHost = new URL(site.entryUrl).hostname.toLowerCase();
+  } catch {
+    entryHost = "";
+  }
+  if (entryHost && hostMatchesDomain(host, entryHost)) return null;
+  for (const allowed of site.allowedHosts ?? []) {
+    if (allowed.trim() !== "*" && hostMatchesDomain(host, allowed)) return null;
+  }
+  return host;
+}
+
+/** Stack v0.5.80: toggle row shown when the private link is on a
+ * foreign host. Rendered always (hidden when no mismatch) so typing
+ * can reveal it via direct DOM update without a wholesale render
+ * stealing focus/caret from the endpoint input. */
+function renderEndpointGroupRow(
+  idPrefix: string,
+  host: string | null,
+  checked: boolean,
+  moveLabel: boolean
+): string {
+  const label = moveLabel
+    ? t("移动到 {0} 分组", host ?? "")
+    : t("按链接域名单独分组：{0}", host ?? "");
+  const hidden = host ? "" : ` style="display:none"`;
+  return `
+        <label id="${idPrefix}-endpoint-group-row" class="modal-check-row"${hidden}>
+          <input id="${idPrefix}-endpoint-group-toggle" class="setting-checkbox" type="checkbox" ${checked ? "checked" : ""} />
+          <span data-endpoint-group-label>${escapeHtml(label)}</span>
+        </label>
+        <div id="${idPrefix}-endpoint-group-hint" class="modal-hint"${hidden}>${tHtml("账号不会进入所选站点的分组。")}</div>`;
+}
+
+/** Stack v0.5.80: reveal/update the toggle row while typing.
+ * A new host resets the toggle to its default ON. */
+function syncEndpointGroupRow(
+  idPrefix: string,
+  host: string | null,
+  draft: { endpointGroupOwn?: boolean; endpointGroupHost?: string | null },
+  moveLabel: boolean
+): void {
+  if (draft.endpointGroupHost !== host) {
+    // Adopt the initially-rendered host without overriding an
+    // uncheck made before typing; a genuinely new host resets ON.
+    if (draft.endpointGroupHost !== undefined || draft.endpointGroupOwn !== false) {
+      draft.endpointGroupOwn = true;
+    }
+    draft.endpointGroupHost = host;
+  }
+  const row = document.querySelector<HTMLElement>(`#${idPrefix}-endpoint-group-row`);
+  const hint = document.querySelector<HTMLElement>(`#${idPrefix}-endpoint-group-hint`);
+  const toggle = document.querySelector<HTMLInputElement>(
+    `#${idPrefix}-endpoint-group-toggle`
+  );
+  const label = row?.querySelector<HTMLElement>("[data-endpoint-group-label]");
+  if (row) row.style.display = host ? "" : "none";
+  if (hint) hint.style.display = host ? "" : "none";
+  if (toggle) toggle.checked = draft.endpointGroupOwn !== false;
+  if (label && host) {
+    label.textContent = moveLabel
+      ? t("移动到 {0} 分组", host)
+      : t("按链接域名单独分组：{0}", host);
+  }
 }
 
 /** Chat-list filter match: provider pill (agent only) or cat:<x>. */
@@ -559,6 +675,8 @@ type ModalMode =
       aliasDraft: string;
       endpointDraft?: string;
       endpointVisible?: boolean;
+      endpointGroupOwn?: boolean;
+      endpointGroupHost?: string | null;
       busy: boolean;
       error?: string;
       addedProviderId: string | null;
@@ -5961,6 +6079,43 @@ const ARCHIVED_CHAT_IDS_KEY = "maam.archivedChatIds";
 const MUTED_CHAT_IDS_KEY = "maam.mutedChatIds";
 const archivedChatIds = new Set<string>(loadStringSetStorage(ARCHIVED_CHAT_IDS_KEY));
 const mutedChatIds = new Set<string>(loadStringSetStorage(MUTED_CHAT_IDS_KEY));
+/** Stack v0.5.80: an account moved to its endpoint host's provider
+ * keeps its local chat state — pin/archive/mute/unread/draft keys
+ * follow the new provider id instead of resetting. */
+function remapLocalAccountKeys(oldProviderId: string, newProviderId: string, uuid: string): void {
+  if (oldProviderId === newProviderId) return;
+  const oldId = `acc:${oldProviderId}:${uuid}`;
+  const newId = `acc:${newProviderId}:${uuid}`;
+  for (const set of [desktopPinnedIds, archivedChatIds, mutedChatIds, selectedChatIds]) {
+    if (set.delete(oldId)) set.add(newId);
+  }
+  saveStringSetStorage(DESKTOP_PINNED_IDS_KEY, desktopPinnedIds);
+  saveStringSetStorage(ARCHIVED_CHAT_IDS_KEY, archivedChatIds);
+  saveStringSetStorage(MUTED_CHAT_IDS_KEY, mutedChatIds);
+  if (unreadCountsMap[oldId]) {
+    unreadCountsMap[newId] = (unreadCountsMap[newId] ?? 0) + unreadCountsMap[oldId];
+    delete unreadCountsMap[oldId];
+    saveUnreadCountsMap();
+  }
+  const oldDraftKey = `${oldProviderId}:${uuid}`;
+  const newDraftKey = `${newProviderId}:${uuid}`;
+  if (cueDirectDrafts[oldDraftKey]) {
+    const text = cueDirectDrafts[oldDraftKey];
+    delete cueDirectDrafts[oldDraftKey];
+    removePersistedComposerDraft(`direct:${oldDraftKey}`);
+    setDirectDraft(newDraftKey, text);
+  }
+  if (directAttachedFiles[oldDraftKey]) {
+    directAttachedFiles[newDraftKey] = directAttachedFiles[oldDraftKey];
+    delete directAttachedFiles[oldDraftKey];
+  }
+  const health = proxyHealthMap.get(oldDraftKey);
+  if (health) {
+    proxyHealthMap.delete(oldDraftKey);
+    proxyHealthMap.set(newDraftKey, health);
+  }
+}
+
 let showArchivedChats = false;
 // Stack v0.5.59: multi-select on the chat list (hold row -> Select).
 let chatSelectMode = false;
@@ -14187,6 +14342,7 @@ function renderWizardModal(state: ManagerSnapshot): string {
           </div>
         </div>
         <div class="modal-hint">${tHtml("每个账号自己的入口链接，可包含密钥；请勿分享。不会随同步发送。")} ${tHtml("链接可以是其他域名（如 OTP 链接），但必须使用 HTTPS。")}</div>
+        ${renderEndpointGroupRow("wizard", endpointSplitHost(state, choice.id, wiz.endpointDraft ?? ""), wiz.endpointGroupOwn !== false, false)}
         ` : ""}
       ` : ""}
       ${extFormHtml}
@@ -16370,6 +16526,7 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
               <button id="modal-endpoint-toggle" class="mini-btn" type="button" ${saving ? "disabled" : ""}>${modal.endpointVisible ? tHtml("隐藏") : tHtml("显示")}</button>
             </div>
             <div class="modal-hint">${tHtml("每个账号自己的入口链接，可包含密钥；请勿分享。不会随同步发送。")} ${tHtml("链接可以是其他域名（如 OTP 链接），但必须使用 HTTPS。")}${creating ? "" : ` ${tHtml("清空则回到站点入口。")}`}</div>
+            ${renderEndpointGroupRow("modal", endpointSplitHost(state, creating ? targetProvider.id : (currentAcc?.providerId ?? targetProvider.id), modal.endpointDraft ?? ""), modal.endpointGroupOwn !== false, !creating)}
           ` : ""}
           ${supportsProxy ? `
             ${pools.length > 0 ? `
@@ -31929,7 +32086,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
   document.querySelector<HTMLInputElement>("#wizard-endpoint")?.addEventListener("input", (ev) => {
     if (modal.kind !== "wizard") return;
     modal.endpointDraft = (ev.currentTarget as HTMLInputElement).value;
+    syncEndpointGroupRow(
+      "wizard",
+      modal.choice ? endpointSplitHost(state, modal.choice, modal.endpointDraft) : null,
+      modal,
+      false
+    );
   });
+  document
+    .querySelector<HTMLInputElement>("#wizard-endpoint-group-toggle")
+    ?.addEventListener("change", (ev) => {
+      if (modal.kind !== "wizard") return;
+      modal.endpointGroupOwn = (ev.currentTarget as HTMLInputElement).checked;
+    });
   document.querySelector("#wizard-endpoint-toggle")?.addEventListener("click", () => {
     if (modal.kind !== "wizard") return;
     modal.endpointVisible = !modal.endpointVisible;
@@ -32048,9 +32217,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         endpointUrl: categoryAllowsEndpoint(providerCategoryOf(state, choice.id))
           ? (modal.endpointDraft ?? "").trim() || undefined
           : undefined,
+        groupByEndpointHost: categoryAllowsEndpoint(providerCategoryOf(state, choice.id))
+          ? modal.endpointGroupOwn !== false
+          : undefined,
       });
       syncViewModeFromSnapshot(snap);
-      const added = snap.accounts.find((a) => a.providerId === choice.id && !before.has(a.uuid));
+      // Stack v0.5.80: the account may land under the endpoint
+      // host's own provider — find it by uuid, not chosen provider.
+      const added = snap.accounts.find((a) => !before.has(a.uuid));
       if (modal.kind === "wizard") {
         modal.step = 3;
         modal.addedProviderId = added?.providerId ?? choice.id;
@@ -32719,6 +32893,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     modal.endpointVisible = !modal.endpointVisible;
     render();
   });
+  document
+    .querySelector<HTMLInputElement>("#modal-endpoint-group-toggle")
+    ?.addEventListener("change", (ev) => {
+      if (modal.kind !== "add" && modal.kind !== "rename") return;
+      modal.endpointGroupOwn = (ev.currentTarget as HTMLInputElement).checked;
+    });
 
   document.querySelector("#modal-import-cookie-btn")?.addEventListener("click", async () => {
     const currentModal = modal;
@@ -33493,6 +33673,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         if (modal.kind === "add" || modal.kind === "rename") {
           if (input.id === "modal-endpoint-input") {
             modal.endpointDraft = input.value;
+            syncEndpointGroupRow(
+              "modal",
+              endpointSplitHost(
+                state,
+                modal.kind === "add" ? modal.providerId : modal.account.providerId,
+                input.value
+              ),
+              modal,
+              modal.kind === "rename"
+            );
           } else if (input.id === "modal-proxy-input") {
             modal.proxyDraft = input.value;
             modal.proxyTestResult = null;
@@ -33719,6 +33909,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             timezone,
             rawCookies: rawCookies || undefined,
             endpointUrl: endpointUrl || undefined,
+            groupByEndpointHost:
+              endpointUrl !== undefined
+                ? currentModal.endpointGroupOwn !== false
+                : undefined,
             proxyPoolId: proxyPoolId || undefined,
             proxyPoolNodeId: proxyPoolNodeId || undefined,
             proxyViaRelay,
@@ -33730,10 +33924,28 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             proxyUrl: proxyUrl ?? "",
             timezone,
             endpointUrl,
+            groupByEndpointHost:
+              endpointUrl !== undefined
+                ? currentModal.endpointGroupOwn !== false
+                : undefined,
             proxyPoolId: supportsProxy ? proxyPoolId ?? "" : undefined,
             proxyPoolNodeId: supportsProxy ? proxyPoolNodeId ?? "" : undefined,
             proxyViaRelay,
           });
+        if (saved && currentModal.kind === "rename") {
+          // Stack v0.5.80: endpoint-host grouping may have moved the
+          // account to a new provider — local keys follow it.
+          const moved = snapshot?.accounts.find(
+            (a) => a.uuid === currentModal.account.uuid
+          );
+          if (moved && moved.providerId !== currentModal.account.providerId) {
+            remapLocalAccountKeys(
+              currentModal.account.providerId,
+              moved.providerId,
+              moved.uuid
+            );
+          }
+        }
         if (
           saved &&
           currentModal.kind === "rename" &&
