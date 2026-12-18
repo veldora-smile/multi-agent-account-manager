@@ -617,8 +617,12 @@ let directTopicsError = "";
 let pendingScrollMessageId: string | null = null;
 /** Stack v0.5.75 tahap 5: after the next render, scroll the active
  * in-chat search mark to center (query commit / list tap / mode
- * switch). Prev/next are DOM-only and scroll directly. */
-let pendingChatSearchMarkScroll = false;
+ * switch). Prev/next are DOM-only and scroll directly.
+ * v0.5.77 tahap akhir (konflik 6): scoped — a direct modal over a
+ * group search must scroll/count ITS marks, never the group's
+ * behind it (both containers share .group-messages). */
+type ChatSearchScope = "group" | "direct";
+let pendingChatSearchMarkScroll: ChatSearchScope | null = null;
 let dashboardProviderFilter = "all";
 let dashboardStatusFilter: "all" | "alerts" | "available" = "all";
 let dashboardRefreshingAll = false;
@@ -889,6 +893,13 @@ interface ChatSearchState {
    * committed for (a changed query re-jumps to the newest). */
   activeFlat: number;
   committedQuery: string;
+  /** v0.5.77 tahap akhir (konflik 6): query holds the live draft
+   * (so a snapshot rebuild re-renders the typed text), but while
+   * queryDirty the list still shows committedQuery — a snapshot
+   * landing inside the debounce window must not commit the
+   * half-typed query or jump to its newest match mid-typing.
+   * The search flush render clears it before painting. */
+  queryDirty: boolean;
 }
 function freshChatSearchState(): ChatSearchState {
   return {
@@ -900,7 +911,12 @@ function freshChatSearchState(): ChatSearchState {
     activeOcc: 0,
     activeFlat: 0,
     committedQuery: "",
+    queryDirty: false,
   };
+}
+/** The query the message list actually reflects right now. */
+function effectiveChatSearchQuery(state: ChatSearchState): string {
+  return state.queryDirty ? state.committedQuery : state.query;
 }
 const groupChatSearch = freshChatSearchState();
 const directChatSearch = freshChatSearchState();
@@ -914,6 +930,7 @@ function closeChatSearch(state: ChatSearchState): void {
 }
 function clearChatSearchQuery(state: ChatSearchState): void {
   state.query = "";
+  state.queryDirty = false;
   state.mode = "navigate";
   state.activeMsgId = null;
   state.activeOcc = 0;
@@ -1716,6 +1733,96 @@ function noteChatListScroll(el: HTMLElement): void {
   );
 }
 
+/** v0.5.77 tahap akhir (konflik 6): smooth-scroll ownership.
+ * Search navigate / pending-mark jump / jump-to-bottom pill run a
+ * smooth scrollIntoView/scrollTo with no owner: a wholesale render
+ * mid-animation restored the captured mid-flight pixel (destination
+ * lost), and a stream patch read the stale cached atBottom (true
+ * from before the navigate) and pinned the bottom against the
+ * navigate. The owner record is keyed by chat scroll key (survives
+ * the wholesale node swap): while it lives, save/restore re-issue
+ * the destination instead of the pixel, patches skip their
+ * pin/compensate for that list, and atBottom is refreshed from the
+ * real position when ownership ends (scrollend or timeout). A
+ * finger/wheel on the list cancels ownership — the user takes over. */
+interface SmoothScrollOwner {
+  kind: "search" | "bottom";
+  msgId: string | null;
+  untilMs: number;
+  timer: number;
+}
+const smoothScrollOwners = new Map<string, SmoothScrollOwner>();
+const SMOOTH_SCROLL_OWNER_MS = 700;
+function smoothScrollOwnerActive(key: string): SmoothScrollOwner | null {
+  const owner = smoothScrollOwners.get(key);
+  if (!owner) return null;
+  if (Date.now() > owner.untilMs) {
+    endSmoothScrollOwnership(key);
+    return null;
+  }
+  return owner;
+}
+function beginSmoothScrollOwnership(
+  listEl: HTMLElement,
+  kind: SmoothScrollOwner["kind"],
+  msgId: string | null = null
+): void {
+  const key = listEl.dataset.chatScrollKey;
+  if (!key) return;
+  const prev = smoothScrollOwners.get(key);
+  if (prev) window.clearTimeout(prev.timer);
+  const timer = window.setTimeout(() => {
+    endSmoothScrollOwnership(key);
+  }, SMOOTH_SCROLL_OWNER_MS);
+  smoothScrollOwners.set(key, {
+    kind,
+    msgId,
+    untilMs: Date.now() + SMOOTH_SCROLL_OWNER_MS,
+    timer,
+  });
+  // The cached atBottom describes where the list WAS, not where
+  // this scroll is going; a patch must not pin against it. The
+  // real value is re-noted when ownership ends.
+  if (kind === "search") chatListAtBottom.set(listEl, false);
+}
+function endSmoothScrollOwnership(key: string): void {
+  const owner = smoothScrollOwners.get(key);
+  if (!owner) return;
+  window.clearTimeout(owner.timer);
+  smoothScrollOwners.delete(key);
+  const el = document.querySelector<HTMLElement>(
+    `.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`
+  );
+  if (el?.isConnected) {
+    noteChatListScroll(el);
+    syncJumpPillForScroller(el);
+  }
+}
+/** Re-issue an owned destination after a wholesale rebuild
+ * replaced the container mid-animation. Returns false when the
+ * target vanished (caller falls back to the pixel restore). */
+function reissueSmoothScrollOwnership(
+  listEl: HTMLElement,
+  owner: SmoothScrollOwner
+): boolean {
+  if (owner.kind === "bottom") {
+    listEl.scrollTo({ top: listEl.scrollHeight, behavior: scrollBehavior() });
+    beginSmoothScrollOwnership(listEl, "bottom");
+    return true;
+  }
+  const mark = listEl.querySelector<HTMLElement>(".search-mark.is-active");
+  const row = owner.msgId
+    ? listEl.querySelector<HTMLElement>(
+        `.group-msg[data-msg-id="${CSS.escape(owner.msgId)}"]`
+      )
+    : null;
+  const target = mark ?? row;
+  if (!target) return false;
+  target.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
+  beginSmoothScrollOwnership(listEl, "search", owner.msgId);
+  return true;
+}
+
 /** Stack v0.5.76 tahap 4: scroll-anchor compensation for in-place
  * patches. A bubble growing/shrinking ABOVE the viewport (stream
  * chunk, terminal fold) used to shift the row the user is reading
@@ -1883,12 +1990,14 @@ function flushStreamBubblePatches(): void {
     // Tahap 5: the patch carries the active search query (else
     // highlight flickers off every chunk) and paintKey includes
     // it (else a query change alone would skip the repaint).
+    // Konflik 6: the EFFECTIVE query — a half-typed draft must not
+    // repaint highlights (or the count) before its debounce flush.
     const searchQuery = job.gid
       ? groupChatSearch.open && groupChatSearch.scopeKey === `group:${job.gid}`
-        ? groupChatSearch.query
+        ? effectiveChatSearchQuery(groupChatSearch)
         : ""
       : directChatSearch.open
-        ? directChatSearch.query
+        ? effectiveChatSearchQuery(directChatSearch)
         : "";
     const paintKey = `${job.terminal ? "md" : "plain"}:${contentHash(job.content)}:${searchQuery}`;
     if (streamPaintedKey.get(el) === paintKey) continue;
@@ -1930,7 +2039,15 @@ function flushStreamBubblePatches(): void {
     if (job.listEl?.isConnected) listsToScroll.add(job.listEl);
   }
   for (const listEl of listsToScroll) {
+    // Konflik 6: count/active re-sync to the marks this patch just
+    // repainted (terminal fold included — it flushes through here),
+    // scoped to this container only.
+    refreshChatSearchCountAfterPatch(listEl);
     const scrollKey = listEl.dataset.chatScrollKey ?? "";
+    // Konflik 6: a smooth navigate/jump owns this list — pinning
+    // the bottom from the stale cached atBottom (or compensating
+    // the anchor) would fight the animation to its destination.
+    if (smoothScrollOwnerActive(scrollKey)) continue;
     let atBottom = chatListAtBottom.get(listEl);
     if (atBottom === undefined) {
       // No scroll event seen for this list yet (fresh render):
@@ -2487,31 +2604,56 @@ interface GlobalSearchHit {
 
 /** Stack v0.5.75 tahap 5: prev/next/list controls for one chat
  * search scope. Prev/next are DOM-only; list toggles mode. */
-function bindChatSearchControls(scope: "group" | "direct", state: ChatSearchState): void {
+function bindChatSearchControls(scope: ChatSearchScope, state: ChatSearchState): void {
   document.querySelector(`#${scope}-search-prev-btn`)?.addEventListener("click", () => {
-    navigateChatSearch(state, -1);
+    navigateChatSearch(scope, state, -1);
   });
   document.querySelector(`#${scope}-search-next-btn`)?.addEventListener("click", () => {
-    navigateChatSearch(state, 1);
+    navigateChatSearch(scope, state, 1);
   });
   document.querySelector(`#${scope}-search-list-btn`)?.addEventListener("click", () => {
     state.mode = state.mode === "list" ? "navigate" : "list";
     if (state.mode === "navigate" && state.activeMsgId) {
-      pendingChatSearchMarkScroll = true;
+      pendingChatSearchMarkScroll = scope;
     }
     rerenderPreservingScroll();
   });
 }
 
 /** Enter handler for chat search: navigate, or leave list mode. */
-function chatSearchEnter(state: ChatSearchState, shiftKey: boolean): void {
+function chatSearchEnter(
+  scope: ChatSearchScope,
+  state: ChatSearchState,
+  shiftKey: boolean
+): void {
   if (state.mode === "list") {
     state.mode = "navigate";
-    if (state.activeMsgId) pendingChatSearchMarkScroll = true;
+    if (state.activeMsgId) pendingChatSearchMarkScroll = scope;
     rerenderPreservingScroll();
     return;
   }
-  navigateChatSearch(state, shiftKey ? -1 : 1);
+  navigateChatSearch(scope, state, shiftKey ? -1 : 1);
+}
+
+/** Konflik 6: the ONE container a search scope owns. Group stage
+ * and direct modal both render .group-messages; the direct modal
+ * sits OVER the group stage, so every document-wide mark query
+ * counted/scrolled the group's marks behind it. Containers are
+ * stamped data-chat-search-container at render; the spotlight
+ * clone lives outside both and is never counted. */
+function chatSearchContainer(scope: ChatSearchScope): HTMLElement | null {
+  // Last in document order = topmost layer (modal renders after
+  // the stage it covers).
+  const all = document.querySelectorAll<HTMLElement>(
+    `.group-messages[data-chat-search-container="${scope}"]`
+  );
+  return all[all.length - 1] ?? null;
+}
+function chatSearchCountEl(scope: ChatSearchScope): HTMLElement | null {
+  const all = document.querySelectorAll<HTMLElement>(
+    `[data-chat-search-count="${scope}"]`
+  );
+  return all[all.length - 1] ?? null;
 }
 
 /** Stack v0.5.73 tahap 5: highlight every occurrence of the search
@@ -2652,11 +2794,18 @@ function computeChatSearchMatches(
  * vanished active message clamps to the nearest surviving
  * occurrence; new messages never steal the active spot. */
 function resolveChatSearchActive(
+  scope: ChatSearchScope,
   state: ChatSearchState,
   matches: ChatSearchMsgMatch[]
 ): { total: number; activeFlat: number } {
   const total = matches.reduce((n, m) => n + m.occCount, 0);
-  if (!state.query.trim()) {
+  // Konflik 6: resolve against the EFFECTIVE query. While a draft
+  // is dirty this equals committedQuery, so a snapshot render
+  // inside the debounce window neither commits the half-typed
+  // query nor arms the jump; the flush render (dirty cleared)
+  // commits and jumps exactly once.
+  const effectiveQuery = effectiveChatSearchQuery(state);
+  if (!effectiveQuery.trim()) {
     state.committedQuery = "";
     state.activeMsgId = null;
     state.activeOcc = 0;
@@ -2664,19 +2813,19 @@ function resolveChatSearchActive(
     return { total: 0, activeFlat: 0 };
   }
   if (total === 0) {
-    state.committedQuery = state.query;
+    state.committedQuery = effectiveQuery;
     state.activeMsgId = null;
     state.activeOcc = 0;
     state.activeFlat = 0;
     return { total: 0, activeFlat: 0 };
   }
-  if (state.committedQuery !== state.query) {
-    state.committedQuery = state.query;
+  if (state.committedQuery !== effectiveQuery) {
+    state.committedQuery = effectiveQuery;
     const last = matches[matches.length - 1];
     state.activeMsgId = last.msgId;
     state.activeOcc = last.occCount - 1;
     state.activeFlat = total - 1;
-    if (state.mode === "navigate") pendingChatSearchMarkScroll = true;
+    if (state.mode === "navigate") pendingChatSearchMarkScroll = scope;
     return { total, activeFlat: state.activeFlat };
   }
   let flat = 0;
@@ -2728,14 +2877,29 @@ function markActiveInRowHtml(html: string, msgId: string, occ: number): string {
   );
 }
 
+/** Pure: clamp a flattened active index into [0, total). */
+function clampSearchActiveFlat(activeFlat: number, total: number): number {
+  if (total <= 0) return 0;
+  return Math.min(Math.max(activeFlat, 0), total - 1);
+}
+
 /** Prev/next, DOM-only: toggle mark/ring classes, update the
  * count, scroll the mark to center. No wholesale render, so IME,
  * scroll anchor, and streaming are untouched. Wraps around. The
- * DOM marks are the truth here (count re-syncs to them). */
-function navigateChatSearch(state: ChatSearchState, dir: 1 | -1): void {
-  const marks = [
-    ...document.querySelectorAll<HTMLElement>(".group-messages .search-mark"),
-  ];
+ * DOM marks are the truth here (count re-syncs to them).
+ * Konflik 6: marks/ring/count are scoped to this scope's own
+ * container — a direct modal over a group search no longer steps
+ * through (or counts) the group's marks behind it, and the smooth
+ * scroll takes ownership so a patch/wholesale cannot cancel it. */
+function navigateChatSearch(
+  scope: ChatSearchScope,
+  state: ChatSearchState,
+  dir: 1 | -1
+): void {
+  if (state.mode !== "navigate") return;
+  const container = chatSearchContainer(scope);
+  if (!container) return;
+  const marks = [...container.querySelectorAll<HTMLElement>(".search-mark")];
   if (marks.length === 0) return;
   const cur = marks.findIndex((m) => m.classList.contains("is-active"));
   const next =
@@ -2747,19 +2911,65 @@ function navigateChatSearch(state: ChatSearchState, dir: 1 | -1): void {
   marks.forEach((m) => m.classList.remove("is-active"));
   const mark = marks[next];
   mark.classList.add("is-active");
-  document
-    .querySelectorAll(".group-messages .group-msg.is-search-hit")
+  container
+    .querySelectorAll(".group-msg.is-search-hit")
     .forEach((row) => row.classList.remove("is-search-hit"));
   const row = mark.closest<HTMLElement>(".group-msg[data-msg-id]");
   row?.classList.add("is-search-hit");
-  const countEl = document.querySelector<HTMLElement>("[data-chat-search-count]");
+  const countEl = chatSearchCountEl(scope);
   if (countEl) countEl.textContent = t("{0} of {1}", next + 1, marks.length);
   state.activeFlat = next;
   if (row) {
     state.activeMsgId = row.dataset.msgId ?? null;
     state.activeOcc = [...row.querySelectorAll(".search-mark")].indexOf(mark);
   }
+  beginSmoothScrollOwnership(container, "search", state.activeMsgId);
   mark.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
+}
+
+/** Konflik 6: after an in-place stream/terminal patch repainted a
+ * bubble, the search count + active mark in THAT container are
+ * stale (matches grew/shrank, the active occurrence may have
+ * vanished with the fold). Re-sync from the container's own DOM
+ * marks: keep the surviving .is-active, else clamp the flattened
+ * index to the nearest surviving mark. List mode is skipped —
+ * its snippet marks are not navigate occurrences. */
+function refreshChatSearchCountAfterPatch(container: HTMLElement): void {
+  const scope = container.dataset.chatSearchContainer as
+    | ChatSearchScope
+    | undefined;
+  if (scope !== "group" && scope !== "direct") return;
+  const state = scope === "group" ? groupChatSearch : directChatSearch;
+  if (!state.open || state.mode !== "navigate") return;
+  if (!effectiveChatSearchQuery(state).trim()) return;
+  const marks = [...container.querySelectorAll<HTMLElement>(".search-mark")];
+  let activeIdx = marks.findIndex((m) => m.classList.contains("is-active"));
+  if (activeIdx < 0 && marks.length > 0) {
+    activeIdx = clampSearchActiveFlat(state.activeFlat, marks.length);
+    marks[activeIdx].classList.add("is-active");
+    const row = marks[activeIdx].closest<HTMLElement>(
+      ".group-msg[data-msg-id]"
+    );
+    container
+      .querySelectorAll(".group-msg.is-search-hit")
+      .forEach((r) => r.classList.remove("is-search-hit"));
+    row?.classList.add("is-search-hit");
+    if (row) {
+      state.activeMsgId = row.dataset.msgId ?? null;
+      state.activeOcc = [...row.querySelectorAll(".search-mark")].indexOf(
+        marks[activeIdx]
+      );
+    }
+  }
+  if (marks.length > 0) state.activeFlat = activeIdx;
+  const countEl = chatSearchCountEl(scope);
+  if (countEl) {
+    countEl.textContent = t(
+      "{0} of {1}",
+      marks.length === 0 ? 0 : activeIdx + 1,
+      marks.length
+    );
+  }
 }
 
 const ICON_SEARCH_LIST = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/></svg>`;
@@ -2767,19 +2977,21 @@ const ICON_SEARCH_LIST = `<svg width="15" height="15" viewBox="0 0 24 24" fill="
 /** The shared chat search row (grup + direct/API/CLI identical):
  * [‹ close][pill field with ×][count][‹ prev][next ›][list]. */
 function renderChatSearchRow(opts: {
-  scope: "group" | "direct";
+  scope: ChatSearchScope;
   state: ChatSearchState;
   placeholder: string;
   total: number;
   activeFlat: number;
 }): string {
   const { scope, state } = opts;
-  const q = state.query.trim();
+  // Count visibility follows the effective (committed) query;
+  // the input itself still shows the live draft.
+  const q = effectiveChatSearchQuery(state).trim();
   const navDisabled = opts.total === 0 || state.mode === "list" ? "disabled" : "";
   return `<div class="stack-search-row stack-search-row--chat">
       <button id="${scope}-search-clear-btn" class="stack-search-close" type="button" aria-label="${tHtml("关闭")}" title="${tHtml("关闭")}">${ICON_BACK}</button>
       ${renderSearchBar({ id: `${scope}-search-input`, value: state.query, placeholder: opts.placeholder, variant: "chat", clearId: `${scope}-search-query-clear-btn` })}
-      ${q ? `<span class="stack-search-count" data-chat-search-count>${escapeHtml(t("{0} of {1}", opts.total === 0 ? 0 : opts.activeFlat + 1, opts.total))}</span>` : ""}
+      ${q ? `<span class="stack-search-count" data-chat-search-count="${scope}">${escapeHtml(t("{0} of {1}", opts.total === 0 ? 0 : opts.activeFlat + 1, opts.total))}</span>` : ""}
       <button id="${scope}-search-prev-btn" class="stack-search-nav-btn" type="button" aria-label="${escapeHtml(t("Previous result"))}" title="${escapeHtml(t("Previous result"))}" ${navDisabled}>‹</button>
       <button id="${scope}-search-next-btn" class="stack-search-nav-btn" type="button" aria-label="${escapeHtml(t("Next result"))}" title="${escapeHtml(t("Next result"))}" ${navDisabled}>›</button>
       <button id="${scope}-search-list-btn" class="stack-search-nav-btn ${state.mode === "list" ? "active" : ""}" type="button" aria-label="${escapeHtml(t(state.mode === "list" ? "Show as conversation" : "Show as list"))}" title="${escapeHtml(t(state.mode === "list" ? "Show as conversation" : "Show as list"))}" aria-pressed="${state.mode === "list" ? "true" : "false"}">${ICON_SEARCH_LIST}</button>
@@ -2789,25 +3001,26 @@ function renderChatSearchRow(opts: {
 /** Mode list: one deduped row per matching message, badge ×N,
  * tap jumps back to navigate at that message's first match. */
 function renderChatSearchList(
-  scope: "group" | "direct",
+  scope: ChatSearchScope,
   state: ChatSearchState,
   matches: ChatSearchMsgMatch[]
 ): string {
+  const effectiveQuery = effectiveChatSearchQuery(state);
   if (matches.length === 0) {
     return `<div class="group-empty-chat">
       <div class="group-empty-title">${tHtml("未找到匹配消息")}</div>
-      <div class="group-empty-desc">${tHtml("关键词「{0}」无命中结果。", escapeHtml(state.query))}</div>
+      <div class="group-empty-desc">${tHtml("关键词「{0}」无命中结果。", escapeHtml(effectiveQuery))}</div>
     </div>`;
   }
   return `<div class="chat-search-list">${matches
     .map(
       (m) => `<button class="wx-search-hit-row" type="button" data-chat-search-hit="${escapeHtml(m.msgId)}" data-chat-search-scope="${scope}">
         <div class="wx-search-hit-top">
-          <span class="wx-search-hit-name">${highlightSearchText(m.senderName, state.query, 1, 1)}</span>
+          <span class="wx-search-hit-name">${highlightSearchText(m.senderName, effectiveQuery, 1, 1)}</span>
           <span class="wx-search-hit-time">${escapeHtml(formatShortTime(m.createdAtMs > 0 ? m.createdAtMs : Date.now()))}</span>
           ${m.occCount > 1 ? `<span class="chat-search-hit-badge">×${m.occCount}</span>` : ""}
         </div>
-        <div class="wx-search-hit-snippet">${highlightSearchText(m.snippet, state.query, 1)}</div>
+        <div class="wx-search-hit-snippet">${highlightSearchText(m.snippet, effectiveQuery, 1)}</div>
       </button>`
     )
     .join("")}</div>`;
@@ -7110,7 +7323,7 @@ const forceChatScrollBottomKeys = new Set<string>();
 function groupChatScrollKey(groupId: string): string {
   const searching =
     groupChatSearch.open &&
-    groupChatSearch.query.trim() !== "" &&
+    effectiveChatSearchQuery(groupChatSearch).trim() !== "" &&
     groupChatSearch.scopeKey === `group:${groupId}`;
   return `group:${groupId}${searching ? (groupChatSearch.mode === "list" ? ":search-list" : ":search") : ""}`;
 }
@@ -7126,7 +7339,7 @@ function directChatScrollKey(providerId: string, uuid: string): string {
   const topic = rec?.activeTopicId || "__current__";
   const searching =
     directChatSearch.open &&
-    directChatSearch.query.trim() !== "" &&
+    effectiveChatSearchQuery(directChatSearch).trim() !== "" &&
     directChatSearch.scopeKey === `direct:${providerId}:${uuid}:${topic}`;
   return `direct:${providerId}:${uuid}:topic:${topic}${searching ? (directChatSearch.mode === "list" ? ":search-list" : ":search") : ""}`;
 }
@@ -7137,6 +7350,28 @@ const chatJumpPillCounts: Record<string, { total: number; count: number }> =
   {};
 const chatJumpPillJumpingUntil = new Map<string, number>();
 
+/** Pure: jump-pill new-message count from the REAL message total.
+ * Konflik 9: callers used to pass the search-list match total in
+ * list mode, so a query change (matches 3 -> 40) counted as 37
+ * "new messages". The total is always messages.length now.
+ * Node-tested. */
+function updateJumpPillCount(
+  st: { total: number; count: number },
+  totalMessages: number,
+  atBottom: boolean
+): { total: number; count: number } {
+  if (atBottom) return { total: totalMessages, count: 0 };
+  if (totalMessages > st.total) {
+    return {
+      total: totalMessages,
+      count: st.count + (totalMessages - st.total),
+    };
+  }
+  return {
+    total: totalMessages,
+    count: Math.min(st.count, totalMessages),
+  };
+}
 function renderChatJumpPillHtml(key: string, totalMessages: number): string {
   const saved = chatScrollStates[key];
   const atBottom =
@@ -7146,16 +7381,9 @@ function renderChatJumpPillHtml(key: string, totalMessages: number): string {
     st = { total: totalMessages, count: 0 };
     chatJumpPillCounts[key] = st;
   }
-  if (atBottom) {
-    st.count = 0;
-    st.total = totalMessages;
-  } else if (totalMessages > st.total) {
-    st.count += totalMessages - st.total;
-    st.total = totalMessages;
-  } else {
-    st.total = totalMessages;
-    if (st.count > totalMessages) st.count = totalMessages;
-  }
+  const next = updateJumpPillCount(st, totalMessages, atBottom);
+  st.total = next.total;
+  st.count = next.count;
   // Always rendered (hidden at bottom) so the scroll listener can
   // show it the moment the user scrolls up, without a render.
   return `<button class="chat-jump-bottom-pill${atBottom ? " is-hidden" : ""}" data-jump-bottom-key="${escapeHtml(key)}" type="button" aria-label="${tHtml("回到底部")}">${ICON_CHEVRON_DOWN}<span class="chat-jump-bottom-count"${st.count > 0 ? "" : " hidden"}>${st.count > 99 ? "99+" : st.count}</span></button>`;
@@ -12615,6 +12843,10 @@ function saveChatMessageScrollPositions(): void {
     const key = msgEl.dataset.chatScrollKey;
     if (!key || msgEl.clientHeight <= 0) return;
     captureVisibleMsgRowHeights(msgEl);
+    // Konflik 6: mid smooth navigate/jump the live pixel is
+    // neither the origin nor the destination — keep the saved
+    // state; restore re-issues the owned destination instead.
+    if (smoothScrollOwnerActive(key)) return;
     const atBottom = msgEl.scrollHeight - msgEl.scrollTop - msgEl.clientHeight <= 64;
     // Tahap 7 anchor: topmost visible message (binary search by
     // rect bottom) + offset from the container top. Only needed
@@ -12663,6 +12895,11 @@ function restoreChatMessageScrollPositions(): void {
     const key = msgEl.dataset.chatScrollKey;
     if (!key) return;
     const saved = chatScrollStates[key];
+    const owner = smoothScrollOwnerActive(key);
+    if (owner && reissueSmoothScrollOwnership(msgEl, owner)) {
+      return;
+    }
+    if (owner) endSmoothScrollOwnership(key);
     const forceBottom = forceChatScrollBottomKeys.has(key);
     if (forceBottom || !saved || saved.atBottom) {
       msgEl.scrollTop = msgEl.scrollHeight;
@@ -12707,9 +12944,16 @@ function restoreChatMessageScrollPositions(): void {
   });
   if (pendingScrollMessageId) {
     const targetId = pendingScrollMessageId;
-    const hitEl = document.querySelector<HTMLElement>(`.group-msg[data-msg-id="${CSS.escape(targetId)}"]`);
+    // Konflik 6: a direct modal renders after (over) the group
+    // stage — the LAST matching row is the topmost layer's.
+    const hitRows = document.querySelectorAll<HTMLElement>(
+      `.group-messages .group-msg[data-msg-id="${CSS.escape(targetId)}"]`
+    );
+    const hitEl = hitRows[hitRows.length - 1] ?? null;
     if (hitEl) {
       pendingScrollMessageId = null;
+      const hitList = hitEl.closest<HTMLElement>(".group-messages");
+      if (hitList) beginSmoothScrollOwnership(hitList, "search", targetId);
       hitEl.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
       hitEl.classList.add("is-search-hit");
       window.setTimeout(() => {
@@ -12726,19 +12970,30 @@ function restoreChatMessageScrollPositions(): void {
     }
   }
   if (pendingChatSearchMarkScroll) {
-    const mark = document.querySelector<HTMLElement>(
-      ".group-messages .search-mark.is-active"
+    const scope = pendingChatSearchMarkScroll;
+    const container = chatSearchContainer(scope);
+    const mark = container?.querySelector<HTMLElement>(
+      ".search-mark.is-active"
     );
-    if (mark) {
-      pendingChatSearchMarkScroll = false;
-      mark.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
+    if (container && mark) {
+      pendingChatSearchMarkScroll = null;
       const row = mark.closest<HTMLElement>(".group-msg[data-msg-id]");
+      beginSmoothScrollOwnership(
+        container,
+        "search",
+        row?.dataset.msgId ?? null
+      );
+      mark.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
       if (row) {
         row.classList.add("is-search-hit");
         window.setTimeout(() => row.classList.remove("is-search-hit"), 2200);
       }
-    } else if (document.querySelector(".group-messages")) {
-      pendingChatSearchMarkScroll = false;
+    } else if (container) {
+      // This scope's stage rendered without the mark (deleted /
+      // beyond cap / list mode) — drop within this render. No
+      // container for THIS scope yet keeps it pending, even if
+      // the other scope's stage is on screen behind a modal.
+      pendingChatSearchMarkScroll = null;
     }
   }
 }
@@ -18425,7 +18680,9 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
     directChatSearch,
     `direct:${cfg.providerId}:${cfg.uuid}:${directChat?.activeTopicId || "__current__"}`
   );
-  const q = directChatSearch.open ? directChatSearch.query.trim().toLowerCase() : "";
+  const q = directChatSearch.open
+    ? effectiveChatSearchQuery(directChatSearch).trim().toLowerCase()
+    : "";
   // Tahap 5: navigate mode keeps the FULL history (no filter);
   // matches are computed over displayed text (direct user =
   // displayText without inline file bodies, name only where the
@@ -18442,12 +18699,18 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
           rawText: m.status === "streaming",
           createdAtMs: m.createdAtMs,
         })),
-        directChatSearch.query
+        effectiveChatSearchQuery(directChatSearch)
       )
     : [];
-  const directSearchResolved = resolveChatSearchActive(directChatSearch, directMatches);
+  const directSearchResolved = resolveChatSearchActive(
+    "direct",
+    directChatSearch,
+    directMatches
+  );
   const directMatchedIds = new Set(directMatches.map((m) => m.msgId));
-  const directSearchQuery = directChatSearch.open ? directChatSearch.query : "";
+  const directSearchQuery = directChatSearch.open
+    ? effectiveChatSearchQuery(directChatSearch)
+    : "";
   const draftKey = `${cfg.providerId}:${cfg.uuid}`;
   const draftVal = cueDirectDrafts[draftKey] ?? "";
   const attached = directAttachedFiles[draftKey] ?? [];
@@ -18888,7 +19151,7 @@ function renderDirectChatShell(state: ManagerSnapshot, cfg: DirectShellConfig): 
       ${directChatSearch.open && !isMobile ? `<div class="stack-search-bar-under">${directSearchRowHtml}</div>` : ""}
       ${cfg.drawerHtml ?? ""}
       ${cueStageError ? `<div class="update-error-box cue-direct-err" role="alert">${escapeHtml(cueStageError)}</div>` : ""}
-      <div class="chat-messages-wrap"><div class="group-messages" data-chat-scroll-key="${escapeHtml(directChatScrollKey(cfg.providerId, cfg.uuid))}">${msgsHtmlWithActive}</div>${renderChatJumpPillHtml(directChatScrollKey(cfg.providerId, cfg.uuid), directChatSearch.mode === "list" && q ? directMatches.length : messages.length)}</div>
+      <div class="chat-messages-wrap"><div class="group-messages" data-chat-search-container="direct" data-chat-scroll-key="${escapeHtml(directChatScrollKey(cfg.providerId, cfg.uuid))}">${msgsHtmlWithActive}</div>${renderChatJumpPillHtml(directChatScrollKey(cfg.providerId, cfg.uuid), messages.length)}</div>
       <div class="group-composer cue-direct-composer">
         ${
           // Stack v0.5.45 (B6-long-press): reply-quote preview above
@@ -21734,7 +21997,9 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
   const canPinRound = Boolean(getLatestRoundCompletedReplies(state, activeGroup));
 
   ensureChatSearchScope(groupChatSearch, `group:${activeGroup.id}`);
-  const groupQ = groupChatSearch.open ? groupChatSearch.query.trim().toLowerCase() : "";
+  const groupQ = groupChatSearch.open
+    ? effectiveChatSearchQuery(groupChatSearch).trim().toLowerCase()
+    : "";
   // Tahap 5: full history stays rendered (navigate, not filter);
   // matches over displayed text + sender name (1 occurrence).
   const visibleGroupMessages = activeGroup.messages;
@@ -21749,12 +22014,18 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
           rawText: m.status === "streaming",
           createdAtMs: m.createdAtMs,
         })),
-        groupChatSearch.query
+        effectiveChatSearchQuery(groupChatSearch)
       )
     : [];
-  const groupSearchResolved = resolveChatSearchActive(groupChatSearch, groupMatches);
+  const groupSearchResolved = resolveChatSearchActive(
+    "group",
+    groupChatSearch,
+    groupMatches
+  );
   const groupMatchedIds = new Set(groupMatches.map((m) => m.msgId));
-  const groupSearchQuery = groupChatSearch.open ? groupChatSearch.query : "";
+  const groupSearchQuery = groupChatSearch.open
+    ? effectiveChatSearchQuery(groupChatSearch)
+    : "";
 
   let prevGroupMsgMs: number | null = null;
   // Stack v0.5.25 (F10): first paint of a group seeds the seen set so
@@ -22436,7 +22707,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
         mobile — the active mode lives as a pill in the header; tapping it
         opens the mode bottom sheet (modal "group-mode"). */ ""}
       ${groupChatSearch.open && !isMobile ? `<div class="stack-search-bar-under">${groupSearchRowHtml}</div>` : ""}
-      <div class="chat-messages-wrap"><div class="group-messages" data-chat-scroll-key="${escapeHtml(groupChatScrollKey(activeGroup.id))}">${readyBannerHtml}${groupChatSearch.open && groupChatSearch.mode === "navigate" && groupChatSearch.activeMsgId ? markActiveInRowHtml(msgsHtml, groupChatSearch.activeMsgId, groupChatSearch.activeOcc) : msgsHtml}</div>${renderChatJumpPillHtml(groupChatScrollKey(activeGroup.id), groupChatSearch.mode === "list" && groupQ ? groupMatches.length : visibleGroupMessages.length)}</div>
+      <div class="chat-messages-wrap"><div class="group-messages" data-chat-search-container="group" data-chat-scroll-key="${escapeHtml(groupChatScrollKey(activeGroup.id))}">${readyBannerHtml}${groupChatSearch.open && groupChatSearch.mode === "navigate" && groupChatSearch.activeMsgId ? markActiveInRowHtml(msgsHtml, groupChatSearch.activeMsgId, groupChatSearch.activeOcc) : msgsHtml}</div>${renderChatJumpPillHtml(groupChatScrollKey(activeGroup.id), visibleGroupMessages.length)}</div>
       <div class="group-composer ${!isMobile ? "wx-group-composer" : ""}">
         ${
           !isMobile
@@ -22912,7 +23183,7 @@ function streamingOnlyChanges(
         // bubble, the long-press sheet holding it, and Review
         // stage collapse (this message collapsing, or earlier
         // draft/review rows collapsing because this is the final).
-        if (groupChatSearch.open && groupChatSearch.query.trim()) {
+        if (groupChatSearch.open && effectiveChatSearchQuery(groupChatSearch).trim()) {
           return false;
         }
         if (textSelectMode?.msgId === nm.id) return false;
@@ -23124,9 +23395,34 @@ function patchTerminalBubbleInPlace(
     .querySelector(".group-bubble.assistant")
     ?.classList.remove("needs-auth", "has-error");
   const foldKey = `group:${gid}:${msg.id}`;
+  // Konflik 6: folding must not clip active search marks. The
+  // wholesale render keeps a matched bubble unfolded
+  // (eligible: q === "" || !matched); the terminal patch used to
+  // fold unconditionally, hiding the very mark the user navigated
+  // to when a long reply finished streaming.
+  const searchQuery =
+    groupChatSearch.open && groupChatSearch.scopeKey === `group:${gid}`
+      ? effectiveChatSearchQuery(groupChatSearch)
+      : "";
+  const searchMatched =
+    searchQuery.trim() !== "" &&
+    computeChatSearchMatches(
+      [
+        {
+          msgId: msg.id,
+          senderName: snapshot
+            ? resolveGroupMessageSenderName(snapshot, msg)
+            : "",
+          nameVisible: msg.role !== "user",
+          text: msg.content,
+          createdAtMs: msg.createdAtMs,
+        },
+      ],
+      searchQuery
+    ).length > 0;
   const foldState = decideLongMsgFold(
     msg.content.length,
-    true,
+    !searchMatched,
     expandedLongMsgIds.has(foldKey)
   );
   textEl.parentElement
@@ -23153,7 +23449,9 @@ function patchTerminalBubbleInPlace(
   // Fold shrinks the bubble after the markdown flush pinned the
   // bottom — re-pin so a bottom reader stays at the bottom.
   const scrollKey = listEl.dataset.chatScrollKey ?? "";
-  if (
+  if (smoothScrollOwnerActive(scrollKey)) {
+    // Smooth navigate/jump owns the list (konflik 6).
+  } else if (
     chatListAtBottom.get(listEl) ||
     forceChatScrollBottomKeys.has(scrollKey)
   ) {
@@ -24067,6 +24365,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         `.group-messages[data-chat-scroll-key="${CSS.escape(key)}"]`
       );
       if (list) {
+        beginSmoothScrollOwnership(list, "bottom");
         list.scrollTo({
           top: list.scrollHeight,
           behavior: scrollBehavior(),
@@ -24497,7 +24796,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     state.activeMsgId = msgId;
     state.activeOcc = 0;
     state.committedQuery = state.query;
-    pendingChatSearchMarkScroll = true;
+    state.queryDirty = false;
+    pendingChatSearchMarkScroll =
+      btn.dataset.chatSearchScope === "direct" ? "direct" : "group";
     rerenderPreservingScroll();
   });
 
@@ -27147,9 +27448,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     {
       apply: (value) => {
         groupChatSearch.query = value;
+        groupChatSearch.queryDirty =
+          value !== groupChatSearch.committedQuery;
       },
       current: () => groupChatSearch.query,
-      onEnter: (shiftKey) => chatSearchEnter(groupChatSearch, shiftKey),
+      // The flush render is the commit point for the draft.
+      render: () => {
+        groupChatSearch.queryDirty = false;
+        rerenderPreservingScroll();
+      },
+      onEnter: (shiftKey) => chatSearchEnter("group", groupChatSearch, shiftKey),
     }
   );
   bindChatSearchControls("group", groupChatSearch);
@@ -30000,9 +30308,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       {
         apply: (value) => {
           directChatSearch.query = value;
+          directChatSearch.queryDirty =
+            value !== directChatSearch.committedQuery;
         },
         current: () => directChatSearch.query,
-        onEnter: (shiftKey) => chatSearchEnter(directChatSearch, shiftKey),
+        render: () => {
+          directChatSearch.queryDirty = false;
+          rerenderPreservingScroll();
+        },
+        onEnter: (shiftKey) =>
+          chatSearchEnter("direct", directChatSearch, shiftKey),
       }
     );
     bindChatSearchControls("direct", directChatSearch);
@@ -33976,6 +34291,60 @@ async function bootstrap(): Promise<void> {
       }
     },
     { capture: true, passive: true }
+  );
+  // Konflik 6: a finger/wheel on the list takes the scroll back
+  // from a smooth navigate/jump owner.
+  const cancelSmoothOwnerFromUser = (ev: Event): void => {
+    const el = (ev.target as HTMLElement | null)?.closest?.(
+      ".group-messages[data-chat-scroll-key]"
+    ) as HTMLElement | null;
+    const key = el?.dataset.chatScrollKey;
+    if (key && smoothScrollOwners.has(key)) endSmoothScrollOwnership(key);
+  };
+  document.addEventListener("touchstart", cancelSmoothOwnerFromUser, {
+    capture: true,
+    passive: true,
+  });
+  document.addEventListener("wheel", cancelSmoothOwnerFromUser, {
+    capture: true,
+    passive: true,
+  });
+  // Konflik 9: an image finishing loading grows scrollHeight with
+  // no scroll event — the jump pill (and the bottom pin) went
+  // stale until the next scroll/render. Refresh from the real
+  // geometry, coalesced per frame; a reader who WAS pinned at the
+  // bottom stays pinned, a history reader only gets the pill
+  // re-synced. Media pipeline untouched: this only reads the
+  // container the image already sits in.
+  let imageLoadPillRaf = 0;
+  const imageLoadLists = new Set<HTMLElement>();
+  document.addEventListener(
+    "load",
+    (ev) => {
+      const img = ev.target;
+      if (!(img instanceof HTMLImageElement)) return;
+      const list = img.closest<HTMLElement>(".group-messages");
+      if (!list) return;
+      imageLoadLists.add(list);
+      if (imageLoadPillRaf) return;
+      imageLoadPillRaf = requestAnimationFrame(() => {
+        imageLoadPillRaf = 0;
+        for (const el of imageLoadLists) {
+          if (!el.isConnected) continue;
+          const key = el.dataset.chatScrollKey ?? "";
+          if (smoothScrollOwnerActive(key)) continue;
+          if (chatListAtBottom.get(el) === true) {
+            el.scrollTop = el.scrollHeight;
+            chatListAtBottom.set(el, true);
+          } else {
+            noteChatListScroll(el);
+          }
+          syncJumpPillForScroller(el);
+        }
+        imageLoadLists.clear();
+      });
+    },
+    true
   );
   // Stack v0.5.75 tahap 2 + v0.5.76 tahap 3: a deferred paint may
   // land under an open long-press sheet ONLY when it carries the
