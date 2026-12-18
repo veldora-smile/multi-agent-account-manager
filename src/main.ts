@@ -1224,6 +1224,14 @@ const perfCounters = {
   volatilePatch: 0,
   badgePatch: 0,
   delegated: 0,
+  // v0.5.78: render phase split (html build+DOM assign / post
+  // bind+restore / paint proxy) + active-group msg count, so the
+  // v0.5.81 keyed-reconcile vs tail-window choice has data.
+  renderHtmlMsTotal: 0,
+  renderPostMsTotal: 0,
+  renderPaintMsTotal: 0,
+  renderPaintSamples: 0,
+  renderMsgMax: 0,
 };
 type PerfCounterKey = keyof typeof perfCounters;
 let perfWindowStartedAt = Date.now();
@@ -1236,6 +1244,16 @@ function perfNoteRender(ms: number): void {
   perfCounters.renderMsTotal += ms;
   if (ms > perfCounters.renderMsMax) perfCounters.renderMsMax = ms;
   maybeFlushPerfLog();
+}
+function perfNoteRenderPhases(htmlMs: number, postMs: number, msgCount: number): void {
+  perfCounters.renderHtmlMsTotal += htmlMs;
+  perfCounters.renderPostMsTotal += postMs;
+  if (msgCount > perfCounters.renderMsgMax) perfCounters.renderMsgMax = msgCount;
+  const endedAt = performance.now();
+  requestAnimationFrame(() => {
+    perfCounters.renderPaintMsTotal += performance.now() - endedAt;
+    perfCounters.renderPaintSamples += 1;
+  });
 }
 function perfNotePatch(ms: number, bubbles: number): void {
   perfCounters.patches += 1;
@@ -1258,7 +1276,8 @@ function maybeFlushPerfLog(): void {
         `wholesale=${c.renders} avg=${avg(c.renderMsTotal, c.renders)}ms max=${Math.round(c.renderMsMax)}ms ` +
         `patch=${c.patches} bubbles=${c.patchBubbles} avg=${avg(c.patchMsTotal, c.patches)}ms max=${Math.round(c.patchMsMax)}ms ` +
         `fallback=${c.fallback}+${c.fallbackCoalesced}coalesced composition=${c.composition} ` +
-        `deferred=${c.wholesaleDeferred} asyncCoalesced=${c.asyncCoalesced} volatilePatch=${c.volatilePatch} badgePatch=${c.badgePatch} delegated=${c.delegated}`
+        `deferred=${c.wholesaleDeferred} asyncCoalesced=${c.asyncCoalesced} volatilePatch=${c.volatilePatch} badgePatch=${c.badgePatch} delegated=${c.delegated} ` +
+        `htmlAvg=${avg(c.renderHtmlMsTotal, c.renders)}ms postAvg=${avg(c.renderPostMsTotal, c.renders)}ms paintAvg=${avg(c.renderPaintMsTotal, c.renderPaintSamples)}ms msgMax=${c.renderMsgMax}`
     );
   }
   for (const key of Object.keys(c) as PerfCounterKey[]) c[key] = 0;
@@ -3594,6 +3613,7 @@ function dismissDirectActionSheetAnimated(afterClose?: () => void): void {
   // Tahap 3: action buttons dismiss through here too (samakan
   // Cancel) and run afterClose once the exit lands.
   if (!directActionSheet) return;
+  startSheetFrameProbe("direct-close");
   beginSurfaceClose("direct-sheet", () => {
     closeDirectActionSheet();
     afterClose?.();
@@ -3625,7 +3645,7 @@ function refreshDirectSpotlight(): void {
   const view = layoutViewport();
   const clampedRaw = isValidSpotlightRect(candidate)
     ? candidate
-    : clampSpotlightRectToViewport(candidate, view.width, view.height);
+    : clampSpotlightRectToViewport(candidate, view.width, view.height, uiZoomFactor());
   // Tahap 3: live position, frozen width.
   const clamped = clampedRaw
     ? spotlightRectWithIntrinsicWidth(clampedRaw, directSpotlightCapture, view.width)
@@ -3801,6 +3821,7 @@ function dismissGroupActionSheetAnimated(afterClose?: () => void): void {
   // Tahap 3: action buttons dismiss through here too (samakan
   // Cancel) and run afterClose once the exit lands.
   if (!groupActionSheet) return;
+  startSheetFrameProbe("group-close");
   beginSurfaceClose("group-sheet", () => {
     closeGroupActionSheet();
     afterClose?.();
@@ -3816,9 +3837,10 @@ function dismissGroupActionSheetAnimated(afterClose?: () => void): void {
  * now (avatar + name + bubble), so it is wider than the old
  * bubble-only rect — the 80 px floor still holds. */
 function isValidSpotlightRect(r: HeldSpotlightRect): boolean {
-  // v0.5.77 tahap 1: r is layout px (converted at capture) and
-  // innerWidth/Height are layout too, so the 80/40 floors and the
-  // viewport bounds compare like with like at any zoom.
+  // v0.5.78: r is layout px (converted at capture); the bounds must
+  // be the LAYOUT viewport (inner/zoom) — raw innerWidth is visual
+  // and rejected every right-side row at 70% zoom. The 80/40
+  // floors are layout px, matching r.
   return (
     Number.isFinite(r.left) &&
     Number.isFinite(r.top) &&
@@ -3830,12 +3852,13 @@ function isValidSpotlightRect(r: HeldSpotlightRect): boolean {
     // The detached-clone strip this floor guards against is narrow
     // AND screen-tall, so it stays rejected; do not lower the flat
     // floor to 40.
-    (r.width >= 80 || (r.width >= 40 && r.height <= 160)) &&
-    r.height >= 20 &&
+    (r.width >= 80 / uiZoomFactor() ||
+      (r.width >= 40 / uiZoomFactor() && r.height <= 160 / uiZoomFactor())) &&
+    r.height >= 20 / uiZoomFactor() &&
     r.left >= 0 &&
     r.top >= 0 &&
-    r.left + r.width <= window.innerWidth + 1 &&
-    r.top + r.height <= window.innerHeight + 1
+    r.left + r.width <= layoutViewport().width + 1 &&
+    r.top + r.height <= layoutViewport().height + 1
   );
 }
 
@@ -3858,7 +3881,7 @@ let heldSpotlightLoggedGeom: string | null = null;
  * < 20, or narrow without being short — see the v0.5.70 floor in
  * the body) or the numbers are not finite. Pure, so the Node
  * geometry test reads it verbatim from this file. */
-function clampSpotlightRectToViewport(r: HeldSpotlightRect, vw: number, vh: number): HeldSpotlightRect | null {
+function clampSpotlightRectToViewport(r: HeldSpotlightRect, vw: number, vh: number, zoom: number = 1): HeldSpotlightRect | null {
   const left = Math.max(0, r.left);
   const top = Math.max(0, r.top);
   const right = Math.min(vw, r.left + r.width);
@@ -3872,8 +3895,8 @@ function clampSpotlightRectToViewport(r: HeldSpotlightRect, vw: number, vh: numb
   if (
     !Number.isFinite(width) ||
     !Number.isFinite(height) ||
-    !(width >= 80 || (width >= 40 && height <= 160)) ||
-    height < 20
+    !(width >= 80 / zoom || (width >= 40 / zoom && height <= 160 / zoom)) ||
+    height < 20 / zoom
   )
     return null;
   return { left, top, width, height };
@@ -4361,7 +4384,7 @@ function refreshHeldSpotlight(): void {
   const view = layoutViewport();
   const clampedRaw = isValidSpotlightRect(candidate)
     ? candidate
-    : clampSpotlightRectToViewport(candidate, view.width, view.height);
+    : clampSpotlightRectToViewport(candidate, view.width, view.height, uiZoomFactor());
   // Tahap 3: live position, frozen width.
   const clamped = clampedRaw
     ? spotlightRectWithIntrinsicWidth(clampedRaw, heldSpotlightCapture, view.width)
@@ -5393,6 +5416,15 @@ let appliedAndroidZoomPercent: number | null = null;
 function syncAndroidDocumentZoom(zoomPercent: number): void {
   if (snapshot?.platform !== "android") return;
   const clamped = clampUiZoomPercent(zoomPercent);
+  // v0.5.78: --ui-zoom mirrors the applied factor in the SAME task
+  // so CSS viewport-unit expressions (calc(100vw/var(--ui-zoom,1)))
+  // divide by the zoom that is actually on the root — including
+  // 100%, where style.zoom is "" but the var must read 1. Set even
+  // on the early return below so a stale var can never survive.
+  const zoomVar = String(clamped / 100);
+  if (document.documentElement.style.getPropertyValue("--ui-zoom") !== zoomVar) {
+    document.documentElement.style.setProperty("--ui-zoom", zoomVar);
+  }
   if (clamped === appliedAndroidZoomPercent) return;
   // v0.5.77 tahap 3 (RO bottom-pin): a zoom change reflows every
   // chat list (layout width/height move with the factor). Capture
@@ -5517,8 +5549,11 @@ function syncZoomFromSnapshot(savedPercent: number | null | undefined): void {
  * there would break geometry that is already correct.
  * Units under CSS zoom: getBoundingClientRect() / range rects /
  * clientX/Y report VISUAL px (already zoomed), while inline styles,
- * transforms, offset/scroll/client sizes and innerWidth/Height
- * are LAYOUT px. Writing a visual value into a layout slot counts
+ * transforms and offset/scroll/client sizes are LAYOUT px.
+ * innerWidth/Height and visualViewport are VISUAL px too — they do
+ * NOT shrink with CSS zoom (v0.5.78: treating them as layout was
+ * the clone-clamp bug; the layout viewport is inner/zoom, see
+ * layoutViewport). Writing a visual value into a layout slot counts
  * the zoom twice (v0.5.76 phone video: at 70% the long-press clone
  * landed at 0.697x of the live row's right edge and re-wrapped).
  * Rule: convert visual -> layout (divide by the factor) ONCE at the
@@ -5568,10 +5603,132 @@ function pointToLayout(
   return { x: visualToLayoutPx(p.x, zoom), y: visualToLayoutPx(p.y, zoom) };
 }
 
-/** The viewport in layout px — innerWidth/Height are NOT zoomed, so
- * they already match converted rects and offset* menu sizes. */
+/** The viewport in layout px. innerWidth/Height are VISUAL px
+ * (unaffected by CSS zoom), so the layout viewport — the space
+ * inline left/top/width and offset* sizes live in — is
+ * inner/zoom: at 70% it is ~1.43x wider than the screen. Returning
+ * innerWidth raw (v0.5.77) clamped every converted rect to 70% of
+ * the screen: clone shifted left, right edge cut at 0.70x width,
+ * small right-side bubbles clamped to negative width and vanished
+ * (phone video 2026-12-18). Factor 1 off Android = identity. */
 function layoutViewport(): { width: number; height: number } {
-  return { width: window.innerWidth, height: window.innerHeight };
+  const zoom = uiZoomFactor();
+  return {
+    width: visualToLayoutPx(window.innerWidth, zoom),
+    height: visualToLayoutPx(window.innerHeight, zoom),
+  };
+}
+
+/** v0.5.78: discriminative zoom-geometry probe, logged once per
+ * (zoom, inner, visualViewport) combination at sheet open. The
+ * v0.5.77 failure was a wrong unit premise that arithmetic asserts
+ * could not catch, so the phone log now records MEASURED outcomes:
+ * a 100vw/100dvh probe (offset=layout, gBCR=visual), a fixed 100%
+ * probe, env(safe-area-inset-top) as padding (hypothesis: env
+ * lengths also scale with zoom — unproven, probe before fixing
+ * the ~32 env sites), UA Chromium major (rect semantics changed
+ * in Chromium 128), currentCSSZoom presence, DPR, client sizes.
+ * Probe nodes are visibility:hidden, removed in the same task. */
+let lastZoomProbeKey = "";
+function logZoomGeometryProbe(stage: string): void {
+  const zoom = uiZoomFactor();
+  const vv = window.visualViewport;
+  const key = `${zoom.toFixed(2)}|${window.innerWidth}x${window.innerHeight}|${vv ? `${Math.round(vv.width)}x${Math.round(vv.height)}` : "-"}`;
+  if (key === lastZoomProbeKey) return;
+  lastZoomProbeKey = key;
+  const mk = (css: string): HTMLDivElement => {
+    const el = document.createElement("div");
+    el.style.cssText = `position:fixed;left:0;top:0;visibility:hidden;pointer-events:none;${css}`;
+    document.body.appendChild(el);
+    return el;
+  };
+  const vwEl = mk("width:100vw;height:100dvh;");
+  const pctEl = mk("width:100%;height:100%;");
+  const envEl = mk("width:1px;height:0;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px);");
+  const vwRect = vwEl.getBoundingClientRect();
+  const pctRect = pctEl.getBoundingClientRect();
+  const envTopLayout = envEl.offsetHeight;
+  const envRect = envEl.getBoundingClientRect();
+  const uaMajor = /Chrome\/(\d+)/.exec(navigator.userAgent)?.[1] ?? "?";
+  const cssZoom = document.documentElement.currentCSSZoom;
+  logDiag(
+    `[zoom-probe] ${stage} zoom=${zoom.toFixed(2)} inner=${window.innerWidth}x${window.innerHeight} ` +
+      `vv=${vv ? `${Math.round(vv.width)}x${Math.round(vv.height)}@${Math.round(vv.offsetLeft)},${Math.round(vv.offsetTop)}` : "none"} ` +
+      `client=${document.documentElement.clientWidth}x${document.documentElement.clientHeight} ` +
+      `layoutView=${Math.round(layoutViewport().width)}x${Math.round(layoutViewport().height)} ` +
+      `probe100vw offset=${vwEl.offsetWidth}x${vwEl.offsetHeight} rect=${Math.round(vwRect.width)}x${Math.round(vwRect.height)} ` +
+      `probe100pct offset=${pctEl.offsetWidth}x${pctEl.offsetHeight} rect=${Math.round(pctRect.width)}x${Math.round(pctRect.height)} ` +
+      `envSafe offsetH=${envTopLayout} rectH=${Math.round(envRect.height)} ` +
+      `currentCSSZoom=${Number.isFinite(cssZoom) ? cssZoom : "absent"} dpr=${window.devicePixelRatio} uaChrome=${uaMajor}`
+  );
+  vwEl.remove();
+  pctEl.remove();
+  envEl.remove();
+}
+
+/** v0.5.78: closed-loop clone delta, LOG ONLY (no correction this
+ * version — a delta is not always an error: clamp/centering/
+ * intrinsic-width shift the clone on purpose, and blind correction
+ * would undo that; the log first proves whether a consistent
+ * residual exists). Two rAFs after open, measure clone vs live row
+ * in VISUAL px (what the user sees; tolerance <=1px visual). */
+function scheduleCloneDeltaLog(kind: "group" | "direct", msgId: string): void {
+  requestAnimationFrame(() => {
+    requestAnimationFrame(() => {
+      const sheet = kind === "group" ? groupActionSheet : directActionSheet;
+      if (!sheet || sheet.msgId !== msgId) return;
+      const spotEl = document.querySelector<HTMLElement>(
+        kind === "group"
+          ? ".group-action-sheet-spotlight"
+          : ".direct-action-sheet-spotlight"
+      );
+      const row = liveHeldRow(msgId);
+      if (!spotEl || !row) return;
+      const c = spotEl.getBoundingClientRect();
+      const r = row.getBoundingClientRect();
+      logDiag(
+        `[zoom-clone-delta] ${kind} zoom=${uiZoomFactor().toFixed(2)} ` +
+          `dLeft=${(c.left - r.left).toFixed(1)} dTop=${(c.top - r.top).toFixed(1)} ` +
+          `dWidth=${(c.width - r.width).toFixed(1)} dHeight=${(c.height - r.height).toFixed(1)} ` +
+          `clone=${Math.round(c.left)},${Math.round(c.top)},${Math.round(c.width)}x${Math.round(c.height)} ` +
+          `live=${Math.round(r.left)},${Math.round(r.top)},${Math.round(r.width)}x${Math.round(r.height)} ` +
+          `spotOffset=${spotEl.offsetWidth}x${spotEl.offsetHeight} spotStyle=${spotEl.style.width}x${spotEl.style.height}`
+      );
+    });
+  });
+}
+
+/** v0.5.78: sheet open/close frame instrumentation — rAF deltas for
+ * ~450 ms, logged as counts over 25/50 ms + max. Started AFTER the
+ * opening render lands, so the wholesale-render frame is not
+ * counted as sheet-animation cost (the blur-adaptive trap: frame 1
+ * contains the render, not just the blur). Evidence for the
+ * v0.5.80 portal/blur decision; changes no behaviour. */
+function startSheetFrameProbe(stage: string): void {
+  const startedAt = performance.now();
+  let last = startedAt;
+  let frames = 0;
+  let over25 = 0;
+  let over50 = 0;
+  let maxMs = 0;
+  const tick = (now: number) => {
+    const delta = now - last;
+    last = now;
+    if (frames > 0) {
+      if (delta > 25) over25 += 1;
+      if (delta > 50) over50 += 1;
+      if (delta > maxMs) maxMs = delta;
+    }
+    frames += 1;
+    if (now - startedAt < 450) {
+      requestAnimationFrame(tick);
+    } else {
+      logDiag(
+        `[sheet-frames] ${stage} zoom=${uiZoomFactor().toFixed(2)} frames=${frames} over25=${over25} over50=${over50} max=${Math.round(maxMs)}ms`
+      );
+    }
+  };
+  requestAnimationFrame(tick);
 }
 
 /** v0.5.77 tahap 1: Diagnosis line for an anchor correction, gated
@@ -14312,13 +14469,19 @@ function positionSelectToolbar(): void {
     return;
   }
   const vv = window.visualViewport;
-  // v0.5.77 tahap 1: the range rect is visual px; bar offset sizes and
-  // visualViewport/inner* are layout px. Convert only the rect —
-  // the placed top/left are inline layout px.
+  // v0.5.78: the range rect AND visualViewport/inner* are visual px;
+  // bar offset sizes are layout. Convert rect and view alike — the
+  // placed top/left are inline layout px. (v0.5.77 converted only
+  // the rect, clamping the toolbar to 70% of the screen at 70%.)
   const zoom = uiZoomFactor();
   const view = vv
-    ? { left: vv.offsetLeft, top: vv.offsetTop, right: vv.offsetLeft + vv.width, bottom: vv.offsetTop + vv.height }
-    : { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+    ? {
+        left: visualToLayoutPx(vv.offsetLeft, zoom),
+        top: visualToLayoutPx(vv.offsetTop, zoom),
+        right: visualToLayoutPx(vv.offsetLeft + vv.width, zoom),
+        bottom: visualToLayoutPx(vv.offsetTop + vv.height, zoom),
+      }
+    : { left: 0, top: 0, right: layoutViewport().width, bottom: layoutViewport().height };
   const size = { width: bar.offsetWidth || 240, height: bar.offsetHeight || 48 };
   const placed = computeSelectToolbarPlacement(
     {
@@ -23862,6 +24025,7 @@ function render(): void {
     !mobileGroupListOpen &&
     Boolean(snapshot.activeGroupId && snapshot.groupChats.some((g) => g.id === snapshot!.activeGroupId));
 
+  const perfHtmlStartedAt = performance.now();
   if (isMobile) {
     syncDesktopNoticeAutoDismiss(snapshot);
     if (showMobileGroupStage) {
@@ -23938,6 +24102,7 @@ function render(): void {
     syncDesktopLeftPaneWidthToBackend(false);
   }
 
+  const perfHtmlDoneAt = performance.now();
   // Stack v0.5.25 (F10): drawer entrance — the class is added only when
   // the drawer newly appears (see the capture at the top of render());
   // adding it here, synchronously before the next paint, makes the
@@ -24049,6 +24214,11 @@ function render(): void {
     hideQuotaHoverPopover();
   }
   perfNoteRender(performance.now() - perfRenderStartedAt);
+  perfNoteRenderPhases(
+    perfHtmlDoneAt - perfHtmlStartedAt,
+    performance.now() - perfHtmlDoneAt,
+    snapshot.groupChats.find((g) => g.id === snapshot!.activeGroupId)?.messages.length ?? 0
+  );
   renderInFlight -= 1;
 }
 
@@ -26020,14 +26190,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const valid = isValidSpotlightRect(candidate);
         const clampedRect = valid
           ? candidate
-          : clampSpotlightRectToViewport(candidate, window.innerWidth, window.innerHeight);
+          : clampSpotlightRectToViewport(candidate, layoutViewport().width, layoutViewport().height, uiZoomFactor());
         // Tahap 3: width always from the frozen capture — a rect
         // narrower than bubble+avatar+gap is corrected, not trusted.
         heldSpotlightRect = clampedRect
           ? spotlightRectWithIntrinsicWidth(
               clampedRect,
               heldSpotlightCapture,
-              window.innerWidth
+              layoutViewport().width
             )
           : null;
         logDiag(
@@ -26050,8 +26220,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             heldSpotlightRect,
             candidate.height,
             estimateHeldMenuSize(heldMenuItemCount(groupActionSheet)),
-            window.innerWidth,
-            window.innerHeight
+            layoutViewport().width,
+            layoutViewport().height
           );
           if (openLayout) {
             heldSpotlightRect = openLayout.spotRect;
@@ -26068,8 +26238,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           heldMenuFinalPlacement = computeHeldMenuFallbackPlacement(
             estMenu.width,
             estMenu.height,
-            window.innerWidth,
-            window.innerHeight,
+            layoutViewport().width,
+            layoutViewport().height,
             heldMenuFallbackPoint
           );
         }
@@ -26086,8 +26256,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           heldMenuFinalPlacement = computeHeldMenuFallbackPlacement(
             estMenu.width,
             estMenu.height,
-            window.innerWidth,
-            window.innerHeight,
+            layoutViewport().width,
+            layoutViewport().height,
             heldMenuFallbackPoint
           );
         }
@@ -26103,6 +26273,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       // the scroll restore. refreshHeldSpotlight() also runs at the
       // end of render(); this call makes the re-capture explicit here.
       refreshHeldSpotlight();
+      logZoomGeometryProbe("group-open");
+      scheduleCloneDeltaLog("group", msgId);
+      startSheetFrameProbe("group-open");
     };
     bubble.addEventListener(
       "touchstart",
@@ -26278,12 +26451,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         directSpotlightHtml = spotlightHtmlForRow(liveRow, directSpotlightCapture);
         const directClamped = isValidSpotlightRect(candidate)
           ? candidate
-          : clampSpotlightRectToViewport(candidate, window.innerWidth, window.innerHeight);
+          : clampSpotlightRectToViewport(candidate, layoutViewport().width, layoutViewport().height, uiZoomFactor());
         directSpotlightRect = directClamped
           ? spotlightRectWithIntrinsicWidth(
               directClamped,
               directSpotlightCapture,
-              window.innerWidth
+              layoutViewport().width
             )
           : null;
         logDiag(
@@ -26295,8 +26468,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             candidate.height,
             hasText,
             directActionSheet.canReply,
-            window.innerWidth,
-            window.innerHeight
+            layoutViewport().width,
+            layoutViewport().height
           );
           if (openLayout) {
             directSpotlightRect = openLayout.spotRect;
@@ -26307,8 +26480,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           directMenuFinalPlacement = computeHeldMenuFallbackPlacement(
             estMenu.width,
             estMenu.height,
-            window.innerWidth,
-            window.innerHeight,
+            layoutViewport().width,
+            layoutViewport().height,
             directMenuFallbackPoint
           );
         }
@@ -26320,8 +26493,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         directMenuFinalPlacement = computeHeldMenuFallbackPlacement(
           estMenu.width,
           estMenu.height,
-          window.innerWidth,
-          window.innerHeight,
+          layoutViewport().width,
+          layoutViewport().height,
           directMenuFallbackPoint
         );
       }
@@ -26330,6 +26503,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       logDiag(`[direct-sheet] open msgId=${msgId} t=${Date.now()}`);
       rerenderPreservingScroll();
       refreshDirectSpotlight();
+      logZoomGeometryProbe("direct-open");
+      scheduleCloneDeltaLog("direct", msgId);
+      startSheetFrameProbe("direct-open");
     };
     bubble.addEventListener(
       "touchstart",

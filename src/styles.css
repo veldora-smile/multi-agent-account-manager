@@ -1,4 +1,8 @@
 :root {
+  /* v0.5.78: Android CSS-zoom factor mirror (set in
+     syncAndroidDocumentZoom); viewport-unit lengths divide by it
+     so calc(100vw/var(--ui-zoom,1)) means the LAYOUT viewport at any zoom. 1 elsewhere. */
+  --ui-zoom: 1;
   color-scheme: light;
   --rail-bg: #f6f6f4;
   --rail-hover: #ececea;
@@ -3395,8 +3399,8 @@ body {
 
 .cue-direct-modal {
   max-width: 680px;
-  width: min(680px, calc(100vw - 24px));
-  height: min(84vh, 720px);
+  width: min(680px, calc(calc(100vw/var(--ui-zoom,1)) - 24px));
+  height: min(calc(84vh/var(--ui-zoom,1)), 720px);
   padding: 0;
   overflow: hidden;
   display: flex;
@@ -6240,7 +6244,7 @@ body {
 }
 
 .sync-modal-card {
-  width: min(520px, calc(100vw - 32px));
+  width: min(520px, calc(calc(100vw/var(--ui-zoom,1)) - 32px));
 }
 
 .sync-tabs {
@@ -6551,7 +6555,7 @@ body {
 }
 
 .proxy-pool-modal {
-  max-height: 86vh;
+  max-height: calc(86vh/var(--ui-zoom,1));
   overflow-y: auto;
 }
 
@@ -7470,8 +7474,8 @@ input[type="search"]::-webkit-search-decoration {
   --wx-text-muted: #6b6b6b;
 
   display: flex;
-  width: 100vw;
-  height: 100vh;
+  width: calc(100vw/var(--ui-zoom,1));
+  height: calc(100vh/var(--ui-zoom,1));
   overflow: hidden;
   background: transparent;
   color: var(--wx-text);
@@ -10212,8 +10216,8 @@ input[type="search"]::-webkit-search-decoration {
 }
 
 .wx-desktop > .inline-modal .modal-card {
-  width: min(500px, calc(100vw - 48px));
-  max-height: calc(100vh - 48px);
+  width: min(500px, calc(calc(100vw/var(--ui-zoom,1)) - 48px));
+  max-height: calc(calc(100vh/var(--ui-zoom,1)) - 48px);
   overflow-y: auto;
   margin: 0;
 }
@@ -10224,11 +10228,11 @@ input[type="search"]::-webkit-search-decoration {
 .wx-desktop > .inline-modal .proxy-pool-modal,
 .wx-desktop > .inline-modal .ext-agents-card,
 .wx-desktop > .inline-modal .settings-modal-card {
-  width: min(620px, calc(100vw - 48px));
+  width: min(620px, calc(calc(100vw/var(--ui-zoom,1)) - 48px));
 }
 
 .wx-desktop > .inline-modal .dashboard-modal-card {
-  width: min(860px, calc(100vw - 48px));
+  width: min(860px, calc(calc(100vw/var(--ui-zoom,1)) - 48px));
 }
 
 .wx-desktop > .download-toast {
@@ -10248,7 +10252,7 @@ input[type="search"]::-webkit-search-decoration {
   left: 50%;
   transform: translateX(-50%);
   height: 32px;
-  max-width: min(460px, calc(100vw - 360px));
+  max-width: min(460px, calc(calc(100vw/var(--ui-zoom,1)) - 360px));
   padding: 0 10px 0 12px;
   border-radius: 999px;
   background: rgba(255, 255, 255, 0.96);
@@ -11442,7 +11446,7 @@ input[type="search"]::-webkit-search-decoration {
   left: 50%;
   top: calc(env(safe-area-inset-top, 0px) + 52px);
   transform: translateX(-50%);
-  max-width: calc(100vw - 24px);
+  max-width: calc(calc(100vw/var(--ui-zoom,1)) - 24px);
   border-radius: 999px;
   box-shadow: var(--wx-mob-shadow-lg);
 }
@@ -11809,8 +11813,8 @@ body.wx-col-resizing * {
 }
 
 .dashboard-modal-card {
-  width: min(860px, 94vw);
-  max-height: 86vh;
+  width: min(860px, calc(94vw/var(--ui-zoom,1)));
+  max-height: calc(86vh/var(--ui-zoom,1));
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -11952,7 +11956,7 @@ body.wx-col-resizing * {
    300px cap showed only ~2 cards of 38, so scrolling 38 accounts was
    tedious, and the scroll chained to the .inline-modal overlay (nested
    scroll fighting the finger). On mobile the list flexes to fill the
-   modal card (86vh minus header/KPI/filters/footer) and its touch
+   modal card (calc(86vh/var(--ui-zoom,1)) minus header/KPI/filters/footer) and its touch
    scroll is self-contained (overscroll-behavior keeps the swipe in
    the list instead of handing it to the overlay). Only the list
    shrinks/scrolls; the other rows and the Close footer never shrink.
@@ -12342,7 +12346,7 @@ body.wx-col-resizing * {
   flex-direction: column;
   gap: 8px;
   margin-top: 12px;
-  max-height: 46vh;
+  max-height: calc(46vh/var(--ui-zoom,1));
   overflow-y: auto;
 }
 .wizard-choice {
@@ -12535,7 +12539,7 @@ body.wx-col-resizing * {
   line-height: 1;
 }
 .verify-banner-list {
-  max-height: 32vh;
+  max-height: calc(32vh/var(--ui-zoom,1));
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
 }
@@ -12584,7 +12588,7 @@ body.wx-col-resizing * {
   border-radius: 10px;
   padding: 10px 12px;
   margin: 10px 0 4px;
-  max-height: 22vh;
+  max-height: calc(22vh/var(--ui-zoom,1));
   overflow-y: auto;
   white-space: pre-wrap;
   word-break: break-word;
@@ -12643,7 +12647,7 @@ body.wx-col-resizing * {
   cursor: pointer;
 }
 .me-reminder-session-list {
-  max-height: 32vh;
+  max-height: calc(32vh/var(--ui-zoom,1));
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   display: flex;
@@ -13187,8 +13191,8 @@ body.wx-col-resizing * {
 .proxy-pool-modal {
   display: flex;
   flex-direction: column;
-  max-height: calc(100vh - 96px);
-  max-height: calc(100dvh - 96px);
+  max-height: calc(calc(100vh/var(--ui-zoom,1)) - 96px);
+  max-height: calc(calc(100dvh/var(--ui-zoom,1)) - 96px);
   overflow: hidden;
 }
 .proxy-pool-modal .modal-scroll-body {
@@ -13615,7 +13619,7 @@ body.wx-col-resizing * {
   position: absolute;
   z-index: 1;
   pointer-events: none;
-  max-width: 100vw;
+  max-width: 100%;
 }
 /* Stack v0.5.76 tahap 3: the bubble spotlight clips VERTICALLY
    only. Horizontal overflow is the frozen-width clone being wider
@@ -13686,7 +13690,7 @@ body.wx-col-resizing * {
   /* v0.5.77 tahap 1: cap to the layout viewport — at 150% zoom the
      layout viewport is ~240px wide and a 260px menu would overflow
      the screen edge no matter where placement puts it. */
-  max-width: min(260px, calc(100vw - 16px));
+  max-width: min(260px, calc(100% - 16px));
   padding: 6px;
   /* Stack v0.5.58: raised panel surface + clear edge — the menu used
      the list background and melted into the blurred backdrop in
@@ -13710,7 +13714,7 @@ body.wx-col-resizing * {
   z-index: 200;
   display: flex;
   align-items: stretch;
-  max-width: calc(100vw - 16px);
+  max-width: calc(100% - 16px);
   padding: 4px;
   background: #1f2937;
   color: #ffffff;
@@ -13925,7 +13929,7 @@ body.wx-col-resizing * {
   /* Tahap 3: vertical clip only (see group spotlight). */
   overflow-x: visible;
   overflow-y: hidden;
-  max-width: 100vw;
+  max-width: 100%;
 }
 /* Stack v0.5.48 (A): direct clone, same no-scale rule. */
 .direct-action-sheet-spotlight .group-msg {
@@ -13944,7 +13948,7 @@ body.wx-col-resizing * {
   /* v0.5.77 tahap 1: cap to the layout viewport — at 150% zoom the
      layout viewport is ~240px wide and a 260px menu would overflow
      the screen edge no matter where placement puts it. */
-  max-width: min(260px, calc(100vw - 16px));
+  max-width: min(260px, calc(100% - 16px));
   padding: 6px;
   /* Stack v0.5.58: same raised surface + edge as the group/row menus. */
   background: var(--bg-panel, #ffffff);
@@ -14135,7 +14139,7 @@ button.direct-msg-quote {
   display: flex;
   flex-direction: column;
   width: min(720px, 100%);
-  max-height: calc(100dvh - 24px);
+  max-height: calc(calc(100dvh/var(--ui-zoom,1)) - 24px);
   margin: 12px;
   border-radius: 16px;
   background: var(--bg-panel);
@@ -14240,7 +14244,7 @@ button.direct-msg-quote {
 }
 .file-preview-image {
   max-width: 100%;
-  max-height: calc(100dvh - 220px);
+  max-height: calc(calc(100dvh/var(--ui-zoom,1)) - 220px);
   object-fit: contain;
   border-radius: 8px;
 }
@@ -14736,7 +14740,7 @@ button.direct-msg-quote {
 .direct-topics-sheet {
   width: 100%;
   max-width: 560px;
-  max-height: 82dvh;
+  max-height: calc(82dvh/var(--ui-zoom,1));
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -15573,7 +15577,7 @@ button.direct-msg-quote {
 .ext-model-dropdown-panel .ext-model-list { max-height: 240px; }
 /* Tentang Stack lengkap: scrollable pill card, rapi di HP. */
 .about-modal-card {
-  max-height: min(86dvh, 720px); overflow-y: auto;
+  max-height: min(calc(86dvh/var(--ui-zoom,1)), 720px); overflow-y: auto;
   overscroll-behavior: contain; border-radius: 26px;
 }
 .about-section-title {
@@ -15913,7 +15917,7 @@ button.direct-msg-quote {
 /* Stack v0.5.69: About Stack full screen — fills the phone screen,
    content scrolls, footer buttons stay pinned at the bottom. */
 .wx-mobile .about-modal-card {
-  width: 100%; max-width: none; height: 100dvh; max-height: none;
+  width: 100%; max-width: none; height: calc(100dvh/var(--ui-zoom,1)); max-height: none;
   border-radius: 0; display: flex; flex-direction: column;
   padding: calc(max(env(safe-area-inset-top, 0px), 32px) + 10px) 18px calc(env(safe-area-inset-bottom, 0px) + 14px);
   overflow: hidden;
