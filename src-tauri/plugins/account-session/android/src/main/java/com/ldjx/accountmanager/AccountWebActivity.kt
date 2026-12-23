@@ -2,6 +2,7 @@ package com.ldjx.accountmanager
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.AlertDialog
 import android.app.DownloadManager
 import android.content.ActivityNotFoundException
 import android.content.ContentValues
@@ -1682,10 +1683,93 @@ class AccountWebActivity : AppCompatActivity() {
             minWidth = 0
             minimumWidth = 0
             setPadding(dp(12), dp(2), dp(12), dp(2))
-            setOnClickListener { returnToAccountList() }
+            setOnClickListener { showTabPicker() }
         }
         tabBarRow.addView(add)
         tabBarScroll.visibility = View.VISIBLE
+    }
+
+
+    /**
+     * Pemilih akun di dalam browser (v0.5.84). Dulu "+" melempar ke
+     * daftar akun: akun Muse/Hark terautentikasi dari daftar membuka
+     * chat direct, bukan browser, jadi tab tidak pernah bertambah.
+     * Sekarang memilih akun di sini meminta Rust membuka tab langsung
+     * (event tabOpenRequested), melewati direct stage.
+     */
+    private fun showTabPicker() {
+        val accounts = AccountSessionCoordinator.tabPickerAccounts()
+        if (accounts.isEmpty()) {
+            Toast.makeText(
+                this,
+                AccountSessionLanguage.text3("账号列表尚未同步", "Account list not synced yet", "Daftar akun belum tersinkron"),
+                Toast.LENGTH_SHORT,
+            ).show()
+            return
+        }
+        val openUuids = tabs.map { it.spec.uuid }.toSet()
+        val labels = accounts.map { acc ->
+            val name = acc.alias.ifBlank { acc.providerName }
+            val marker = if (acc.uuid in openUuids) " ✓" else ""
+            "$name · ${acc.providerName}$marker"
+        }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle(
+                AccountSessionLanguage.text3(
+                    "在新标签中打开账号",
+                    "Open account in a tab",
+                    "Buka akun sebagai tab",
+                ),
+            )
+            .setItems(labels) { _, which ->
+                val acc = accounts[which]
+                val existing = tabs.firstOrNull { it.spec.uuid == acc.uuid }
+                when {
+                    existing != null -> focusTab(existing)
+                    !TabLogic.canOpenTab(tabs.map { it.spec.uuid }, acc.uuid) ->
+                        Toast.makeText(
+                            this,
+                            AccountSessionLanguage.text3(
+                                "最多 4 个标签，请先关闭一个",
+                                "Max 4 tabs — close one first",
+                                "Maksimal 4 tab — tutup satu dulu",
+                            ),
+                            Toast.LENGTH_LONG,
+                        ).show()
+                    else -> AccountSessionCoordinator.emitTabOpenRequested(
+                        acc.providerId,
+                        acc.uuid,
+                    )
+                }
+            }
+            .setNegativeButton(
+                AccountSessionLanguage.text3("取消", "Cancel", "Batal"),
+                null,
+            )
+            .show()
+    }
+
+    /**
+     * Satu tab gagal (commit host/profile): tutup tab itu saja,
+     * activity dan tab lain tetap hidup (v0.5.84). Dulu jalur ini
+     * closeAndFinishFromManager = semua tab hilang.
+     */
+    private fun failTab(tab: BrowserTab, reason: String) {
+        AccountSessionCoordinator.emitSessionFailed(
+            tab.spec.switchSeq,
+            tab.spec.viewInstanceId,
+            reason,
+        )
+        Toast.makeText(this, reason, Toast.LENGTH_LONG).show()
+        if (tabs.size <= 1) {
+            closingFromManager = true
+            clearAndroidProxyOverride()
+            releaseSessionViews()
+            destroyAllTabs()
+            finish()
+        } else {
+            closeTab(tab)
+        }
     }
 
     /** Simpan state tab fokus lalu freeze view-nya. */
@@ -1780,11 +1864,19 @@ class AccountWebActivity : AppCompatActivity() {
         tab.view = null
         tabs.remove(tab)
         syncTabRegistry()
+        AccountSessionCoordinator.emitTabClosed(tab.spec)
         if (wasFocused) {
             val next = tabs.maxByOrNull { it.lastTouched }
             if (next != null) {
                 focusTab(next)
             } else {
+                // Tab terakhir ditutup: beri tahu Rust slot selesai,
+                // currentSpec sudah null jadi returnToAccountList
+                // tidak bisa emit sendiri.
+                AccountSessionCoordinator.emitActivityClosed(
+                    tab.spec.switchSeq,
+                    tab.spec.viewInstanceId,
+                )
                 returnToAccountList()
             }
         }
@@ -1808,6 +1900,7 @@ class AccountWebActivity : AppCompatActivity() {
             committedAuthority = tab.committedAuthority
             mainInputEnabled = tab.inputEnabled
             AccountSessionCoordinator.restoreActiveSpec(tab.spec)
+            AccountSessionCoordinator.emitTabFocusChanged(tab.spec)
             updateDesktopButtonLabel(tab.spec)
             headerTitleView.text = tab.title.ifBlank {
                 tab.spec.alias.ifBlank { tab.spec.providerName }
@@ -1843,6 +1936,7 @@ class AccountWebActivity : AppCompatActivity() {
             pendingLoadUrl = tab.lastUrl
             AccountSessionCoordinator.restoreActiveSpec(tab.spec)
             bindSessionSpec(tab.spec, existingTab = tab)
+            AccountSessionCoordinator.emitTabFocusChanged(tab.spec)
         }
     }
 
@@ -1856,12 +1950,64 @@ class AccountWebActivity : AppCompatActivity() {
                 AccountSessionLanguage.text3("最多 4 个标签，请先关闭一个", "Max 4 tabs — close one first", "Maksimal 4 tab — tutup satu dulu"),
                 Toast.LENGTH_LONG,
             ).show()
-            AccountSessionCoordinator.emitSessionFailed(
-                spec.switchSeq,
-                spec.viewInstanceId,
-                AccountSessionLanguage.text3("标签已满（最多 4 个）", "Tab limit reached (max 4)", "Tab penuh (maksimal 4)"),
-            )
-            focusedTab?.let { AccountSessionCoordinator.restoreActiveSpec(it.spec) }
+            // Jangan emitSessionFailed: itu membersihkan slot Rust
+            // padahal tab fokus lama masih hidup. Kembalikan sinkron
+            // fokus ke tab yang sedang tampil.
+            focusedTab?.let {
+                AccountSessionCoordinator.restoreActiveSpec(it.spec)
+                AccountSessionCoordinator.emitTabFocusChanged(it.spec)
+            }
+            return
+        }
+        if (sameTab != null && sameTab.view != null && !sameTab.cold && existingTab == null) {
+            // Akun sudah jadi tab hidup: fokus saja, jangan reload
+            // (form OTP utuh). Seq/view/proxy baru dari Rust ditulis ke
+            // objek spec lama supaya closure client tetap valid.
+            val oldSpec = sameTab.spec
+            oldSpec.switchSeq = spec.switchSeq
+            oldSpec.viewInstanceId = spec.viewInstanceId
+            oldSpec.proxyUrl = spec.proxyUrl
+            oldSpec.alias = spec.alias
+            sameTab.lastTouched = System.currentTimeMillis()
+            if (focusedTab !== sameTab) {
+                focusTab(sameTab)
+            } else {
+                AccountSessionCoordinator.restoreActiveSpec(oldSpec)
+                AccountSessionCoordinator.emitTabFocusChanged(oldSpec)
+                updateDesktopButtonLabel(oldSpec)
+                renderTabBar()
+            }
+            val currentUrl = sameTab.view?.url ?: sameTab.lastUrl
+            val entryHost = runCatching { Uri.parse(spec.entryUrl).host }.getOrNull()
+            val currentHost = currentUrl?.let {
+                runCatching { Uri.parse(it).host }.getOrNull()
+            }
+            if (entryHost != null && currentHost != null && entryHost != currentHost) {
+                // Tujuan beda host (mis. halaman verifikasi): muat di
+                // tab yang sama, commit lewat jalur biasa.
+                mainInputEnabled = false
+                sameTab.inputEnabled = false
+                loadingView.visibility = View.VISIBLE
+                applyAndroidProxyIfNeeded(oldSpec.proxyUrl) {
+                    if (!isDestroyed && !isFinishing && focusedTab === sameTab) {
+                        sameTab.view?.loadUrl(spec.entryUrl)
+                    }
+                }
+            } else if (currentUrl != null) {
+                val uri = Uri.parse(currentUrl)
+                if (AccountSessionCoordinator.hostMatchesAllowed(uri, oldSpec.allowedHosts)) {
+                    AccountSessionCoordinator.emitPageCommitVisible(oldSpec, currentUrl)
+                    if (!mainInputEnabled && sameTab.inputEnabled) {
+                        revealCommittedSession(
+                            oldSpec.switchSeq,
+                            oldSpec.viewInstanceId,
+                            sameTab.title.ifBlank {
+                                oldSpec.alias.ifBlank { oldSpec.providerName }
+                            },
+                        )
+                    }
+                }
+            }
             return
         }
         if (focusedTab != null && focusedTab !== sameTab) {
@@ -1918,13 +2064,11 @@ class AccountWebActivity : AppCompatActivity() {
             val actualProfile = WebViewCompat.getProfile(created).name
             if (actualProfile != spec.uuid) {
                 created.destroy()
-                AccountSessionCoordinator.emitSessionFailed(
-                    spec.switchSeq,
-                    spec.viewInstanceId,
+                tab.view = null
+                failTab(
+                    tab,
                     AccountSessionLanguage.text3("Android WebView Profile 核对不匹配，已阻止加载", "Android WebView profile mismatch, loading blocked", "Profile Android WebView tidak cocok, pemuatan diblokir"),
                 )
-                closingFromManager = true
-                finish()
                 return
             }
 
@@ -1997,12 +2141,22 @@ class AccountWebActivity : AppCompatActivity() {
                     if (boundName != spec.uuid ||
                         !AccountSessionCoordinator.hostMatchesAllowed(uri, spec.allowedHosts)
                     ) {
-                        AccountSessionCoordinator.emitSessionFailed(
-                            spec.switchSeq,
-                            spec.viewInstanceId,
-                            AccountSessionLanguage.text3("顶层页面来源或资料归属核验未通过，已回退管理页", "Top-level page origin or profile ownership check failed, returned to the manager page", "Verifikasi asal halaman atau kepemilikan profile gagal, kembali ke halaman pengelola"),
+                        val failTabRef = tabs.firstOrNull { it.view === view }
+                        val reason = AccountSessionLanguage.text3(
+                            "顶层页面来源或资料归属核验未通过，该标签已关闭",
+                            "Top-level page origin or profile check failed, this tab was closed",
+                            "Verifikasi asal halaman atau profile gagal, tab ini ditutup",
                         )
-                        closeAndFinishFromManager()
+                        if (failTabRef != null) {
+                            failTab(failTabRef, reason)
+                        } else {
+                            AccountSessionCoordinator.emitSessionFailed(
+                                spec.switchSeq,
+                                spec.viewInstanceId,
+                                reason,
+                            )
+                            closeAndFinishFromManager()
+                        }
                         return
                     }
 
@@ -2022,6 +2176,7 @@ class AccountWebActivity : AppCompatActivity() {
 
                 override fun onPageFinished(view: WebView, url: String?) {
                     if (!ownsMainView(view, spec)) return
+                    injectDesktopViewport(view, spec)
                     val runnable = identityProbeRunnable
                     if (runnable != null && mainInputEnabled &&
                         lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) &&
@@ -2059,8 +2214,8 @@ class AccountWebActivity : AppCompatActivity() {
                             ).show()
                             focusTab(tab)
                         } else {
-                            AccountSessionCoordinator.emitSessionFailed(spec.switchSeq, spec.viewInstanceId, AccountSessionLanguage.text3("账号页面已被系统回收，请重新打开", "The account page was reclaimed by the system, please reopen it", "Halaman akun telah diambil alih sistem, silakan buka lagi"))
-                            closeAndFinishFromManager()
+                            tab.view = null
+                            failTab(tab, AccountSessionLanguage.text3("账号页面已被系统回收，请重新打开", "The account page was reclaimed by the system, please reopen it", "Halaman akun telah diambil alih sistem, silakan buka lagi"))
                         }
                     }
                     return true
@@ -2177,13 +2332,11 @@ class AccountWebActivity : AppCompatActivity() {
             mainWebView = null
             mainWebContainer.removeAllViews()
             runCatching { wv?.destroy() }
-            AccountSessionCoordinator.emitSessionFailed(
-                spec.switchSeq,
-                spec.viewInstanceId,
+            tab.view = null
+            failTab(
+                tab,
                 AccountSessionLanguage.text3("打开 Android WebView 会话失败: ${t.message ?: t.javaClass.simpleName}", "Failed to open the Android WebView session: ${t.message ?: t.javaClass.simpleName}", "Gagal membuka sesi Android WebView: ${t.message ?: t.javaClass.simpleName}"),
             )
-            closingFromManager = true
-            finish()
             return
         }
     }
@@ -2218,19 +2371,44 @@ class AccountWebActivity : AppCompatActivity() {
         desktopBtn.alpha = if (enabled) 1f else 0.75f
     }
 
+    /**
+     * Desktop beneran (v0.5.84): UA desktop SAJA tidak cukup — situs
+     * responsif layout dari lebar CSS viewport. Paksa meta viewport
+     * width=1280 (DesktopViewport) + pinch zoom; Mobile memulihkan
+     * meta asal + zoom default. Injeksi diulang tiap halaman selesai
+     * dimuat (injectDesktopViewport) karena navigasi mengganti DOM.
+     */
     private fun applyDesktopMode(wv: WebView, spec: AndroidAccountSessionSpec) {
         try {
             if (desktopModeEnabled(spec)) {
                 wv.settings.userAgentString = DESKTOP_USER_AGENT
                 wv.settings.useWideViewPort = true
                 wv.settings.loadWithOverviewMode = true
-            } else if (wv.settings.userAgentString == DESKTOP_USER_AGENT) {
-                wv.settings.userAgentString = sanitizeAndroidUserAgent(
-                    WebSettings.getDefaultUserAgent(applicationContext),
-                )
+                wv.settings.setSupportZoom(true)
+                wv.settings.builtInZoomControls = true
+                wv.settings.displayZoomControls = false
+            } else {
+                if (wv.settings.userAgentString == DESKTOP_USER_AGENT) {
+                    wv.settings.userAgentString = sanitizeAndroidUserAgent(
+                        WebSettings.getDefaultUserAgent(applicationContext),
+                    )
+                }
+                wv.settings.builtInZoomControls = false
+                wv.settings.displayZoomControls = false
             }
         } catch (_: Exception) {
         }
+    }
+
+    private fun injectDesktopViewport(wv: WebView, spec: AndroidAccountSessionSpec) {
+        val script = if (desktopModeEnabled(spec)) {
+            val widthDp = (resources.displayMetrics.widthPixels /
+                resources.displayMetrics.density).toInt()
+            DesktopViewport.applyScript(widthDp)
+        } else {
+            DesktopViewport.restoreScript()
+        }
+        runCatching { wv.evaluateJavascript(script, null) }
     }
 
     private fun toggleDesktopMode() {
@@ -2241,9 +2419,19 @@ class AccountWebActivity : AppCompatActivity() {
             .putBoolean("desktop_${spec.uuid}", enabled)
             .apply()
         updateDesktopButtonLabel(spec)
-        val target = popupWebView ?: mainWebView ?: return
-        applyDesktopMode(target, spec)
-        target.reload()
+        // Kena halaman utama tab fokus DAN popup bila ada (dulu popup
+        // saja, halaman utama tidak berubah). Reload halaman saat ini;
+        // meta viewport dipasang lagi di onPageFinished.
+        val main = mainWebView
+        val popup = popupWebView
+        if (main != null) {
+            applyDesktopMode(main, spec)
+            main.reload()
+        }
+        if (popup != null) {
+            applyDesktopMode(popup, spec)
+            popup.reload()
+        }
     }
 
     // ---------- exit IP through this account's profile (v0.5.82) ----------
@@ -2466,6 +2654,10 @@ class AccountWebActivity : AppCompatActivity() {
                 view.isFocusable = true
                 view.isFocusableInTouchMode = true
                 popupInputEnabled = true
+            }
+
+            override fun onPageFinished(view: WebView, url: String?) {
+                if (view === popupWebView) injectDesktopViewport(view, spec)
             }
 
             override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {

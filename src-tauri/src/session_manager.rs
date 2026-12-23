@@ -4760,6 +4760,7 @@ struct WarmDesktopEntry {
   alive_flag: Arc<AtomicBool>,
 }
 
+#[derive(Clone)]
 struct ActiveSessionSlot {
   account_key: AccountKey,
   view_instance_id: u64,
@@ -5001,6 +5002,11 @@ struct InnerState {
   conflicts: Vec<ConflictItem>,
   selected_provider_id: ProviderId,
   active_slot: Option<ActiveSessionSlot>,
+  /// Stack v0.5.84: slot per tab browser terbuka (mobile). active_slot
+  /// adalah cermin tab fokus; peta ini yang membuat fokus chip bisa
+  /// menyinkronkan slot tanpa activityClosed dibuang/destroyAllTabs.
+  #[cfg(mobile)]
+  tab_slots: HashMap<AccountKey, ActiveSessionSlot>,
   last_active_per_provider: HashMap<ProviderId, AccountKey>,
   #[cfg(desktop)]
   warm_pool: HashMap<AccountKey, WarmDesktopEntry>,
@@ -6980,6 +6986,8 @@ impl SessionManager {
         conflicts: loaded.conflicts,
         selected_provider_id: initial_provider,
         active_slot: None,
+        #[cfg(mobile)]
+        tab_slots: HashMap::new(),
         last_active_per_provider: HashMap::new(),
         #[cfg(desktop)]
         warm_pool: HashMap::new(),
@@ -8574,6 +8582,7 @@ impl SessionManager {
       #[cfg(mobile)]
       {
         let _ = old_slot;
+        locked.tab_slots.clear();
         let _ = crate::platform::mobile::close_active_session(app, next_seq).await;
       }
     }
@@ -21298,8 +21307,14 @@ impl SessionManager {
         locked.active_group_id = None;
         locked.selected_provider_id = key.provider_id.clone();
         locked.notice = None;
-        self.hide_foreground_slot(app, next_seq, &mut locked).await;
-        if Self::uses_native_direct_stage(&acc) {
+        // v0.5.84: tab browser terbuka = jangan hide_foreground_slot
+        // (itu close_active_session = destroyAllTabs). Akun dibuka
+        // sebagai tab/fokus tab; direct stage tetap chat di daftar
+        // dengan tab utuh di belakang.
+        if locked.tab_slots.is_empty() {
+          self.hide_foreground_slot(app, next_seq, &mut locked).await;
+        }
+        if Self::uses_native_direct_stage(&acc) && locked.tab_slots.is_empty() {
           locked.active_slot = Some(ActiveSessionSlot {
             account_key: key.clone(),
             view_instance_id,
@@ -23004,12 +23019,14 @@ impl SessionManager {
         .ok_or_else(|| crate::ui_strings::tr("未找到对应的服务配置"))?;
       let pending_url = locked.pending_open_urls.remove(&key);
       let target_entry_url = account_open_url(&account, &spec, pending_url);
-      locked.active_slot = Some(ActiveSessionSlot {
-        account_key: key,
+      let slot = ActiveSessionSlot {
+        account_key: key.clone(),
         view_instance_id,
         switch_seq: expected_seq,
         committed: false,
-      });
+      };
+      locked.active_slot = Some(slot.clone());
+      locked.tab_slots.insert(key, slot);
       (spec, target_entry_url)
     };
 
@@ -23046,9 +23063,41 @@ impl SessionManager {
       let mut locked = self.inner.lock().await;
       if self.current_seq.load(Ordering::SeqCst) == expected_seq {
         locked.active_slot = None;
+        locked.tab_slots.remove(&AccountKey {
+          provider_id: account.provider_id.clone(),
+          uuid: account.uuid.clone(),
+        });
         locked.notice = Some(crate::ui_strings::tr_fmt("打开独立会话页面失败: {err}", &[&(err).to_string()]));
       }
       return Ok(Self::snapshot_from_locked(&locked));
+    }
+
+    // v0.5.84: segarkan daftar picker tab di dalam browser.
+    #[cfg(target_os = "android")]
+    {
+      let picker = {
+        let locked = self.inner.lock().await;
+        locked
+          .store
+          .accounts
+          .iter()
+          .filter(|a| !a.provider_id.is_external())
+          .filter_map(|a| {
+            let spec = resolve_provider(&a.provider_id)?;
+            if !spec.info.enabled {
+              return None;
+            }
+            Some(crate::platform::mobile::TabPickerAccountPayload {
+              provider_id: a.provider_id.as_str().to_string(),
+              provider_name: spec.info.short_name,
+              uuid: a.uuid.clone(),
+              alias: a.alias.clone(),
+              category: normalize_provider_category(Some(&spec.info.category)),
+            })
+          })
+          .collect::<Vec<_>>()
+      };
+      let _ = crate::platform::mobile::set_tab_picker_accounts(app, picker).await;
     }
 
     Ok(self.get_snapshot().await)
@@ -23359,18 +23408,27 @@ impl SessionManager {
       } => {
         let snap = {
           let mut locked = self.inner.lock().await;
-          if self.current_seq.load(Ordering::SeqCst) != switch_seq {
-            return;
-          }
-          let matches = locked
+          // v0.5.84: cocokkan ke slot tab, bukan current_seq global —
+          // tab fokus hasil pindah chip seq-nya memang lebih tua.
+          let failed_key = locked
+            .tab_slots
+            .iter()
+            .find(|(_, s)| s.switch_seq == switch_seq && s.view_instance_id == view_instance_id)
+            .map(|(k, _)| k.clone());
+          let active_matches = locked
             .active_slot
             .as_ref()
             .map(|s| s.switch_seq == switch_seq && s.view_instance_id == view_instance_id)
             .unwrap_or(false);
-          if !matches {
+          if failed_key.is_none() && !active_matches {
             return;
           }
-          locked.active_slot = None;
+          if let Some(k) = failed_key {
+            locked.tab_slots.remove(&k);
+          }
+          if active_matches {
+            locked.active_slot = None;
+          }
           locked.notice = Some(reason);
           Self::snapshot_from_locked(&locked)
         };
@@ -23550,6 +23608,120 @@ impl SessionManager {
           )
           .await;
       }
+      MobileSessionEvent::TabOpenRequested { provider_id, uuid } => {
+        // v0.5.84 picker tab: buka browser langsung sebagai tab,
+        // melewati direct stage switch_account dan tanpa
+        // hide_foreground_slot (tab lain tidak hancur).
+        let Some(pid) = ProviderId::parse(&provider_id) else {
+          return;
+        };
+        let Some(norm_uuid) = normalize_uuid(&uuid) else {
+          return;
+        };
+        if pid.is_external() {
+          return;
+        }
+        let key = AccountKey {
+          provider_id: pid,
+          uuid: norm_uuid,
+        };
+        let account = {
+          let locked = self.inner.lock().await;
+          if !locked.conflicts.is_empty() || locked.store.pending_cleanup.contains(&key) {
+            return;
+          }
+          let Some(acc) = locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
+            .cloned()
+          else {
+            return;
+          };
+          let Some(spec) = resolve_provider(&key.provider_id) else {
+            return;
+          };
+          if !spec.info.enabled {
+            return;
+          }
+          if platform::parse_account_proxy(acc.proxy_url.as_deref().unwrap_or_default()).is_err() {
+            return;
+          }
+          acc
+        };
+        let next_seq = self.current_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let view_instance_id = self.view_counter.fetch_add(1, Ordering::SeqCst);
+        let _ = self
+          .open_mobile_session(app, account, next_seq, view_instance_id, false)
+          .await;
+      }
+      MobileSessionEvent::TabFocusChanged {
+        provider_id,
+        uuid,
+        switch_seq,
+        view_instance_id,
+      } => {
+        // Sinkron slot aktif ke tab fokus (chip/picker/cold/tutup).
+        let Some(pid) = ProviderId::parse(&provider_id) else {
+          return;
+        };
+        let Some(norm_uuid) = normalize_uuid(&uuid) else {
+          return;
+        };
+        let key = AccountKey {
+          provider_id: pid,
+          uuid: norm_uuid,
+        };
+        let snap = {
+          let mut locked = self.inner.lock().await;
+          let Some(slot) = locked.tab_slots.get(&key).cloned() else {
+            return;
+          };
+          if slot.switch_seq != switch_seq || slot.view_instance_id != view_instance_id {
+            return;
+          }
+          locked.active_slot = Some(slot);
+          locked.selected_provider_id = key.provider_id.clone();
+          self.active_view_id.store(view_instance_id, Ordering::SeqCst);
+          Self::snapshot_from_locked(&locked)
+        };
+        self.emit_snapshot(app, &snap);
+      }
+      MobileSessionEvent::TabClosed {
+        provider_id,
+        uuid,
+        switch_seq,
+        view_instance_id,
+      } => {
+        let Some(pid) = ProviderId::parse(&provider_id) else {
+          return;
+        };
+        let Some(norm_uuid) = normalize_uuid(&uuid) else {
+          return;
+        };
+        let key = AccountKey {
+          provider_id: pid,
+          uuid: norm_uuid,
+        };
+        let mut locked = self.inner.lock().await;
+        let matches = locked
+          .tab_slots
+          .get(&key)
+          .map(|s| s.switch_seq == switch_seq && s.view_instance_id == view_instance_id)
+          .unwrap_or(false);
+        if matches {
+          locked.tab_slots.remove(&key);
+          let active_matches = locked
+            .active_slot
+            .as_ref()
+            .map(|s| s.account_key == key)
+            .unwrap_or(false);
+          if active_matches {
+            locked.active_slot = None;
+          }
+        }
+      }
       MobileSessionEvent::DeepSeekTokenCaptured { .. } => {
         // Stack v0.5.7 (item 3): deliberately ignored. The DeepSeek web
         // userToken must no longer be captured or cached — automated
@@ -23568,15 +23740,10 @@ impl SessionManager {
     expected_seq: u64,
     committed_url: Url,
   ) {
-    if self.current_seq.load(Ordering::SeqCst) != expected_seq {
-      return;
-    }
-
+    // v0.5.84: gerbang commit adalah kecocokan slot tab di bawah,
+    // bukan current_seq global (tab fokus lama seq-nya lebih tua).
     let snap_opt = {
       let mut locked = self.inner.lock().await;
-      if self.current_seq.load(Ordering::SeqCst) != expected_seq {
-        return;
-      }
       let Some(spec) = resolve_provider(&key.provider_id) else {
         return;
       };
@@ -23584,7 +23751,6 @@ impl SessionManager {
         return;
       }
       if !locked.conflicts.is_empty() || locked.store.pending_cleanup.contains(&key) {
-        self.hide_foreground_slot(app, expected_seq, &mut locked).await;
         return;
       }
       let Some(acc) = locked
@@ -23594,7 +23760,6 @@ impl SessionManager {
         .find(|a| a.provider_id == key.provider_id && a.uuid == key.uuid)
         .cloned()
       else {
-        self.hide_foreground_slot(app, expected_seq, &mut locked).await;
         return;
       };
 
@@ -23615,11 +23780,13 @@ impl SessionManager {
       locked.store.last_committed = Some(key.clone());
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         locked.store.last_committed = prev_last;
-        self.hide_foreground_slot(app, expected_seq, &mut locked).await;
         locked.notice = Some(crate::ui_strings::tr_fmt("提交账号记录写盘失败，已回退管理页: {err}", &[&(err).to_string()]));
         Some(Self::snapshot_from_locked(&locked))
       } else {
         if let Some(slot) = &mut locked.active_slot {
+          slot.committed = true;
+        }
+        if let Some(slot) = locked.tab_slots.get_mut(&key) {
           slot.committed = true;
         }
         let title = format!("{} · {}", spec.info.short_name, acc.alias);

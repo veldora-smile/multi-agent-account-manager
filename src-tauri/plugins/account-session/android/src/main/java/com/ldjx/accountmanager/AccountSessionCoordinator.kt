@@ -10,7 +10,7 @@ data class AndroidAccountSessionSpec(
     val providerId: String,
     val providerName: String,
     val uuid: String,
-    val alias: String,
+    var alias: String,
     val autoAlias: Boolean,
     val entryUrl: String,
     // Stack v0.5.73 (kategori akun): non-agent = no identity probe.
@@ -18,10 +18,21 @@ data class AndroidAccountSessionSpec(
     val allowedHosts: List<String>,
     val timezone: String? = null,
     val timezoneInitScript: String? = null,
-    val proxyUrl: String? = null,
-    val switchSeq: Long,
-    val viewInstanceId: Long,
+    var proxyUrl: String? = null,
+    // var: tab hidup yang dibuka lagi menerima seq/view baru dari Rust
+    // tanpa mengganti objek spec (closure client terikat objek ini).
+    var switchSeq: Long,
+    var viewInstanceId: Long,
     val isColdStart: Boolean,
+)
+
+/** Akun yang bisa dibuka sebagai tab dari picker di dalam browser (v0.5.84). */
+data class TabPickerAccount(
+    val providerId: String,
+    val providerName: String,
+    val uuid: String,
+    var alias: String,
+    val category: String,
 )
 
 object AccountSessionCoordinator {
@@ -37,17 +48,34 @@ object AccountSessionCoordinator {
     private var committedSpec: AndroidAccountSessionSpec? = null
     private var activityRef: WeakReference<AccountWebActivity>? = null
     private var openTabUuids: Set<String> = emptySet()
+    private var tabPickerAccounts: List<TabPickerAccount> = emptyList()
+
+    fun setTabPickerAccounts(accounts: List<TabPickerAccount>) {
+        synchronized(lock) { tabPickerAccounts = accounts }
+    }
+
+    fun tabPickerAccounts(): List<TabPickerAccount> =
+        synchronized(lock) { tabPickerAccounts }
 
     fun setOpenTabUuids(uuids: Set<String>) {
         synchronized(lock) { openTabUuids = uuids }
     }
 
-    /** Fokus tab internal / rollback tab penuh: arahkan sesi aktif ke spec tab. */
+    /**
+     * Fokus tab internal / rollback tab penuh: arahkan sesi aktif ke
+     * spec tab. v0.5.84: latestSwitchSeq TIDAK dimundurkan (dulu
+     * memundurkan seq membuat activityClosed tidak cocok dengan slot
+     * Rust dan tab berikutnya menghancurkan semua tab). Gerbang
+     * isCurrent cukup mencocokkan spec aktif; seq monoton hanya untuk
+     * menolak permintaan buka yang lebih tua dari yang terakhir.
+     */
     fun restoreActiveSpec(spec: AndroidAccountSessionSpec) {
         synchronized(lock) {
             activeSpec = spec
             committedSpec = spec
-            latestSwitchSeq = spec.switchSeq
+            if (spec.switchSeq > latestSwitchSeq) {
+                latestSwitchSeq = spec.switchSeq
+            }
         }
     }
 
@@ -118,8 +146,7 @@ object AccountSessionCoordinator {
     fun isCurrent(switchSeq: Long, viewInstanceId: Long): Boolean {
         synchronized(lock) {
             val cur = activeSpec ?: return false
-            return latestSwitchSeq == switchSeq &&
-                cur.switchSeq == switchSeq &&
+            return cur.switchSeq == switchSeq &&
                 cur.viewInstanceId == viewInstanceId
         }
     }
@@ -129,7 +156,7 @@ object AccountSessionCoordinator {
         val specSnapshot: AndroidAccountSessionSpec?
         synchronized(lock) {
             val cur = activeSpec
-            if (cur == null || latestSwitchSeq != switchSeq || cur.switchSeq != switchSeq) {
+            if (cur == null || cur.switchSeq != switchSeq) {
                 return
             }
             committedSpec = cur
@@ -302,6 +329,46 @@ object AccountSessionCoordinator {
             put("previousSwitchSeq", previousSwitchSeq)
         }
         ch.send(obj)
+    }
+
+    /** Picker tab: user memilih akun untuk dibuka sebagai tab (v0.5.84). */
+    fun emitTabOpenRequested(providerId: String, uuid: String) {
+        val ch = synchronized(lock) { eventChannel } ?: return
+        ch.send(
+            JSObject().apply {
+                put("kind", "tabOpenRequested")
+                put("providerId", providerId)
+                put("uuid", uuid)
+            },
+        )
+    }
+
+    /** Fokus chip berubah: Rust menyinkronkan slot aktif ke tab ini. */
+    fun emitTabFocusChanged(spec: AndroidAccountSessionSpec) {
+        val ch = synchronized(lock) { eventChannel } ?: return
+        ch.send(
+            JSObject().apply {
+                put("kind", "tabFocusChanged")
+                put("providerId", spec.providerId)
+                put("uuid", spec.uuid)
+                put("switchSeq", spec.switchSeq)
+                put("viewInstanceId", spec.viewInstanceId)
+            },
+        )
+    }
+
+    /** Tab ditutup user: Rust membuang slot tab itu dari peta tab. */
+    fun emitTabClosed(spec: AndroidAccountSessionSpec) {
+        val ch = synchronized(lock) { eventChannel } ?: return
+        ch.send(
+            JSObject().apply {
+                put("kind", "tabClosed")
+                put("providerId", spec.providerId)
+                put("uuid", spec.uuid)
+                put("switchSeq", spec.switchSeq)
+                put("viewInstanceId", spec.viewInstanceId)
+            },
+        )
     }
 
     fun emitUpdateProgress(

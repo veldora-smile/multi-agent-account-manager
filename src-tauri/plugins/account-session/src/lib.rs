@@ -119,6 +119,29 @@ pub enum MobileSessionEvent {
   /// account webview's localStorage. The Rust side caches it in the account
   /// profile dir so group protocol turns can authenticate. A bearer
   /// credential — never log it. An empty token clears the cache (logout).
+  /// Stack v0.5.84: picker di dalam browser akun memilih akun untuk
+  /// dibuka sebagai tab (melewati direct stage switch_account).
+  #[serde(rename_all = "camelCase")]
+  TabOpenRequested {
+    provider_id: String,
+    uuid: String,
+  },
+  /// Fokus chip berubah: slot aktif Rust disinkronkan ke tab ini.
+  #[serde(rename_all = "camelCase")]
+  TabFocusChanged {
+    provider_id: String,
+    uuid: String,
+    switch_seq: u64,
+    view_instance_id: u64,
+  },
+  /// Tab ditutup user: buang slot tab itu dari peta tab Rust.
+  #[serde(rename_all = "camelCase")]
+  TabClosed {
+    provider_id: String,
+    uuid: String,
+    switch_seq: u64,
+    view_instance_id: u64,
+  },
   #[serde(rename_all = "camelCase")]
   DeepSeekTokenCaptured {
     uuid: String,
@@ -632,5 +655,35 @@ pub async fn share_text_file(
       serde_json::json!({ "fileName": file_name, "content": content }),
     )
     .await
+    .map_err(|e| e.to_string())
+}
+
+#[cfg(mobile)]
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TabPickerAccountPayload {
+  pub provider_id: String,
+  pub provider_name: String,
+  pub uuid: String,
+  pub alias: String,
+  pub category: String,
+}
+
+/// Stack v0.5.84: dorong daftar akun picker tab ke Kotlin. Dipanggil
+/// Rust saja (bukan frontend), jadi tidak ada ACL command baru.
+#[cfg(mobile)]
+pub async fn set_tab_picker_accounts(
+  app: &AppHandle,
+  accounts: Vec<TabPickerAccountPayload>,
+) -> Result<(), String> {
+  let bridge = app.state::<MobileSessionBridge<tauri::Wry>>();
+  bridge
+    .0
+    .run_mobile_plugin_async::<serde_json::Value>(
+      "setTabPickerAccounts",
+      serde_json::json!({ "accounts": accounts }),
+    )
+    .await
+    .map(|_| ())
     .map_err(|e| e.to_string())
 }

@@ -139,6 +139,20 @@ class OpenSessionArgs {
 }
 
 @InvokeArg
+class TabPickerAccountArg {
+    var providerId: String = ""
+    var providerName: String = ""
+    var uuid: String = ""
+    var alias: String = ""
+    var category: String = "agent"
+}
+
+@InvokeArg
+class SetTabPickerAccountsArgs {
+    var accounts: Array<TabPickerAccountArg> = emptyArray()
+}
+
+@InvokeArg
 class UpdateTitleArgs {
     var switchSeq: Long = 0L
     var title: String = ""
@@ -394,6 +408,20 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
         } catch (t: Throwable) {
             invoke.reject(AccountSessionLanguage.text3("打开账号会话失败: ${t.message ?: t.javaClass.simpleName}", "Failed to open account session: ${t.message ?: t.javaClass.simpleName}", "Gagal membuka sesi akun: ${t.message ?: t.javaClass.simpleName}"))
         }
+    }
+
+    // v0.5.84: Rust mendorong daftar akun yang bisa dibuka sebagai tab
+    // ke picker di dalam browser akun. Dipanggil Rust saja, bukan
+    // frontend, jadi tidak ada ACL command baru.
+    @Command
+    fun setTabPickerAccounts(invoke: Invoke) {
+        val args = invoke.parseArgs(SetTabPickerAccountsArgs::class.java)
+        AccountSessionCoordinator.setTabPickerAccounts(
+            args.accounts.map {
+                TabPickerAccount(it.providerId, it.providerName, it.uuid, it.alias, it.category)
+            },
+        )
+        invoke.resolve(JSObject())
     }
 
     @Command
