@@ -6925,11 +6925,14 @@ body {
   overflow: hidden;
 }
 
-/* Stack v0.5.85: main-tab swipe pages. The current page and an
-   inert neighbour preview translate together (transform only);
-   the neighbour sits above with a soft leading shadow. */
+/* Stack v0.5.86: main-tab swipe, light version. ONE page
+   translates over the theme background; there is no neighbour
+   copy (v0.5.85's inert full-DOM neighbour doubled the page
+   and dropped frames on the phone). will-change is set from
+   JS only while a gesture is active. */
 .mobile-im-body {
   position: relative;
+  background: var(--wx-mob-bg, var(--stage-bg));
 }
 .mobile-tab-page {
   flex: 1;
@@ -6938,14 +6941,6 @@ body {
   flex-direction: column;
   overflow: hidden;
   background: var(--wx-mob-bg, var(--stage-bg));
-  will-change: transform;
-}
-.mobile-tab-page.is-neighbour {
-  position: absolute;
-  inset: 0;
-  z-index: 5;
-  pointer-events: none;
-  box-shadow: 0 0 24px rgba(29, 43, 31, 0.18);
 }
 
 .mobile-im-header {

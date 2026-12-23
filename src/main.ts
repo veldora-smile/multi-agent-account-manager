@@ -6310,6 +6310,11 @@ let navPillAnim: { from: number; to: number; startedAt: number } | null =
   null;
 /** Tahap 4: = --motion-slow in styles.css (nav indicator/pop/color). */
 const NAV_PILL_MS = 240;
+/** Stack v0.5.86: tab-swipe settle lock (epoch ms). Module
+ * scope so the binding created by the commit render honours
+ * the lock the old binding set; new touches during settle
+ * are ignored instead of racing the commit timer. */
+let tabSwipeSettleUntil = 0;
 
 function prefersReducedMotion(): boolean {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -24849,19 +24854,27 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (next) switchMobileTab(next);
   });
 
-  // Stack v0.5.85: swipe between the main tabs. The current page
-  // follows the finger, the neighbour page is rendered inert
-  // beside it, and the bottom-nav indicator tracks the same
-  // fraction. Guards keep every older gesture intact: only the
-  // main list pages (this binding exists nowhere else — chat,
-  // group stage and the account browser never see it), never
-  // under a modal/sheet/menu/long-press, never from a search
-  // field or a horizontally scrolling chip row, and a vertical
-  // start rejects for good so scroll + pull-to-refresh win.
+  // Stack v0.5.86: swipe between the main mobile tabs, light
+  // version after the v0.5.85 phone video (double page, FPS
+  // drop). ONE page only: the current page follows the finger
+  // over the theme background, no neighbour DOM is ever built,
+  // frames go through rAF with the width cached at engage, and
+  // the wholesale commit render happens once in the middle of
+  // the motion (page out, render, page in) instead of at the
+  // end. The pill indicator shares the page's fraction, easing
+  // and duration. Guards keep every older gesture intact: only
+  // the main list pages (this binding exists nowhere else —
+  // chat, group stage and the account browser never see it),
+  // never under a modal/sheet/menu/long-press, never from a
+  // search field or a horizontally scrolling chip row, and a
+  // vertical start rejects for good so scroll +
+  // pull-to-refresh win.
   const tabSwipeBody = document.querySelector<HTMLElement>(".mobile-im-body");
   const tabSwipePage = tabSwipeBody?.querySelector<HTMLElement>(".mobile-tab-page");
   if (tabSwipeBody && tabSwipePage && isMobilePlatform(state.platform)) {
     const TAB_ORDER: MobileTab[] = ["messages", "contacts", "me"];
+    const SETTLE_MS = 200;
+    const SETTLE_EASE = "cubic-bezier(0.2, 0, 0, 1)";
     let swipeState: SwipeGestureState = "pending";
     let swipeTouchId: number | null = null;
     let swipeStartX = 0;
@@ -24869,9 +24882,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     let swipeLastX = 0;
     let swipeLastT = 0;
     let swipeVelocity = 0;
-    let swipeDir = 0;
-    let neighbourEl: HTMLElement | null = null;
-    let neighbourTab: MobileTab | null = null;
+    let swipeEngaged = false;
+    let cachedWidthLayout = 0;
+    let cachedZoom = 1;
+    let rafId: number | null = null;
+    let pendingDx: number | null = null;
+    let settleGeneration = 0;
     const swipeGestureToken = {};
     const indicatorEl = document.querySelector<HTMLElement>(".mobile-nav-indicator");
 
@@ -24910,125 +24926,145 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       );
     };
 
-    const dropNeighbour = () => {
-      neighbourEl?.remove();
-      neighbourEl = null;
-      neighbourTab = null;
+    const hasTarget = (dir: number): boolean =>
+      TAB_ORDER[mobileTabIndex(mobileTab) + dir] !== undefined;
+
+    const cancelFrame = () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = null;
+      pendingDx = null;
     };
 
-    const ensureNeighbour = (dir: number) => {
-      const idx = mobileTabIndex(mobileTab) + dir;
-      const tab = TAB_ORDER[idx];
-      if (!tab) {
-        dropNeighbour();
-        return;
-      }
-      if (neighbourTab === tab && neighbourEl) return;
-      dropNeighbour();
-      neighbourTab = tab;
-      const el = document.createElement("div");
-      el.className = "mobile-tab-page is-neighbour";
-      el.setAttribute("aria-hidden", "true");
-      el.innerHTML =
-        tab === "messages"
-          ? renderMobileMessagesTab(state)
-          : tab === "me"
-            ? renderMobileMeTab(state)
-            : renderMobileContactsTab(state);
-      // Inert preview: no duplicate ids for lookups mid-gesture,
-      // no focus, no taps.
-      el.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id"));
-      tabSwipeBody.appendChild(el);
-      const saved = scrollRegistryOffsets.get(`mobile:${tab}`)?.[0];
-      const scroller = el.querySelector<HTMLElement>(".mobile-im-scroll");
-      if (scroller && saved) scroller.scrollTop = saved.top;
-      neighbourEl = el;
-    };
-
+    // One frame write: page transform + pill fraction from the
+    // same offset. No layout reads here — width/zoom were
+    // cached once at engage.
     const applySwipeFrame = (dxVisual: number) => {
-      const zoom = uiZoomFactor();
-      const widthLayout = visualToLayoutPx(
-        tabSwipeBody.getBoundingClientRect().width,
-        zoom
-      );
+      if (!tabSwipePage.isConnected) return;
       const dir = dxVisual < 0 ? 1 : -1;
-      if (dir !== swipeDir) {
-        swipeDir = dir;
-        ensureNeighbour(dir);
-      }
-      const hasNeighbour = neighbourEl !== null;
-      const offset = mobileTabSwipeOffsetLayout(dxVisual, zoom, hasNeighbour);
+      const offset = mobileTabSwipeOffsetLayout(
+        dxVisual,
+        cachedZoom,
+        hasTarget(dir)
+      );
       tabSwipePage.style.transform = `translateX(${offset}px)`;
-      if (neighbourEl) {
-        neighbourEl.style.transform = `translateX(${
-          dir * widthLayout + offset
-        }px)`;
-      }
-      if (indicatorEl && widthLayout > 0) {
+      if (indicatorEl && cachedWidthLayout > 0) {
         const frac =
           mobileTabIndex(mobileTab) +
-          Math.max(-1, Math.min(1, offset / widthLayout));
+          Math.max(-1, Math.min(1, offset / cachedWidthLayout));
         indicatorEl.style.transition = "none";
         indicatorEl.style.transform = `translateX(calc(${frac} * (100% + 6px)))`;
       }
     };
 
+    const scheduleSwipeFrame = (dxVisual: number) => {
+      pendingDx = dxVisual;
+      if (rafId !== null) return;
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        if (pendingDx === null) return;
+        const dx = pendingDx;
+        pendingDx = null;
+        applySwipeFrame(dx);
+      });
+    };
+
+    const cleanupPageStyles = () => {
+      if (!tabSwipePage.isConnected) return;
+      tabSwipePage.style.transition = "";
+      tabSwipePage.style.transform = "";
+      tabSwipePage.style.willChange = "";
+    };
+
+    const cleanupIndicatorStyles = () => {
+      if (!indicatorEl || !indicatorEl.isConnected) return;
+      indicatorEl.style.transition = "";
+      indicatorEl.style.transform = "";
+    };
+
+    // Settle is locked: tabSwipeSettleUntil (module scope, so
+    // the fresh binding after the commit render honours it too)
+    // ignores new touches, and the generation + isConnected
+    // checks stop a stale timer from committing into a DOM a
+    // wholesale render already replaced.
     const settleSwipe = (commitDir: number) => {
-      const zoom = uiZoomFactor();
-      const widthLayout = visualToLayoutPx(
-        tabSwipeBody.getBoundingClientRect().width,
-        zoom
-      );
+      cancelFrame();
+      const generation = ++settleGeneration;
       const reduced = prefersReducedMotion();
-      const ms = reduced ? 0 : 300;
-      const ease = "cubic-bezier(0.2, 0, 0, 1)";
-      tabSwipePage.style.transition = `transform ${ms}ms ${ease}`;
-      if (neighbourEl) {
-        neighbourEl.style.transition = `transform ${ms}ms ${ease}`;
-      }
-      const currentX = commitDir === 0 ? 0 : -commitDir * widthLayout;
-      tabSwipePage.style.transform = `translateX(${currentX}px)`;
-      if (neighbourEl) {
-        neighbourEl.style.transform = `translateX(${
-          commitDir === 0 ? swipeDir * widthLayout : 0
-        }px)`;
-      }
-      const fromFrac =
-        mobileTabIndex(mobileTab) +
-        (widthLayout > 0
-          ? Math.max(
-              -1,
-              Math.min(
-                1,
-                mobileTabSwipeOffsetLayout(
-                  swipeLastX - swipeStartX,
-                  zoom,
-                  neighbourEl !== null
-                ) / widthLayout
-              )
-            )
-          : 0);
-      window.setTimeout(() => {
+      const ms = reduced ? 0 : SETTLE_MS;
+      const totalMs = commitDir === 0 ? ms : ms * 2;
+      tabSwipeSettleUntil = Date.now() + totalMs + 40;
+      holdSnapshotRenders(totalMs + 160);
+      if (!tabSwipePage.isConnected) {
         endActiveGesture(swipeGestureToken);
-        if (commitDir !== 0) {
-          const next = TAB_ORDER[mobileTabIndex(mobileTab) + commitDir];
-          dropNeighbour();
-          if (next) switchMobileTab(next, fromFrac);
+        return;
+      }
+      // Flush the finger's last position before transitioning,
+      // so the settle starts exactly where the finger left it.
+      applySwipeFrame(swipeLastX - swipeStartX);
+      const targetIndex = mobileTabIndex(mobileTab) + commitDir;
+      tabSwipePage.style.transition = `transform ${ms}ms ${SETTLE_EASE}`;
+      tabSwipePage.style.transform = `translateX(${
+        commitDir === 0 ? 0 : -commitDir * cachedWidthLayout
+      }px)`;
+      if (indicatorEl && indicatorEl.isConnected) {
+        indicatorEl.style.transition = `transform ${ms}ms ${SETTLE_EASE}`;
+        indicatorEl.style.transform = `translateX(calc(${targetIndex} * (100% + 6px)))`;
+      }
+      window.setTimeout(() => {
+        if (generation !== settleGeneration) return;
+        endActiveGesture(swipeGestureToken);
+        if (commitDir === 0) {
+          cleanupPageStyles();
+          cleanupIndicatorStyles();
           return;
         }
-        tabSwipePage.style.transition = "";
-        tabSwipePage.style.transform = "";
-        if (indicatorEl) {
-          indicatorEl.style.transition = "";
-          indicatorEl.style.transform = "";
+        if (!tabSwipePage.isConnected) return;
+        const next = TAB_ORDER[targetIndex];
+        if (!next) {
+          cleanupPageStyles();
+          cleanupIndicatorStyles();
+          return;
         }
-        dropNeighbour();
+        // The one wholesale render, mid-motion while the old
+        // page is off-screen. pillFrom = target slot: the pill
+        // already arrived with the page, FLIP must not restart.
+        switchMobileTab(next, targetIndex);
+        if (reduced) return;
+        const incoming =
+          document.querySelector<HTMLElement>(".mobile-tab-page");
+        if (!incoming || incoming === tabSwipePage) return;
+        incoming.style.willChange = "transform";
+        incoming.style.transition = "none";
+        incoming.style.transform = `translateX(${commitDir * cachedWidthLayout}px)`;
+        void incoming.offsetWidth;
+        incoming.style.transition = `transform ${ms}ms ${SETTLE_EASE}`;
+        incoming.style.transform = "translateX(0px)";
+        window.setTimeout(() => {
+          if (!incoming.isConnected) return;
+          incoming.style.transition = "";
+          incoming.style.transform = "";
+          incoming.style.willChange = "";
+        }, ms + 40);
       }, ms);
+    };
+
+    const abortSwipe = () => {
+      // Long-press sheet / vertical takeover mid-gesture: if
+      // the page already moved, glide it back; the sheet owns
+      // the touch from here.
+      if (swipeEngaged) {
+        settleSwipe(0);
+      } else {
+        cancelFrame();
+        endActiveGesture(swipeGestureToken);
+      }
+      swipeEngaged = false;
     };
 
     tabSwipeBody.addEventListener(
       "touchstart",
       (e) => {
+        if (Date.now() < tabSwipeSettleUntil) return;
         if (swipeTouchId !== null || e.changedTouches.length !== 1) return;
         if (swipeBlocked(e.target)) {
           swipeState = "rejected";
@@ -25040,7 +25076,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         swipeStartY = touch.clientY;
         swipeLastT = Date.now();
         swipeVelocity = 0;
-        swipeDir = 0;
+        swipeEngaged = false;
         swipeState = "pending";
       },
       { passive: true }
@@ -25059,11 +25095,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
         if (!touch) return;
         if (chatRowMenu || modal.kind !== "none") {
-          // A long-press sheet opened under this touch: the swipe
-          // dies, the sheet owns the gesture.
           swipeState = "rejected";
-          if (neighbourEl) settleSwipe(0);
-          endActiveGesture(swipeGestureToken);
+          abortSwipe();
           return;
         }
         const dx = touch.clientX - swipeStartX;
@@ -25071,14 +25104,24 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         const nextState = classifyMobileTabSwipe(dx, dy, swipeState);
         if (nextState === "rejected") {
           swipeState = "rejected";
-          if (neighbourEl) settleSwipe(0);
-          endActiveGesture(swipeGestureToken);
+          abortSwipe();
           return;
         }
+        const wasEngaged = swipeState === "engaged";
         swipeState = nextState;
         if (swipeState !== "engaged") return;
         e.preventDefault();
-        beginActiveGesture(swipeGestureToken);
+        if (!wasEngaged) {
+          // Engage once: cache geometry, promote the one page.
+          swipeEngaged = true;
+          cachedZoom = uiZoomFactor();
+          cachedWidthLayout = visualToLayoutPx(
+            tabSwipeBody.getBoundingClientRect().width,
+            cachedZoom
+          );
+          tabSwipePage.style.willChange = "transform";
+          beginActiveGesture(swipeGestureToken);
+        }
         holdSnapshotRenders(400);
         const now = Date.now();
         if (now > swipeLastT) {
@@ -25086,7 +25129,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
         swipeLastX = touch.clientX;
         swipeLastT = now;
-        applySwipeFrame(dx);
+        scheduleSwipeFrame(dx);
       },
       { passive: false }
     );
@@ -25100,16 +25143,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           break;
         }
       }
-      const wasEngaged = swipeState === "engaged" && neighbourEl !== null;
+      const wasEngaged = swipeState === "engaged" && swipeEngaged;
       swipeTouchId = null;
       swipeState = "pending";
+      swipeEngaged = false;
       if (!wasEngaged) {
+        cancelFrame();
         endActiveGesture(swipeGestureToken);
         return;
       }
-      const dx = (touch?.clientX ?? swipeLastX) - swipeStartX;
-      swipeLastX = touch?.clientX ?? swipeLastX;
-      const widthVisual = tabSwipeBody.getBoundingClientRect().width;
+      if (touch) swipeLastX = touch.clientX;
+      const dx = swipeLastX - swipeStartX;
+      const widthVisual = cachedWidthLayout * cachedZoom;
       const commitDir = cancelled
         ? 0
         : mobileTabSwipeTarget(
