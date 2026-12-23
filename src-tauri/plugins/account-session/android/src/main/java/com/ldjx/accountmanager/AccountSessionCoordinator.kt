@@ -36,6 +36,20 @@ object AccountSessionCoordinator {
     private var activeSpec: AndroidAccountSessionSpec? = null
     private var committedSpec: AndroidAccountSessionSpec? = null
     private var activityRef: WeakReference<AccountWebActivity>? = null
+    private var openTabUuids: Set<String> = emptySet()
+
+    fun setOpenTabUuids(uuids: Set<String>) {
+        synchronized(lock) { openTabUuids = uuids }
+    }
+
+    /** Fokus tab internal / rollback tab penuh: arahkan sesi aktif ke spec tab. */
+    fun restoreActiveSpec(spec: AndroidAccountSessionSpec) {
+        synchronized(lock) {
+            activeSpec = spec
+            committedSpec = spec
+            latestSwitchSeq = spec.switchSeq
+        }
+    }
 
     fun setEventChannel(channel: Channel) {
         val queuedUrl: String?
@@ -142,7 +156,7 @@ object AccountSessionCoordinator {
 
     fun isUuidActive(uuid: String): Boolean {
         synchronized(lock) {
-            return activeSpec?.uuid == uuid
+            return activeSpec?.uuid == uuid || openTabUuids.contains(uuid)
         }
     }
 

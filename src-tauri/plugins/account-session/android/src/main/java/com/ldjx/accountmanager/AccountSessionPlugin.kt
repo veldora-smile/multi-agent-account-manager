@@ -374,6 +374,12 @@ class AccountSessionPlugin(private val activity: Activity) : Plugin(activity) {
                     }
                     if (existing != null && !existing.isFinishing && !existing.isDestroyed) {
                         existing.bindSessionSpec(spec)
+                        // Activity tab mungkin di belakang daftar akun:
+                        // bawa ke depan tanpa membuat instance baru.
+                        val front = Intent(activity, AccountWebActivity::class.java).apply {
+                            addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                        }
+                        runCatching { activity.startActivity(front) }
                     } else {
                         val intent = Intent(activity, AccountWebActivity::class.java).apply {
                             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP)

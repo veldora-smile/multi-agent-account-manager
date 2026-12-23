@@ -43,7 +43,9 @@ import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.HorizontalScrollView
 import android.widget.ProgressBar
+import android.widget.Toast
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
@@ -72,6 +74,19 @@ import java.net.URLDecoder
 import java.util.UUID
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+
+internal class BrowserTab(
+    var spec: AndroidAccountSessionSpec,
+    var view: WebView? = null,
+    var pinned: Boolean = false,
+    var cold: Boolean = false,
+    var lastUrl: String? = null,
+    var title: String = "",
+    var committedAuthority: String? = null,
+    var inputEnabled: Boolean = false,
+    var lastTouched: Long = System.currentTimeMillis(),
+    var renderGoneCount: Int = 0,
+)
 
 class AccountWebActivity : AppCompatActivity() {
 
@@ -123,6 +138,19 @@ class AccountWebActivity : AppCompatActivity() {
     private var lastDownloadedFallbackDir: File? = null
     private var proxyOverrideApplied: Boolean = false
     private var ipCheckInFlight: Boolean = false
+
+    // ---- Tahap 1 tab hidup (v0.5.83) ----
+    // Satu akun satu tab, maks 4, 1 tampil. currentSpec/mainWebView/
+    // committedAuthority/mainInputEnabled adalah cermin tab fokus;
+    // tab latar di-freeze (onPause + renderer waived + dilepas dari
+    // container) karena ProxyController global per proses: proxy
+    // mengikuti tab fokus dan dipasang sebelum tab tujuan di-resume.
+    private val tabs = mutableListOf<BrowserTab>()
+    private var focusedTab: BrowserTab? = null
+    private lateinit var tabBarScroll: HorizontalScrollView
+    private lateinit var tabBarRow: LinearLayout
+    private var localRevealUuid: String? = null
+    private var pendingLoadUrl: String? = null
 
     private data class BlobInitMeta(
         val generation: Long,
@@ -1111,6 +1139,11 @@ class AccountWebActivity : AppCompatActivity() {
                         destroyPopupWebView()
                         return
                     }
+                    val wv = mainWebView
+                    if (wv != null && mainInputEnabled && wv.canGoBack()) {
+                        wv.goBack()
+                        return
+                    }
                     returnToAccountList()
                 }
             },
@@ -1137,19 +1170,40 @@ class AccountWebActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
-        val proxyRaw = currentSpec?.proxyUrl?.trim().orEmpty()
-        if (proxyRaw.isNotEmpty() && !proxyOverrideApplied) {
-            applyAndroidProxyIfNeeded(proxyRaw) {}
+        // Proxy mengikuti tab fokus; pasang dulu sebelum resume view
+        // supaya request pertama tidak keluar lewat IP yang salah.
+        val spec = currentSpec
+        if (spec != null) {
+            applyAndroidProxyIfNeeded(spec.proxyUrl) {
+                if (isDestroyed || isFinishing || currentSpec !== spec) return@applyAndroidProxyIfNeeded
+                mainWebView?.onResume()
+                popupWebView?.onResume()
+                if (mainInputEnabled) startIdentityProbeLoop(spec)
+            }
+        } else {
+            mainWebView?.onResume()
+            popupWebView?.onResume()
         }
-        mainWebView?.onResume()
-        popupWebView?.onResume()
-        if (mainInputEnabled) currentSpec?.let(::startIdentityProbeLoop)
+        renderTabBar()
+    }
+
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level >= TRIM_MEMORY_RUNNING_LOW) {
+            // Tab latar tidak-pin jadi dingin; fokus + pin dipertahankan.
+            tabs.filter { it !== focusedTab && !it.pinned && it.view != null }
+                .forEach { makeTabCold(it) }
+            renderTabBar()
+        }
     }
 
     override fun onPause() {
         stopIdentityProbeLoop()
         mainWebView?.onPause()
         popupWebView?.onPause()
+        // Selama browser akun tidak di depan, jangan tinggalkan proxy
+        // override global terpasang untuk WebView lain di app.
+        clearAndroidProxyOverride()
         super.onPause()
     }
 
@@ -1158,6 +1212,7 @@ class AccountWebActivity : AppCompatActivity() {
         cancelDownloadBannerTimer()
         cancelPendingWebPermissionRequest()
         releaseSessionViews()
+        destroyAllTabs()
         clearAndroidProxyOverride()
         downloadExecutor.shutdownNow()
         AccountSessionCoordinator.detachActivity(this)
@@ -1290,6 +1345,21 @@ class AccountWebActivity : AppCompatActivity() {
         contentFrame.addView(loadingView)
         contentFrame.addView(mainWebContainer)
         column.addView(topBar)
+        tabBarRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(6), dp(2), dp(6), dp(2))
+        }
+        tabBarScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setBackgroundColor(Color.parseColor("#E4E4E4"))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+            addView(tabBarRow)
+        }
+        column.addView(tabBarScroll)
         column.addView(contentFrame)
 
         popupOverlayRoot = LinearLayout(this).apply {
@@ -1531,12 +1601,292 @@ class AccountWebActivity : AppCompatActivity() {
         ViewCompat.requestApplyInsets(root)
     }
 
+
+    // ---------- tab hidup helpers (v0.5.83 Tahap 1) ----------
+
+    private fun syncTabRegistry() {
+        AccountSessionCoordinator.setOpenTabUuids(tabs.map { it.spec.uuid }.toSet())
+    }
+
+    private fun tabLabel(tab: BrowserTab): String {
+        val base = tab.spec.alias.ifBlank { tab.spec.providerName }
+        val pin = if (tab.pinned) " ◆" else ""
+        val cold = if (tab.cold) " ↻" else ""
+        return base + pin + cold
+    }
+
+    private fun renderTabBar() {
+        if (!::tabBarRow.isInitialized) return
+        tabBarRow.removeAllViews()
+        for (tab in tabs) {
+            val focused = tab === focusedTab
+            val chip = Button(this).apply {
+                text = tabLabel(tab)
+                textSize = 12f
+                isAllCaps = false
+                minWidth = 0
+                minimumWidth = 0
+                setPadding(dp(10), dp(2), dp(10), dp(2))
+                alpha = if (tab.cold) 0.55f else 1f
+                setBackgroundColor(
+                    Color.parseColor(if (focused) "#CFE3D2" else "#F2F2F2"),
+                )
+                setOnClickListener { focusTab(tab) }
+                setOnLongClickListener {
+                    tab.pinned = !tab.pinned
+                    Toast.makeText(
+                        this@AccountWebActivity,
+                        if (tab.pinned) AccountSessionLanguage.text3("已固定标签", "Tab pinned", "Tab di-pin")
+                        else AccountSessionLanguage.text3("已取消固定", "Tab unpinned", "Pin tab dilepas"),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    renderTabBar()
+                    true
+                }
+            }
+            val pin = Button(this).apply {
+                text = if (tab.pinned) "◆" else "◇"
+                textSize = 12f
+                isAllCaps = false
+                minWidth = 0
+                minimumWidth = 0
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+                setOnClickListener {
+                    tab.pinned = !tab.pinned
+                    Toast.makeText(
+                        this@AccountWebActivity,
+                        if (tab.pinned) AccountSessionLanguage.text3("已固定标签", "Tab pinned", "Tab di-pin")
+                        else AccountSessionLanguage.text3("已取消固定", "Tab unpinned", "Pin tab dilepas"),
+                        Toast.LENGTH_SHORT,
+                    ).show()
+                    renderTabBar()
+                }
+            }
+            val close = Button(this).apply {
+                text = "×"
+                textSize = 13f
+                isAllCaps = false
+                minWidth = 0
+                minimumWidth = 0
+                setPadding(dp(6), dp(2), dp(6), dp(2))
+                setOnClickListener { closeTab(tab) }
+            }
+            tabBarRow.addView(chip)
+            tabBarRow.addView(pin)
+            tabBarRow.addView(close)
+        }
+        val add = Button(this).apply {
+            text = "+"
+            textSize = 15f
+            isAllCaps = false
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dp(12), dp(2), dp(12), dp(2))
+            setOnClickListener { returnToAccountList() }
+        }
+        tabBarRow.addView(add)
+        tabBarScroll.visibility = View.VISIBLE
+    }
+
+    /** Simpan state tab fokus lalu freeze view-nya. */
+    private fun freezeFocusedTab() {
+        val tab = focusedTab ?: return
+        if (devToolsPanel.isOpen) devToolsPanel.close()
+        stopIdentityProbeLoop()
+        cancelPendingFileChooser()
+        cancelPendingWebPermissionRequest()
+        hideFullscreenCustomView()
+        destroyPopupWebView()
+        tab.committedAuthority = committedAuthority
+        tab.inputEnabled = mainInputEnabled
+        tab.lastUrl = mainWebView?.url ?: tab.lastUrl
+        tab.lastTouched = System.currentTimeMillis()
+        val view = mainWebView
+        if (view != null && tab.view === view) {
+            view.clearFocus()
+            view.visibility = View.INVISIBLE
+            view.onPause()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                view.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_WAIVED, true)
+            }
+            mainWebContainer.removeView(view)
+        }
+        mainWebView = null
+        currentSpec = null
+        committedAuthority = null
+        mainInputEnabled = false
+        focusedTab = null
+        enforceLiveTabBudget()
+    }
+
+    /** Maks 2 tab latar tidak-pin hidup; sisanya dingin. Pin tidak dingin. */
+    private fun enforceLiveTabBudget() {
+        val coldUuids = TabLogic.tabsToMakeCold(
+            tabs.map {
+                TabLogic.TabInfo(it.spec.uuid, it.pinned, it.view != null, it.lastTouched)
+            },
+            focusedTab?.spec?.uuid,
+        ).toSet()
+        tabs.filter { it.spec.uuid in coldUuids }.forEach { makeTabCold(it) }
+    }
+
+    private fun makeTabCold(tab: BrowserTab) {
+        val view = tab.view ?: return
+        tab.lastUrl = view.url ?: tab.lastUrl
+        tab.view = null
+        tab.cold = true
+        tab.inputEnabled = false
+        view.setDownloadListener(null)
+        view.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME)
+        (view.parent as? ViewGroup)?.removeView(view)
+        view.destroy()
+    }
+
+    private fun destroyAllTabs() {
+        for (tab in tabs) {
+            tab.view?.let { v ->
+                v.setDownloadListener(null)
+                v.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME)
+                (v.parent as? ViewGroup)?.removeView(v)
+                v.destroy()
+            }
+            tab.view = null
+        }
+        tabs.clear()
+        focusedTab = null
+        syncTabRegistry()
+    }
+
+    private fun closeTab(tab: BrowserTab) {
+        val wasFocused = tab === focusedTab
+        if (wasFocused) {
+            // Lepas cermin fokus tanpa memarkir view tab ini.
+            if (devToolsPanel.isOpen) devToolsPanel.close()
+            stopIdentityProbeLoop()
+            destroyPopupWebView()
+            mainWebContainer.removeAllViews()
+            mainWebView = null
+            currentSpec = null
+            committedAuthority = null
+            mainInputEnabled = false
+            focusedTab = null
+        }
+        tab.view?.let { v ->
+            v.setDownloadListener(null)
+            v.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME)
+            (v.parent as? ViewGroup)?.removeView(v)
+            v.destroy()
+        }
+        tab.view = null
+        tabs.remove(tab)
+        syncTabRegistry()
+        if (wasFocused) {
+            val next = tabs.maxByOrNull { it.lastTouched }
+            if (next != null) {
+                focusTab(next)
+            } else {
+                returnToAccountList()
+            }
+        }
+        renderTabBar()
+    }
+
+    /**
+     * Fokus tab dari chip. Spec tab dipertahankan apa adanya supaya
+     * closure client/listener tetap valid; Coordinator diarahkan ke
+     * spec itu (event Rust lama diabaikan Rust, identitas tidak
+     * diperbarui sampai akun dibuka lagi dari daftar — jujur di laporan).
+     */
+    private fun focusTab(tab: BrowserTab) {
+        if (tab === focusedTab) return
+        freezeFocusedTab()
+        if (tab.view != null && !tab.cold) {
+            focusedTab = tab
+            tab.lastTouched = System.currentTimeMillis()
+            currentSpec = tab.spec
+            mainWebView = tab.view
+            committedAuthority = tab.committedAuthority
+            mainInputEnabled = tab.inputEnabled
+            AccountSessionCoordinator.restoreActiveSpec(tab.spec)
+            updateDesktopButtonLabel(tab.spec)
+            headerTitleView.text = tab.title.ifBlank {
+                tab.spec.alias.ifBlank { tab.spec.providerName }
+            }
+            loadingView.visibility = View.GONE
+            val view = tab.view!!
+            (view.context as? MutableContextWrapper)?.baseContext = this
+            view.setOnTouchListener { _, _ -> !mainInputEnabled }
+            mainWebContainer.addView(
+                view,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                ),
+            )
+            // Proxy tab tujuan dulu, baru resume.
+            applyAndroidProxyIfNeeded(tab.spec.proxyUrl) {
+                if (isDestroyed || isFinishing || focusedTab !== tab) return@applyAndroidProxyIfNeeded
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                    view.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
+                }
+                view.onResume()
+                view.visibility = View.VISIBLE
+                view.isFocusable = true
+                view.isFocusableInTouchMode = true
+                if (mainInputEnabled) startIdentityProbeLoop(tab.spec)
+            }
+            renderTabBar()
+        } else {
+            // Tab dingin: buat ulang view, muat URL terakhir, reveal lokal.
+            tab.cold = false
+            localRevealUuid = tab.spec.uuid
+            pendingLoadUrl = tab.lastUrl
+            AccountSessionCoordinator.restoreActiveSpec(tab.spec)
+            bindSessionSpec(tab.spec, existingTab = tab)
+        }
+    }
+
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
-    fun bindSessionSpec(spec: AndroidAccountSessionSpec) {
-        releaseSessionViews(keepPage = true)
+    internal fun bindSessionSpec(spec: AndroidAccountSessionSpec, existingTab: BrowserTab? = null) {
+        // Satu akun satu tab: akun yang sudah jadi tab = fokus tab itu.
+        val sameTab = existingTab ?: tabs.firstOrNull { it.spec.uuid == spec.uuid }
+        if (!TabLogic.canOpenTab(tabs.map { it.spec.uuid }, spec.uuid)) {
+            Toast.makeText(
+                this,
+                AccountSessionLanguage.text3("最多 4 个标签，请先关闭一个", "Max 4 tabs — close one first", "Maksimal 4 tab — tutup satu dulu"),
+                Toast.LENGTH_LONG,
+            ).show()
+            AccountSessionCoordinator.emitSessionFailed(
+                spec.switchSeq,
+                spec.viewInstanceId,
+                AccountSessionLanguage.text3("标签已满（最多 4 个）", "Tab limit reached (max 4)", "Tab penuh (maksimal 4)"),
+            )
+            focusedTab?.let { AccountSessionCoordinator.restoreActiveSpec(it.spec) }
+            return
+        }
+        if (focusedTab != null && focusedTab !== sameTab) {
+            freezeFocusedTab()
+        } else if (focusedTab === sameTab && mainWebView != null && existingTab == null) {
+            // Sudah fokus dan hidup: cukup segarkan spec di bawah.
+            if (devToolsPanel.isOpen) devToolsPanel.close()
+            stopIdentityProbeLoop()
+            destroyPopupWebView()
+            mainWebContainer.removeAllViews()
+            mainWebView = null
+            currentSpec = null
+            mainInputEnabled = false
+            focusedTab = null
+        }
+        val tab = sameTab ?: BrowserTab(spec).also { tabs.add(it) }
+        tab.spec = spec
+        tab.cold = false
+        tab.lastTouched = System.currentTimeMillis()
+        focusedTab = tab
+        syncTabRegistry()
+        activeSessionGeneration.incrementAndGet()
+        cancelAllBlobTransfers()
 
         currentSpec = spec
-        activeSessionGeneration.incrementAndGet()
         mainInputEnabled = false
         updateDesktopButtonLabel(spec)
         backBtn.text = AccountSessionLanguage.text3("← 账号", "← Accounts", "← Akun")
@@ -1558,7 +1908,8 @@ class AccountWebActivity : AppCompatActivity() {
             return
         }
 
-        val cached = RecentAccountPages.take(this, spec)
+        val cached = tab.view ?: RecentAccountPages.take(this, spec)
+        tab.view = null
         var wv: WebView? = cached
         try {
             val created = wv ?: WebView(MutableContextWrapper(applicationContext))
@@ -1656,7 +2007,17 @@ class AccountWebActivity : AppCompatActivity() {
                     }
 
                     committedAuthority = if (mainLoadFailed) null else uri.encodedAuthority
+                    focusedTab?.let { it.lastUrl = url; it.committedAuthority = committedAuthority }
                     AccountSessionCoordinator.emitPageCommitVisible(spec, url)
+                    if (localRevealUuid == spec.uuid) {
+                        localRevealUuid = null
+                        revealCommittedSession(
+                            spec.switchSeq,
+                            spec.viewInstanceId,
+                            focusedTab?.title?.ifBlank { null }
+                                ?: spec.alias.ifBlank { spec.providerName },
+                        )
+                    }
                 }
 
                 override fun onPageFinished(view: WebView, url: String?) {
@@ -1672,9 +2033,35 @@ class AccountWebActivity : AppCompatActivity() {
                 }
 
                 override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
-                    if (view === mainWebView && currentSpec === spec) {
-                        AccountSessionCoordinator.emitSessionFailed(spec.switchSeq, spec.viewInstanceId, AccountSessionLanguage.text3("账号页面已被系统回收，请重新打开", "The account page was reclaimed by the system, please reopen it", "Halaman akun telah diambil alih sistem, silakan buka lagi"))
-                        closeAndFinishFromManager()
+                    val tab = tabs.firstOrNull { it.view === view }
+                    if (tab != null && tab !== focusedTab) {
+                        makeTabCold(tab)
+                        renderTabBar()
+                        return true
+                    }
+                    if (view === mainWebView && currentSpec === spec && tab != null) {
+                        tab.renderGoneCount++
+                        if (tab.renderGoneCount <= 2) {
+                            // Tab dimuat ulang, bukan keluar app.
+                            tab.lastUrl = view.url ?: tab.lastUrl
+                            mainWebContainer.removeAllViews()
+                            mainWebView = null
+                            currentSpec = null
+                            mainInputEnabled = false
+                            focusedTab = null
+                            tab.view = null
+                            tab.cold = true
+                            view.destroy()
+                            Toast.makeText(
+                                this@AccountWebActivity,
+                                AccountSessionLanguage.text3("页面被系统回收，正在重新加载", "Page reclaimed by system, reloading", "Halaman diambil alih sistem, memuat ulang"),
+                                Toast.LENGTH_SHORT,
+                            ).show()
+                            focusTab(tab)
+                        } else {
+                            AccountSessionCoordinator.emitSessionFailed(spec.switchSeq, spec.viewInstanceId, AccountSessionLanguage.text3("账号页面已被系统回收，请重新打开", "The account page was reclaimed by the system, please reopen it", "Halaman akun telah diambil alih sistem, silakan buka lagi"))
+                            closeAndFinishFromManager()
+                        }
                     }
                     return true
                 }
@@ -1762,6 +2149,8 @@ class AccountWebActivity : AppCompatActivity() {
             }
 
             mainWebView = created
+            tab.view = created
+            renderTabBar()
             mainWebContainer.addView(
                 created,
                 FrameLayout.LayoutParams(
@@ -1773,7 +2162,8 @@ class AccountWebActivity : AppCompatActivity() {
             applyAndroidProxyIfNeeded(spec.proxyUrl) {
                 if (isDestroyed || isFinishing || currentSpec !== spec) return@applyAndroidProxyIfNeeded
                 if (restoredUrl == null) {
-                    created.loadUrl(spec.entryUrl)
+                    created.loadUrl(pendingLoadUrl ?: spec.entryUrl)
+                    pendingLoadUrl = null
                 } else {
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         created.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
@@ -2129,6 +2519,8 @@ class AccountWebActivity : AppCompatActivity() {
         }
         val wv = mainWebView ?: return
         headerTitleView.text = title
+        focusedTab?.let { it.title = title; it.inputEnabled = true }
+        renderTabBar()
         loadingView.visibility = View.GONE
         wv.visibility = View.VISIBLE
         wv.isFocusable = true
@@ -2265,13 +2657,36 @@ class AccountWebActivity : AppCompatActivity() {
 
     private fun returnToAccountList() {
         val spec = currentSpec
-        closingFromManager = true
+        if (tabs.isEmpty()) {
+            closingFromManager = true
+            clearAndroidProxyOverride()
+            releaseSessionViews(keepPage = true)
+            if (spec != null) {
+                AccountSessionCoordinator.emitActivityClosed(spec.switchSeq, spec.viewInstanceId)
+            }
+            finish()
+            return
+        }
+        // Tab tetap hidup di activity ini; daftar akun dibawa ke depan
+        // tanpa menghancurkan tab. Proxy dibersihkan selama di daftar,
+        // dipasang lagi mengikuti tab fokus saat kembali (onResume).
+        if (devToolsPanel.isOpen) devToolsPanel.close()
+        stopIdentityProbeLoop()
         clearAndroidProxyOverride()
-        releaseSessionViews(keepPage = true)
         if (spec != null) {
             AccountSessionCoordinator.emitActivityClosed(spec.switchSeq, spec.viewInstanceId)
         }
-        finish()
+        val intent = Intent().apply {
+            setClassName(packageName, "com.ldjx.accountmanager.MainActivity")
+            addFlags(Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        }
+        runCatching { startActivity(intent) }.onFailure {
+            // Fallback lama bila MainActivity tidak bisa dibawa ke depan.
+            closingFromManager = true
+            releaseSessionViews(keepPage = true)
+            destroyAllTabs()
+            finish()
+        }
     }
 
     private fun cancelPendingFileChooser() {
@@ -2331,6 +2746,7 @@ class AccountWebActivity : AppCompatActivity() {
         if (view == null) return
         view.setDownloadListener(null)
         view.removeJavascriptInterface(ANDROID_DOWNLOAD_BRIDGE_NAME)
+        if (focusedTab?.view === view) focusedTab?.view = null
         if (retain && spec != null) {
             view.visibility = View.INVISIBLE
             view.clearFocus()
