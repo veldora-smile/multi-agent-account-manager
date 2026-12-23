@@ -57,6 +57,8 @@ internal class AccountDevToolsPanel(
 
     private enum class Tab { COOKIES, STORAGE, INDEXEDDB, TOKEN }
 
+    private val theme = StackBrowserTheme(activity)
+
     val root: LinearLayout
 
     private val titleView: TextView
@@ -93,7 +95,7 @@ internal class AccountDevToolsPanel(
         root = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setBackgroundColor(Color.parseColor("#F7F7F7"))
+            setBackgroundColor(theme.bg)
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -103,13 +105,13 @@ internal class AccountDevToolsPanel(
         val header = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#EDEDED"))
+            setBackgroundColor(theme.bar)
             setPadding(dp(12), dp(6), dp(10), dp(6))
             minimumHeight = dp(52)
         }
         titleView = TextView(activity).apply {
             text = "DevTools"
-            setTextColor(Color.parseColor("#191919"))
+            setTextColor(theme.text)
             textSize = 15f
             setTypeface(typeface, Typeface.BOLD)
             maxLines = 1
@@ -118,15 +120,21 @@ internal class AccountDevToolsPanel(
         }
         val refreshBtn = smallButton("↻") { refresh() }
         val closeBtn = smallButton("✕") { close() }
+        theme.styleIconButton(refreshBtn, textSizeSp = 16f)
+        theme.styleIconButton(closeBtn, textSizeSp = 14f)
         header.addView(titleView)
         header.addView(refreshBtn)
         header.addView(closeBtn)
         root.addView(header)
 
         noteView = TextView(activity).apply {
-            setTextColor(Color.parseColor("#92400E"))
+            setTextColor(theme.warnText)
             textSize = 12f
-            setPadding(dp(12), dp(8), dp(12), dp(4))
+            background = theme.shape(activity, theme.warnBg, radiusDp = 14, stroke = theme.warnBorder)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(dp(12), dp(8), dp(12), dp(4)) }
         }
         root.addView(noteView)
 
@@ -160,6 +168,10 @@ internal class AccountDevToolsPanel(
         searchInput = EditText(activity).apply {
             textSize = 14f
             maxLines = 1
+            setTextColor(theme.text)
+            setHintTextColor(theme.muted)
+            background = theme.shape(activity, theme.surface)
+            setPadding(dp(16), dp(10), dp(16), dp(10))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { setMargins(dp(12), dp(2), dp(12), dp(2)) }
@@ -226,9 +238,13 @@ internal class AccountDevToolsPanel(
         root.addView(toolRow)
 
         ipView = TextView(activity).apply {
-            setTextColor(Color.parseColor("#374151"))
+            setTextColor(theme.accentDeep)
             textSize = 12.5f
-            setPadding(dp(12), 0, dp(12), dp(6))
+            background = theme.shape(activity, theme.accentSoft, radiusDp = 14)
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(dp(12), 0, dp(12), dp(6)) }
             visibility = View.GONE
         }
         root.addView(ipView)
@@ -323,8 +339,19 @@ internal class AccountDevToolsPanel(
     private fun render() {
         if (!isOpen) return
         for ((t, btn) in tabButtons) {
-            btn.alpha = if (t == tab) 1f else 0.55f
+            theme.stylePillButton(btn, selected = t == tab, textSizeSp = 12.5f)
+            btn.setPadding(dp(6), dp(8), dp(6), dp(8))
         }
+        theme.stylePillButton(copyAllBtn, primary = true)
+        copyAllBtn.setPadding(dp(8), dp(9), dp(8), dp(9))
+        theme.stylePillButton(exportBtn)
+        exportBtn.setPadding(dp(8), dp(9), dp(8), dp(9))
+        theme.stylePillButton(importBtn, selected = true)
+        importBtn.setPadding(dp(8), dp(9), dp(8), dp(9))
+        theme.stylePillButton(ipBtn)
+        ipBtn.setPadding(dp(8), dp(9), dp(8), dp(9))
+        theme.stylePillButton(clearBtn, danger = true)
+        clearBtn.setPadding(dp(8), dp(9), dp(8), dp(9))
         copyAllBtn.text = when (tab) {
             Tab.COOKIES -> AccountSessionLanguage.text3(
                 "复制全部 (Cookie 头)", "Copy all (Cookie header)", "Salin semua (header Cookie)",
@@ -511,18 +538,28 @@ internal class AccountDevToolsPanel(
             gravity = Gravity.CENTER_VERTICAL
         }
         val nameView = TextView(activity).apply {
-            text = if (badge == null) item.name else "${item.name}  [$badge]"
-            setTextColor(Color.parseColor("#191919"))
+            text = item.name
+            setTextColor(theme.text)
             textSize = 13.5f
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         nameRow.addView(nameView)
+        if (badge != null) {
+            nameRow.addView(TextView(activity).apply {
+                text = badge
+                setTextColor(theme.accentDeep)
+                textSize = 10.5f
+                setTypeface(typeface, Typeface.BOLD)
+                background = theme.shape(activity, theme.accentSoft)
+                setPadding(dp(8), dp(3), dp(8), dp(3))
+            })
+        }
         card.addView(nameRow)
 
         val valueView = TextView(activity).apply {
             text = if (isRevealed) item.value else DevToolsParse.mask(item.value)
-            setTextColor(Color.parseColor("#374151"))
+            setTextColor(theme.sub)
             textSize = 12.5f
             typeface = Typeface.MONOSPACE
             setTextIsSelectable(isRevealed)
@@ -532,7 +569,7 @@ internal class AccountDevToolsPanel(
         if (metaLine != null) {
             card.addView(TextView(activity).apply {
                 text = metaLine
-                setTextColor(Color.parseColor("#6B7280"))
+                setTextColor(theme.muted)
                 textSize = 11.5f
                 setPadding(0, 0, 0, dp(4))
             })
@@ -555,6 +592,7 @@ internal class AccountDevToolsPanel(
         if (onDelete != null) {
             btnRow.addView(smallButton(
                 AccountSessionLanguage.text3("删除", "Delete", "Hapus"),
+                danger = true,
             ) { onDelete() })
         }
         card.addView(btnRow)
@@ -581,13 +619,13 @@ internal class AccountDevToolsPanel(
 
         card.addView(TextView(activity).apply {
             text = "JWT · ${jwt.alg} · ${jwt.source}"
-            setTextColor(Color.parseColor("#191919"))
+            setTextColor(theme.text)
             textSize = 13.5f
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
         })
         card.addView(TextView(activity).apply {
             text = "$iatText\n$expText"
-            setTextColor(Color.parseColor("#374151"))
+            setTextColor(theme.sub)
             textSize = 12.5f
             setPadding(0, dp(4), 0, dp(4))
         })
@@ -599,7 +637,7 @@ internal class AccountDevToolsPanel(
             } else {
                 DevToolsParse.mask(jwt.token)
             }
-            setTextColor(Color.parseColor("#374151"))
+            setTextColor(theme.sub)
             textSize = 12f
             typeface = Typeface.MONOSPACE
             setTextIsSelectable(isRevealed)
@@ -901,6 +939,10 @@ internal class AccountDevToolsPanel(
             minLines = 4
             maxLines = 10
             textSize = 13f
+            setTextColor(theme.text)
+            setHintTextColor(theme.muted)
+            background = theme.shape(activity, theme.surface, radiusDp = 14)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
         }
         AlertDialog.Builder(activity)
             .setTitle(AccountSessionLanguage.text3(
@@ -918,7 +960,7 @@ internal class AccountDevToolsPanel(
             .setPositiveButton(AccountSessionLanguage.text3("导入", "Import", "Impor")) { _, _ ->
                 importCookies(input.text?.toString().orEmpty(), pageHost)
             }
-            .show()
+            .create().themed()
     }
 
     private fun importCookies(text: String, pageHost: String) {
@@ -992,7 +1034,7 @@ internal class AccountDevToolsPanel(
                     }
                 }
             }
-            .show()
+            .create().themed()
     }
 
     private fun confirmClearSiteData() {
@@ -1015,7 +1057,7 @@ internal class AccountDevToolsPanel(
             .setPositiveButton(AccountSessionLanguage.text3("清除", "Clear", "Bersihkan")) { _, _ ->
                 clearSiteData()
             }
-            .show()
+            .create().themed()
     }
 
     private fun clearSiteData() {
@@ -1139,14 +1181,20 @@ internal class AccountDevToolsPanel(
         ).show()
     }
 
+    /** Sage dialog chrome: rounded surface + accent actions. */
+    private fun AlertDialog.themed(): AlertDialog {
+        show()
+        window?.setBackgroundDrawable(theme.shape(activity, theme.surface, radiusDp = 24))
+        getButton(AlertDialog.BUTTON_POSITIVE)?.setTextColor(theme.accentDeep)
+        getButton(AlertDialog.BUTTON_NEGATIVE)?.setTextColor(theme.sub)
+        return this
+    }
+
     private fun cardLayout(): LinearLayout = LinearLayout(activity).apply {
         orientation = LinearLayout.VERTICAL
-        background = GradientDrawable().apply {
-            setColor(Color.WHITE)
-            cornerRadius = dp(10).toFloat()
-            setStroke(dp(1), Color.parseColor("#E5E7EB"))
-        }
-        setPadding(dp(10), dp(8), dp(10), dp(8))
+        background = theme.shape(activity, theme.surface, radiusDp = 16)
+        elevation = dp(1).toFloat()
+        setPadding(dp(14), dp(12), dp(14), dp(12))
         layoutParams = LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
         ).apply { setMargins(0, dp(4), 0, dp(4)) }
@@ -1154,7 +1202,7 @@ internal class AccountDevToolsPanel(
 
     private fun sectionTitle(text: String): TextView = TextView(activity).apply {
         this.text = text
-        setTextColor(Color.parseColor("#191919"))
+        setTextColor(theme.text)
         textSize = 14f
         setTypeface(typeface, Typeface.BOLD)
         setPadding(0, dp(10), 0, dp(2))
@@ -1162,20 +1210,21 @@ internal class AccountDevToolsPanel(
 
     private fun emptyText(text: String): TextView = TextView(activity).apply {
         this.text = text
-        setTextColor(Color.parseColor("#6B7280"))
+        setTextColor(theme.muted)
         textSize = 13f
         setPadding(0, dp(16), 0, dp(16))
         gravity = Gravity.CENTER
     }
 
-    private fun smallButton(label: String, onClick: () -> Unit): Button =
+    private fun smallButton(
+        label: String,
+        danger: Boolean = false,
+        onClick: () -> Unit,
+    ): Button =
         Button(activity).apply {
             text = label
-            textSize = 12.5f
-            isAllCaps = false
-            minWidth = 0
-            minimumWidth = 0
-            setPadding(dp(10), dp(4), dp(10), dp(4))
+            theme.stylePillButton(this, danger = danger)
+            setPadding(dp(14), dp(7), dp(14), dp(7))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             ).apply { setMargins(dp(2), 0, dp(2), 0) }

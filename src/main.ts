@@ -3710,6 +3710,63 @@ function swipeGestureShouldFire(dx: number, dy: number, dtMs: number): boolean {
   );
 }
 
+/** Stack v0.5.85: swipe between the main mobile tabs
+ * (Messages/Contacts/Me). Same axis discipline as swipe-to-reply:
+ * clear horizontal intent engages, a vertical-dominant start is
+ * rejected for good so list scroll / pull-to-refresh keep the
+ * touch. dx/dy are VISUAL finger px (clientX/clientY deltas);
+ * callers convert to layout px for transforms via
+ * visualToLayoutPx, so the page tracks the finger 1:1 at the
+ * user's 70% UI zoom. Pure, Node-tested. */
+function classifyMobileTabSwipe(
+  dx: number,
+  dy: number,
+  prev: SwipeGestureState
+): SwipeGestureState {
+  if (prev === "rejected") return "rejected";
+  const adx = Math.abs(dx);
+  const ady = Math.abs(dy);
+  if (prev === "engaged") {
+    return ady > 72 && ady > adx ? "rejected" : "engaged";
+  }
+  if (ady >= 12 && ady >= adx) return "rejected";
+  if (adx >= 24 && adx >= 1.8 * ady) return "engaged";
+  return "pending";
+}
+
+/** Commit decision on release: -1 previous tab, +1 next tab,
+ * 0 stay. Distance threshold scales with the visual page width;
+ * a fast flick commits earlier. Edge tabs never wrap. Pure. */
+function mobileTabSwipeTarget(
+  index: number,
+  dxVisual: number,
+  velocityVisualPxPerMs: number,
+  widthVisual: number
+): number {
+  if (!Number.isFinite(dxVisual) || dxVisual === 0) return 0;
+  const dir = dxVisual < 0 ? 1 : -1;
+  const target = index + dir;
+  if (target < 0 || target > 2) return 0;
+  const distThreshold = Math.min(110, Math.max(56, widthVisual * 0.28));
+  const flick =
+    Math.abs(velocityVisualPxPerMs) >= 0.45 &&
+    Math.sign(velocityVisualPxPerMs) === Math.sign(dxVisual) &&
+    Math.abs(dxVisual) >= 32;
+  return Math.abs(dxVisual) >= distThreshold || flick ? dir : 0;
+}
+
+/** Drag offset in layout px for a visual finger dx. Toward a
+ * missing neighbour (edge tab) the page resists at 35% so the
+ * edge reads as an edge, not a broken swipe. Pure. */
+function mobileTabSwipeOffsetLayout(
+  dxVisual: number,
+  zoom: number,
+  hasNeighbour: boolean
+): number {
+  const layout = visualToLayoutPx(dxVisual, zoom);
+  return hasNeighbour ? layout : layout * 0.35;
+}
+
 /** Stack v0.5.75 tahap 1: group swipe and group long-press live in
  * two separate bindings (row vs bubble) with no shared closure —
  * that is how hold-500 ms (sheet opens) then slide right used to
@@ -24240,7 +24297,7 @@ function render(): void {
             : renderMobileContactsTab(snapshot);
       root.innerHTML = `
         <div class="mobile-shell mobile-im-shell wx-mobile">
-          <div class="mobile-im-body">${mobileBodyHtml}</div>
+          <div class="mobile-im-body"><div class="mobile-tab-page">${mobileBodyHtml}</div></div>
           <nav class="mobile-bottom-nav" style="--mobile-nav-active-index:${mobileTabIndex(mobileTab)}" aria-label="${tHtml("主导航")}">
             <span class="mobile-nav-indicator" aria-hidden="true"></span>
             <button class="mobile-nav-item ${mobileTab === "messages" ? "active" : ""}" data-mobile-tab="messages" type="button">
@@ -24761,15 +24818,16 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   };
 
-  delegateClick("[data-mobile-tab]", (btn) => {
-    const next = btn.dataset.mobileTab as MobileTab | undefined;
-    if (!next || mobileTab === next) return;
+  const switchMobileTab = (next: MobileTab, pillFrom?: number) => {
+    if (mobileTab === next) return;
     const prevTabIndex = mobileTabIndex(mobileTab);
     mobileTab = next;
     // Tahap 6: record the slide; render()'s tail FLIPs it and
     // any wholesale render inside the window resumes at phase.
+    // A swipe commit passes the fractional slot the finger left
+    // the indicator at, so the pill continues from there.
     navPillAnim = {
-      from: prevTabIndex,
+      from: pillFrom ?? prevTabIndex,
       to: mobileTabIndex(next),
       startedAt: Date.now(),
     };
@@ -24784,7 +24842,296 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     mobileMembersExpanded = false;
     mobileGroupListOpen = true;
     render();
+  };
+
+  delegateClick("[data-mobile-tab]", (btn) => {
+    const next = btn.dataset.mobileTab as MobileTab | undefined;
+    if (next) switchMobileTab(next);
   });
+
+  // Stack v0.5.85: swipe between the main tabs. The current page
+  // follows the finger, the neighbour page is rendered inert
+  // beside it, and the bottom-nav indicator tracks the same
+  // fraction. Guards keep every older gesture intact: only the
+  // main list pages (this binding exists nowhere else — chat,
+  // group stage and the account browser never see it), never
+  // under a modal/sheet/menu/long-press, never from a search
+  // field or a horizontally scrolling chip row, and a vertical
+  // start rejects for good so scroll + pull-to-refresh win.
+  const tabSwipeBody = document.querySelector<HTMLElement>(".mobile-im-body");
+  const tabSwipePage = tabSwipeBody?.querySelector<HTMLElement>(".mobile-tab-page");
+  if (tabSwipeBody && tabSwipePage && isMobilePlatform(state.platform)) {
+    const TAB_ORDER: MobileTab[] = ["messages", "contacts", "me"];
+    let swipeState: SwipeGestureState = "pending";
+    let swipeTouchId: number | null = null;
+    let swipeStartX = 0;
+    let swipeStartY = 0;
+    let swipeLastX = 0;
+    let swipeLastT = 0;
+    let swipeVelocity = 0;
+    let swipeDir = 0;
+    let neighbourEl: HTMLElement | null = null;
+    let neighbourTab: MobileTab | null = null;
+    const swipeGestureToken = {};
+    const indicatorEl = document.querySelector<HTMLElement>(".mobile-nav-indicator");
+
+    const swipeBlocked = (target: EventTarget | null): boolean => {
+      if (
+        modal.kind !== "none" ||
+        groupActionSheet ||
+        directActionSheet ||
+        chatRowMenu ||
+        mediaLightbox ||
+        filePreview ||
+        videoFullscreen ||
+        mobileQuickMenuOpen ||
+        chatSelectMode ||
+        diagLogOpen
+      ) {
+        return true;
+      }
+      const active = document.activeElement;
+      if (
+        active instanceof HTMLInputElement ||
+        active instanceof HTMLTextAreaElement ||
+        active instanceof HTMLSelectElement
+      ) {
+        return true;
+      }
+      const el = target instanceof Element ? target : null;
+      if (!el) return true;
+      return Boolean(
+        el.closest(
+          "input, textarea, select, [contenteditable], " +
+            ".wx-chat-filter-bar, .mobile-quick-tasks, " +
+            ".mobile-quick-menu, .mobile-bottom-nav, " +
+            ".wx-select-bar, .verify-banner-list"
+        )
+      );
+    };
+
+    const dropNeighbour = () => {
+      neighbourEl?.remove();
+      neighbourEl = null;
+      neighbourTab = null;
+    };
+
+    const ensureNeighbour = (dir: number) => {
+      const idx = mobileTabIndex(mobileTab) + dir;
+      const tab = TAB_ORDER[idx];
+      if (!tab) {
+        dropNeighbour();
+        return;
+      }
+      if (neighbourTab === tab && neighbourEl) return;
+      dropNeighbour();
+      neighbourTab = tab;
+      const el = document.createElement("div");
+      el.className = "mobile-tab-page is-neighbour";
+      el.setAttribute("aria-hidden", "true");
+      el.innerHTML =
+        tab === "messages"
+          ? renderMobileMessagesTab(state)
+          : tab === "me"
+            ? renderMobileMeTab(state)
+            : renderMobileContactsTab(state);
+      // Inert preview: no duplicate ids for lookups mid-gesture,
+      // no focus, no taps.
+      el.querySelectorAll("[id]").forEach((n) => n.removeAttribute("id"));
+      tabSwipeBody.appendChild(el);
+      const saved = scrollRegistryOffsets.get(`mobile:${tab}`)?.[0];
+      const scroller = el.querySelector<HTMLElement>(".mobile-im-scroll");
+      if (scroller && saved) scroller.scrollTop = saved.top;
+      neighbourEl = el;
+    };
+
+    const applySwipeFrame = (dxVisual: number) => {
+      const zoom = uiZoomFactor();
+      const widthLayout = visualToLayoutPx(
+        tabSwipeBody.getBoundingClientRect().width,
+        zoom
+      );
+      const dir = dxVisual < 0 ? 1 : -1;
+      if (dir !== swipeDir) {
+        swipeDir = dir;
+        ensureNeighbour(dir);
+      }
+      const hasNeighbour = neighbourEl !== null;
+      const offset = mobileTabSwipeOffsetLayout(dxVisual, zoom, hasNeighbour);
+      tabSwipePage.style.transform = `translateX(${offset}px)`;
+      if (neighbourEl) {
+        neighbourEl.style.transform = `translateX(${
+          dir * widthLayout + offset
+        }px)`;
+      }
+      if (indicatorEl && widthLayout > 0) {
+        const frac =
+          mobileTabIndex(mobileTab) +
+          Math.max(-1, Math.min(1, offset / widthLayout));
+        indicatorEl.style.transition = "none";
+        indicatorEl.style.transform = `translateX(calc(${frac} * (100% + 6px)))`;
+      }
+    };
+
+    const settleSwipe = (commitDir: number) => {
+      const zoom = uiZoomFactor();
+      const widthLayout = visualToLayoutPx(
+        tabSwipeBody.getBoundingClientRect().width,
+        zoom
+      );
+      const reduced = prefersReducedMotion();
+      const ms = reduced ? 0 : 300;
+      const ease = "cubic-bezier(0.2, 0, 0, 1)";
+      tabSwipePage.style.transition = `transform ${ms}ms ${ease}`;
+      if (neighbourEl) {
+        neighbourEl.style.transition = `transform ${ms}ms ${ease}`;
+      }
+      const currentX = commitDir === 0 ? 0 : -commitDir * widthLayout;
+      tabSwipePage.style.transform = `translateX(${currentX}px)`;
+      if (neighbourEl) {
+        neighbourEl.style.transform = `translateX(${
+          commitDir === 0 ? swipeDir * widthLayout : 0
+        }px)`;
+      }
+      const fromFrac =
+        mobileTabIndex(mobileTab) +
+        (widthLayout > 0
+          ? Math.max(
+              -1,
+              Math.min(
+                1,
+                mobileTabSwipeOffsetLayout(
+                  swipeLastX - swipeStartX,
+                  zoom,
+                  neighbourEl !== null
+                ) / widthLayout
+              )
+            )
+          : 0);
+      window.setTimeout(() => {
+        endActiveGesture(swipeGestureToken);
+        if (commitDir !== 0) {
+          const next = TAB_ORDER[mobileTabIndex(mobileTab) + commitDir];
+          dropNeighbour();
+          if (next) switchMobileTab(next, fromFrac);
+          return;
+        }
+        tabSwipePage.style.transition = "";
+        tabSwipePage.style.transform = "";
+        if (indicatorEl) {
+          indicatorEl.style.transition = "";
+          indicatorEl.style.transform = "";
+        }
+        dropNeighbour();
+      }, ms);
+    };
+
+    tabSwipeBody.addEventListener(
+      "touchstart",
+      (e) => {
+        if (swipeTouchId !== null || e.changedTouches.length !== 1) return;
+        if (swipeBlocked(e.target)) {
+          swipeState = "rejected";
+          return;
+        }
+        const touch = e.changedTouches[0];
+        swipeTouchId = touch.identifier;
+        swipeStartX = swipeLastX = touch.clientX;
+        swipeStartY = touch.clientY;
+        swipeLastT = Date.now();
+        swipeVelocity = 0;
+        swipeDir = 0;
+        swipeState = "pending";
+      },
+      { passive: true }
+    );
+
+    tabSwipeBody.addEventListener(
+      "touchmove",
+      (e) => {
+        if (swipeTouchId === null || swipeState === "rejected") return;
+        let touch: Touch | null = null;
+        for (let i = 0; i < e.changedTouches.length; i++) {
+          if (e.changedTouches[i].identifier === swipeTouchId) {
+            touch = e.changedTouches[i];
+            break;
+          }
+        }
+        if (!touch) return;
+        if (chatRowMenu || modal.kind !== "none") {
+          // A long-press sheet opened under this touch: the swipe
+          // dies, the sheet owns the gesture.
+          swipeState = "rejected";
+          if (neighbourEl) settleSwipe(0);
+          endActiveGesture(swipeGestureToken);
+          return;
+        }
+        const dx = touch.clientX - swipeStartX;
+        const dy = touch.clientY - swipeStartY;
+        const nextState = classifyMobileTabSwipe(dx, dy, swipeState);
+        if (nextState === "rejected") {
+          swipeState = "rejected";
+          if (neighbourEl) settleSwipe(0);
+          endActiveGesture(swipeGestureToken);
+          return;
+        }
+        swipeState = nextState;
+        if (swipeState !== "engaged") return;
+        e.preventDefault();
+        beginActiveGesture(swipeGestureToken);
+        holdSnapshotRenders(400);
+        const now = Date.now();
+        if (now > swipeLastT) {
+          swipeVelocity = (touch.clientX - swipeLastX) / (now - swipeLastT);
+        }
+        swipeLastX = touch.clientX;
+        swipeLastT = now;
+        applySwipeFrame(dx);
+      },
+      { passive: false }
+    );
+
+    const finishSwipe = (e: TouchEvent, cancelled: boolean) => {
+      if (swipeTouchId === null) return;
+      let touch: Touch | null = null;
+      for (let i = 0; i < e.changedTouches.length; i++) {
+        if (e.changedTouches[i].identifier === swipeTouchId) {
+          touch = e.changedTouches[i];
+          break;
+        }
+      }
+      const wasEngaged = swipeState === "engaged" && neighbourEl !== null;
+      swipeTouchId = null;
+      swipeState = "pending";
+      if (!wasEngaged) {
+        endActiveGesture(swipeGestureToken);
+        return;
+      }
+      const dx = (touch?.clientX ?? swipeLastX) - swipeStartX;
+      swipeLastX = touch?.clientX ?? swipeLastX;
+      const widthVisual = tabSwipeBody.getBoundingClientRect().width;
+      const commitDir = cancelled
+        ? 0
+        : mobileTabSwipeTarget(
+            mobileTabIndex(mobileTab),
+            dx,
+            swipeVelocity,
+            widthVisual
+          );
+      settleSwipe(commitDir);
+    };
+
+    tabSwipeBody.addEventListener(
+      "touchend",
+      (e) => finishSwipe(e, false),
+      { passive: true }
+    );
+    tabSwipeBody.addEventListener(
+      "touchcancel",
+      (e) => finishSwipe(e, true),
+      { passive: true }
+    );
+  }
 
   // Tahap 7: jump-to-bottom pill — force-bottom (survives a
   // wholesale render mid-scroll) + smooth scroll to the end.

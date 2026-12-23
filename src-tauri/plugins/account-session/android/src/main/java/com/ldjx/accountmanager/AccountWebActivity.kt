@@ -46,6 +46,7 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.HorizontalScrollView
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.Toast
 import android.widget.TextView
 import androidx.activity.OnBackPressedCallback
@@ -1231,9 +1232,12 @@ class AccountWebActivity : AppCompatActivity() {
         ).toInt()
     }
 
+    private fun browserTheme(): StackBrowserTheme = StackBrowserTheme(this)
+
     private fun buildNativeHierarchy() {
+        val theme = browserTheme()
         val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#F7F7F7"))
+            setBackgroundColor(theme.bg)
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1251,7 +1255,7 @@ class AccountWebActivity : AppCompatActivity() {
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#EDEDED"))
+            setBackgroundColor(theme.bar)
             setPadding(dp(10), dp(6), dp(12), dp(6))
             minimumHeight = dp(52)
             layoutParams = LinearLayout.LayoutParams(
@@ -1273,8 +1277,9 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         headerTitleView = TextView(this).apply {
-            setTextColor(Color.parseColor("#191919"))
+            setTextColor(theme.text)
             textSize = 15f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             setPadding(dp(10), 0, dp(10), 0)
@@ -1314,6 +1319,13 @@ class AccountWebActivity : AppCompatActivity() {
             setOnClickListener { toggleDesktopMode() }
         }
 
+        theme.stylePillButton(backBtn)
+        backBtn.setPadding(dp(12), dp(6), dp(12), dp(6))
+        theme.styleIconButton(refreshBtn, textSizeSp = 17f)
+        theme.stylePillButton(desktopBtn)
+        desktopBtn.setPadding(dp(12), dp(6), dp(12), dp(6))
+        theme.stylePillButton(devToolsBtn, selected = true)
+        devToolsBtn.setPadding(dp(12), dp(6), dp(12), dp(6))
         topBar.addView(backBtn)
         topBar.addView(headerTitleView)
         topBar.addView(refreshBtn)
@@ -1349,11 +1361,13 @@ class AccountWebActivity : AppCompatActivity() {
         tabBarRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(6), dp(2), dp(6), dp(2))
+            background = theme.shape(this@AccountWebActivity, theme.surface)
+            setPadding(dp(6), dp(4), dp(6), dp(4))
         }
         tabBarScroll = HorizontalScrollView(this).apply {
             isHorizontalScrollBarEnabled = false
-            setBackgroundColor(Color.parseColor("#E4E4E4"))
+            setBackgroundColor(theme.bar)
+            setPadding(dp(10), dp(2), dp(10), dp(6))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1366,7 +1380,7 @@ class AccountWebActivity : AppCompatActivity() {
         popupOverlayRoot = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
-            setBackgroundColor(Color.WHITE)
+            setBackgroundColor(theme.bg)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1376,7 +1390,7 @@ class AccountWebActivity : AppCompatActivity() {
         val popupHeader = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#F2F5FA"))
+            setBackgroundColor(theme.bar)
             setPadding(dp(12), dp(6), dp(10), dp(6))
             minimumHeight = dp(48)
             layoutParams = LinearLayout.LayoutParams(
@@ -1387,7 +1401,7 @@ class AccountWebActivity : AppCompatActivity() {
 
         popupDomainLabel = TextView(this).apply {
             text = ""
-            setTextColor(Color.parseColor("#111827"))
+            setTextColor(theme.text)
             textSize = 13f
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
@@ -1426,11 +1440,7 @@ class AccountWebActivity : AppCompatActivity() {
             visibility = View.GONE
             setPadding(dp(12), dp(8), dp(8), dp(8))
             elevation = dp(6).toFloat()
-            background = GradientDrawable().apply {
-                setColor(Color.WHITE)
-                cornerRadius = dp(12).toFloat()
-                setStroke(dp(1), Color.parseColor("#CBD5E1"))
-            }
+            background = theme.shape(this@AccountWebActivity, theme.surface, radiusDp = 16)
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -1442,7 +1452,7 @@ class AccountWebActivity : AppCompatActivity() {
 
         downloadBannerText = TextView(this).apply {
             text = ""
-            setTextColor(Color.parseColor("#111827"))
+            setTextColor(theme.text)
             textSize = 12.5f
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.END
@@ -1565,6 +1575,13 @@ class AccountWebActivity : AppCompatActivity() {
             }
         })
 
+        theme.stylePillButton(closePopupBtn)
+        closePopupBtn.setPadding(dp(12), dp(6), dp(12), dp(6))
+        theme.stylePillButton(downloadOpenBtn, primary = true)
+        downloadOpenBtn.setPadding(dp(12), dp(6), dp(12), dp(6))
+        theme.stylePillButton(downloadDirBtn)
+        downloadDirBtn.setPadding(dp(12), dp(6), dp(12), dp(6))
+        theme.styleIconButton(closeBannerBtn, textSizeSp = 13f)
         root.addView(column)
         root.addView(popupOverlayRoot)
         root.addView(downloadBannerRoot)
@@ -1618,6 +1635,7 @@ class AccountWebActivity : AppCompatActivity() {
 
     private fun renderTabBar() {
         if (!::tabBarRow.isInitialized) return
+        val theme = browserTheme()
         tabBarRow.removeAllViews()
         for (tab in tabs) {
             val focused = tab === focusedTab
@@ -1627,11 +1645,13 @@ class AccountWebActivity : AppCompatActivity() {
                 isAllCaps = false
                 minWidth = 0
                 minimumWidth = 0
-                setPadding(dp(10), dp(2), dp(10), dp(2))
+                setPadding(dp(14), dp(7), dp(14), dp(7))
                 alpha = if (tab.cold) 0.55f else 1f
-                setBackgroundColor(
-                    Color.parseColor(if (focused) "#CFE3D2" else "#F2F2F2"),
-                )
+                theme.stylePillButton(this, selected = focused)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { setMargins(dp(2), 0, dp(2), 0) }
                 setOnClickListener { focusTab(tab) }
                 setOnLongClickListener {
                     tab.pinned = !tab.pinned
@@ -1651,7 +1671,7 @@ class AccountWebActivity : AppCompatActivity() {
                 isAllCaps = false
                 minWidth = 0
                 minimumWidth = 0
-                setPadding(dp(6), dp(2), dp(6), dp(2))
+                theme.styleIconButton(this, selected = tab.pinned, textSizeSp = 12f)
                 setOnClickListener {
                     tab.pinned = !tab.pinned
                     Toast.makeText(
@@ -1665,11 +1685,11 @@ class AccountWebActivity : AppCompatActivity() {
             }
             val close = Button(this).apply {
                 text = "×"
-                textSize = 13f
+                textSize = 15f
                 isAllCaps = false
                 minWidth = 0
                 minimumWidth = 0
-                setPadding(dp(6), dp(2), dp(6), dp(2))
+                theme.styleIconButton(this, textSizeSp = 15f)
                 setOnClickListener { closeTab(tab) }
             }
             tabBarRow.addView(chip)
@@ -1678,11 +1698,11 @@ class AccountWebActivity : AppCompatActivity() {
         }
         val add = Button(this).apply {
             text = "+"
-            textSize = 15f
+            textSize = 17f
             isAllCaps = false
             minWidth = 0
             minimumWidth = 0
-            setPadding(dp(12), dp(2), dp(12), dp(2))
+            theme.styleIconButton(this, selected = true, textSizeSp = 17f)
             setOnClickListener { showTabPicker() }
         }
         tabBarRow.addView(add)
@@ -1708,45 +1728,79 @@ class AccountWebActivity : AppCompatActivity() {
             return
         }
         val openUuids = tabs.map { it.spec.uuid }.toSet()
-        val labels = accounts.map { acc ->
-            val name = acc.alias.ifBlank { acc.providerName }
-            val marker = if (acc.uuid in openUuids) " ✓" else ""
-            "$name · ${acc.providerName}$marker"
-        }.toTypedArray()
-        AlertDialog.Builder(this)
-            .setTitle(
-                AccountSessionLanguage.text3(
-                    "在新标签中打开账号",
-                    "Open account in a tab",
-                    "Buka akun sebagai tab",
-                ),
+        val theme = browserTheme()
+        val list = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(theme.bg)
+            setPadding(dp(14), dp(10), dp(14), dp(14))
+        }
+        list.addView(TextView(this).apply {
+            text = AccountSessionLanguage.text3(
+                "在新标签中打开账号", "Open account in a tab", "Buka akun sebagai tab",
             )
-            .setItems(labels) { _, which ->
-                val acc = accounts[which]
-                val existing = tabs.firstOrNull { it.spec.uuid == acc.uuid }
-                when {
-                    existing != null -> focusTab(existing)
-                    !TabLogic.canOpenTab(tabs.map { it.spec.uuid }, acc.uuid) ->
-                        Toast.makeText(
-                            this,
-                            AccountSessionLanguage.text3(
-                                "最多 4 个标签，请先关闭一个",
-                                "Max 4 tabs — close one first",
-                                "Maksimal 4 tab — tutup satu dulu",
-                            ),
-                            Toast.LENGTH_LONG,
-                        ).show()
-                    else -> AccountSessionCoordinator.emitTabOpenRequested(
-                        acc.providerId,
-                        acc.uuid,
-                    )
+            setTextColor(theme.text)
+            textSize = 16f
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            setPadding(dp(4), dp(2), dp(4), dp(10))
+        })
+        lateinit var dialog: AlertDialog
+        for (acc in accounts) {
+            val isOpen = acc.uuid in openUuids
+            val row = Button(this).apply {
+                text = buildString {
+                    append(acc.alias.ifBlank { acc.providerName })
+                    append("  ·  ")
+                    append(acc.providerName)
+                    if (isOpen) append("  ✓")
+                }
+                gravity = Gravity.CENTER_VERTICAL or Gravity.START
+                setPadding(dp(16), dp(12), dp(16), dp(12))
+                theme.stylePillButton(this, selected = isOpen, textSizeSp = 13.5f)
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                ).apply { setMargins(0, dp(3), 0, dp(3)) }
+                setOnClickListener {
+                    dialog.dismiss()
+                    val existing = tabs.firstOrNull { it.spec.uuid == acc.uuid }
+                    when {
+                        existing != null -> focusTab(existing)
+                        !TabLogic.canOpenTab(tabs.map { it.spec.uuid }, acc.uuid) ->
+                            Toast.makeText(
+                                this@AccountWebActivity,
+                                AccountSessionLanguage.text3(
+                                    "最多 4 个标签，请先关闭一个",
+                                    "Max 4 tabs — close one first",
+                                    "Maksimal 4 tab — tutup satu dulu",
+                                ),
+                                Toast.LENGTH_LONG,
+                            ).show()
+                        else -> AccountSessionCoordinator.emitTabOpenRequested(
+                            acc.providerId,
+                            acc.uuid,
+                        )
+                    }
                 }
             }
-            .setNegativeButton(
-                AccountSessionLanguage.text3("取消", "Cancel", "Batal"),
-                null,
-            )
-            .show()
+            list.addView(row)
+        }
+        list.addView(Button(this).apply {
+            text = AccountSessionLanguage.text3("取消", "Cancel", "Batal")
+            setPadding(dp(16), dp(10), dp(16), dp(10))
+            theme.stylePillButton(this, textSizeSp = 13.5f)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply { setMargins(0, dp(8), 0, 0) }
+            setOnClickListener { dialog.dismiss() }
+        })
+        dialog = AlertDialog.Builder(this)
+            .setView(ScrollView(this).apply { addView(list) })
+            .create()
+        dialog.show()
+        dialog.window?.setBackgroundDrawable(
+            theme.shape(this, theme.bg, radiusDp = 24),
+        )
     }
 
     /**
@@ -2036,7 +2090,9 @@ class AccountWebActivity : AppCompatActivity() {
         mainInputEnabled = false
         updateDesktopButtonLabel(spec)
         backBtn.text = AccountSessionLanguage.text3("← 账号", "← Accounts", "← Akun")
-        refreshBtn.text = AccountSessionLanguage.text3("刷新", "Refresh", "Muat ulang")
+        refreshBtn.text = "↻"
+        refreshBtn.contentDescription =
+            AccountSessionLanguage.text3("刷新", "Refresh", "Muat ulang")
         closePopupBtn.text = AccountSessionLanguage.text3("关闭认证", "Close", "Tutup")
         downloadOpenBtn.text = AccountSessionLanguage.text3("打开", "Open", "Buka")
         downloadDirBtn.text = AccountSessionLanguage.text3("下载目录", "Downloads", "Unduhan")
@@ -2368,7 +2424,8 @@ class AccountWebActivity : AppCompatActivity() {
         } else {
             "Desktop"
         }
-        desktopBtn.alpha = if (enabled) 1f else 0.75f
+        browserTheme().stylePillButton(desktopBtn, selected = enabled)
+        desktopBtn.setPadding(dp(12), dp(6), dp(12), dp(6))
     }
 
     /**
@@ -3700,7 +3757,7 @@ class AccountWebActivity : AppCompatActivity() {
         cancelDownloadBannerTimer()
         downloadBannerText.text = text
         downloadBannerText.setTextColor(
-            Color.parseColor(if (isError) "#B91C1C" else "#111827")
+            if (isError) browserTheme().danger else browserTheme().text
         )
         downloadOpenBtn.visibility = if (canOpen) View.VISIBLE else View.GONE
         downloadDirBtn.visibility = if (showDir) View.VISIBLE else View.GONE
