@@ -79,6 +79,7 @@ class AccountWebActivity : AppCompatActivity() {
     private lateinit var backBtn: Button
     private lateinit var refreshBtn: Button
     private lateinit var devToolsBtn: Button
+    private lateinit var desktopBtn: Button
     private lateinit var devToolsPanel: AccountDevToolsPanel
     private lateinit var closePopupBtn: Button
     private lateinit var mainWebContainer: FrameLayout
@@ -121,6 +122,7 @@ class AccountWebActivity : AppCompatActivity() {
     private var lastDownloadedMime: String = "*/*"
     private var lastDownloadedFallbackDir: File? = null
     private var proxyOverrideApplied: Boolean = false
+    private var ipCheckInFlight: Boolean = false
 
     private data class BlobInitMeta(
         val generation: Long,
@@ -191,6 +193,11 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     companion object {
+        private const val BROWSER_PREFS = "account_browser_prefs"
+        private const val IP_CHECK_TOKEN = "stack-ip-check"
+        private const val DESKTOP_USER_AGENT =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
         private const val QUOTA_HOOK_INIT_SCRIPT = """
             (() => {
               try {
@@ -1244,9 +1251,17 @@ class AccountWebActivity : AppCompatActivity() {
             setOnClickListener { devToolsPanel.open() }
         }
 
+        desktopBtn = Button(this).apply {
+            text = "Desktop"
+            textSize = 13f
+            isAllCaps = false
+            setOnClickListener { toggleDesktopMode() }
+        }
+
         topBar.addView(backBtn)
         topBar.addView(headerTitleView)
         topBar.addView(refreshBtn)
+        topBar.addView(desktopBtn)
         topBar.addView(devToolsBtn)
 
         val contentFrame = FrameLayout(this).apply {
@@ -1434,6 +1449,49 @@ class AccountWebActivity : AppCompatActivity() {
                 }
                 target.evaluateJavascript(script) { result -> callback(result) }
             }
+
+            override fun profileName(): String? {
+                val target = popupWebView ?: mainWebView ?: return currentSpec?.uuid
+                return try {
+                    WebViewCompat.getProfile(target).name
+                } catch (_: Exception) {
+                    currentSpec?.uuid
+                }
+            }
+
+            override fun setCookie(url: String, header: String, callback: (Boolean) -> Unit) {
+                val target = popupWebView ?: mainWebView
+                if (target == null) {
+                    callback(false)
+                    return
+                }
+                try {
+                    WebViewCompat.getProfile(target).cookieManager.setCookie(url, header) { ok ->
+                        uiHandler.post { callback(ok) }
+                    }
+                } catch (_: Exception) {
+                    callback(false)
+                }
+            }
+
+            override fun flushCookies() {
+                val target = popupWebView ?: mainWebView ?: return
+                try {
+                    WebViewCompat.getProfile(target).cookieManager.flush()
+                } catch (_: Exception) {
+                }
+            }
+
+            override fun reloadPage() {
+                (popupWebView ?: mainWebView)?.reload()
+            }
+
+            override fun proxyActive(): Boolean =
+                proxyOverrideApplied && !currentSpec?.proxyUrl.isNullOrBlank()
+
+            override fun checkExitIp(callback: (String?) -> Unit) {
+                checkExitIpThroughProfile(callback)
+            }
         })
 
         root.addView(column)
@@ -1480,6 +1538,7 @@ class AccountWebActivity : AppCompatActivity() {
         currentSpec = spec
         activeSessionGeneration.incrementAndGet()
         mainInputEnabled = false
+        updateDesktopButtonLabel(spec)
         backBtn.text = AccountSessionLanguage.text3("← 账号", "← Accounts", "← Akun")
         refreshBtn.text = AccountSessionLanguage.text3("刷新", "Refresh", "Muat ulang")
         closePopupBtn.text = AccountSessionLanguage.text3("关闭认证", "Close", "Tutup")
@@ -1531,6 +1590,9 @@ class AccountWebActivity : AppCompatActivity() {
                 applyInitialSettings = cached == null,
                 isPopup = false,
             )
+            // Cached views keep their settings; re-apply this account's
+            // desktop/mobile choice so it never leaks across accounts.
+            applyDesktopMode(created, spec)
 
             var mainLoadFailed = false
             created.webViewClient = object : WebViewClient() {
@@ -1746,6 +1808,141 @@ class AccountWebActivity : AppCompatActivity() {
             lower.startsWith("socks://") ||
             lower.startsWith("socks4://") ||
             lower.startsWith("socks5://")
+    }
+
+
+    // ---------- desktop mode per account (v0.5.82) ----------
+
+    private fun desktopModeEnabled(spec: AndroidAccountSessionSpec): Boolean =
+        getSharedPreferences(BROWSER_PREFS, MODE_PRIVATE)
+            .getBoolean("desktop_${spec.uuid}", false)
+
+    private fun updateDesktopButtonLabel(spec: AndroidAccountSessionSpec? = currentSpec) {
+        if (!::desktopBtn.isInitialized) return
+        val enabled = spec?.let { desktopModeEnabled(it) } ?: false
+        desktopBtn.text = if (enabled) {
+            AccountSessionLanguage.text3("手机版", "Mobile", "Mobile")
+        } else {
+            "Desktop"
+        }
+        desktopBtn.alpha = if (enabled) 1f else 0.75f
+    }
+
+    private fun applyDesktopMode(wv: WebView, spec: AndroidAccountSessionSpec) {
+        try {
+            if (desktopModeEnabled(spec)) {
+                wv.settings.userAgentString = DESKTOP_USER_AGENT
+                wv.settings.useWideViewPort = true
+                wv.settings.loadWithOverviewMode = true
+            } else if (wv.settings.userAgentString == DESKTOP_USER_AGENT) {
+                wv.settings.userAgentString = sanitizeAndroidUserAgent(
+                    WebSettings.getDefaultUserAgent(applicationContext),
+                )
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun toggleDesktopMode() {
+        val spec = currentSpec ?: return
+        val enabled = !desktopModeEnabled(spec)
+        getSharedPreferences(BROWSER_PREFS, MODE_PRIVATE)
+            .edit()
+            .putBoolean("desktop_${spec.uuid}", enabled)
+            .apply()
+        updateDesktopButtonLabel(spec)
+        val target = popupWebView ?: mainWebView ?: return
+        applyDesktopMode(target, spec)
+        target.reload()
+    }
+
+    // ---------- exit IP through this account's profile (v0.5.82) ----------
+
+    /**
+     * Loads an IP-echo service in a throwaway WebView bound to this
+     * account's profile, so the request goes through the same proxy
+     * override currently active for the account. No cookies for the
+     * echo domain exist in the profile and none are sent anywhere else;
+     * the view is destroyed afterwards and nothing is persisted.
+     */
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun checkExitIpThroughProfile(callback: (String?) -> Unit) {
+        val spec = currentSpec
+        if (spec == null || ipCheckInFlight) {
+            callback(null)
+            return
+        }
+        ipCheckInFlight = true
+        val urls = listOf("https://ipwho.is/", "https://ipapi.co/json/")
+        var index = 0
+        var finished = false
+        lateinit var probe: WebView
+        fun finish(result: String?) {
+            if (finished) return
+            finished = true
+            ipCheckInFlight = false
+            uiHandler.removeCallbacksAndMessages(IP_CHECK_TOKEN)
+            try {
+                probe.stopLoading()
+                probe.destroy()
+            } catch (_: Exception) {
+            }
+            callback(result)
+        }
+        try {
+            probe = WebView(MutableContextWrapper(applicationContext))
+            WebViewCompat.setProfile(probe, spec.uuid)
+            if (WebViewCompat.getProfile(probe).name != spec.uuid) {
+                probe.destroy()
+                ipCheckInFlight = false
+                callback(null)
+                return
+            }
+            (probe.context as MutableContextWrapper).baseContext = this
+            probe.settings.javaScriptEnabled = true
+            probe.settings.domStorageEnabled = false
+            probe.settings.databaseEnabled = false
+            probe.webViewClient = object : WebViewClient() {
+                override fun onPageFinished(view: WebView, url: String?) {
+                    view.evaluateJavascript(
+                        "(document.body && document.body.innerText) || ''",
+                    ) { result ->
+                        val text = try {
+                            org.json.JSONTokener(result ?: "null").nextValue() as? String
+                        } catch (_: Exception) {
+                            null
+                        }
+                        if (!text.isNullOrBlank() && text.contains("\"ip\"")) {
+                            finish(text)
+                        } else if (index + 1 < urls.size) {
+                            index++
+                            view.loadUrl(urls[index])
+                        } else {
+                            finish(null)
+                        }
+                    }
+                }
+
+                override fun onReceivedError(
+                    view: WebView,
+                    request: WebResourceRequest,
+                    error: WebResourceError,
+                ) {
+                    if (!request.isForMainFrame) return
+                    if (index + 1 < urls.size) {
+                        index++
+                        view.loadUrl(urls[index])
+                    } else {
+                        finish(null)
+                    }
+                }
+            }
+            uiHandler.postDelayed({ finish(null) }, IP_CHECK_TOKEN, 20000)
+            probe.loadUrl(urls[index])
+        } catch (_: Exception) {
+            ipCheckInFlight = false
+            callback(null)
+        }
     }
 
     private fun applyAndroidProxyIfNeeded(proxyUrl: String?, onReady: () -> Unit) {
@@ -2176,6 +2373,7 @@ class AccountWebActivity : AppCompatActivity() {
                     userAgentString = cleanUa
                 }
             }
+            applyDesktopMode(wv, spec)
             if (!isPopup && WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 runCatching {
                     WebViewCompat.addDocumentStartJavaScript(

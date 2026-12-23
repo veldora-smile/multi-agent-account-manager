@@ -479,3 +479,405 @@ internal object JsonMini {
         }
     }
 }
+
+/**
+ * Pure logic for cookie expiry / import / IP echo / IndexedDB payloads
+ * (Stack v0.5.82). No Android imports; JVM unit-tested as-is.
+ *
+ * Expiry audit summary (evidence in the v0.5.82 build report):
+ * - Public Android CookieManager only exposes name=value.
+ * - JS document.cookie never exposes attributes, HttpOnly invisible.
+ * - shouldInterceptRequest sees requests, never response headers, so
+ *   Set-Cookie cannot be captured without replacing the network stack.
+ * - The Chromium cookie store inside this app's own WebView profile
+ *   directory does carry expires_utc metadata. Reading it is
+ *   best-effort and read-only; when it cannot be located or matched
+ *   unambiguously the UI must say expiry is unknown and fall back to
+ *   first/last-seen monitoring. Never invent a date.
+ */
+internal object DevToolsExpiry {
+
+    data class CookieMeta(
+        val hostKey: String,
+        val name: String,
+        val path: String,
+        val expiresChromiumUtc: Long,
+        val isSecure: Boolean,
+        val isHttpOnly: Boolean,
+    ) {
+        /** Session cookies are stored with expires_utc = 0. */
+        val isSession: Boolean get() = expiresChromiumUtc <= 0L
+
+        /** Unix epoch millis, or null for session cookies. */
+        fun expiryMillis(): Long? {
+            if (isSession) return null
+            // Chromium epoch: microseconds since 1601-01-01.
+            val ms = expiresChromiumUtc / 1000L - 11644473600000L
+            return if (ms > 0L) ms else null
+        }
+    }
+
+    /**
+     * Find the profile directory name for [profileName] inside the
+     * Chromium "Local State" JSON: profile.list = [{name, path}, ...]
+     * where path is like "Profile 3" (never the profile name itself).
+     * Returns null on any shape mismatch or unsafe path.
+     */
+    fun profilePathFromLocalState(localStateJson: String?, profileName: String): String? {
+        if (localStateJson.isNullOrBlank() || profileName.isBlank()) return null
+        val root = try {
+            JsonMini.parse(localStateJson)
+        } catch (_: Exception) {
+            null
+        } as? Map<*, *> ?: return null
+        val profile = root["profile"] as? Map<*, *> ?: return null
+        val list = profile["list"] as? List<*> ?: return null
+        for (entry in list) {
+            val dict = entry as? Map<*, *> ?: continue
+            if (dict["name"]?.toString() != profileName) continue
+            val path = dict["path"]?.toString()?.trim().orEmpty()
+            if (path.isEmpty() || path == "." || path == "..") return null
+            if (path.contains('/') || path.contains('\\')) return null
+            return path
+        }
+        return null
+    }
+
+    fun hostMatches(hostKey: String, pageHost: String): Boolean {
+        val key = hostKey.trim().lowercase().trimStart('.')
+        val host = pageHost.trim().lowercase()
+        if (key.isEmpty() || host.isEmpty()) return false
+        return host == key || host.endsWith(".$key")
+    }
+
+    /**
+     * Pick the metadata row for a cookie shown for [pageHost]/[pagePath].
+     * Longest host key + longest matching path wins. If the best score
+     * is tied between rows with different expiry, return null (unknown)
+     * rather than guessing.
+     */
+    fun matchCookieMeta(
+        cookieName: String,
+        pageHost: String,
+        pagePath: String,
+        metas: List<CookieMeta>,
+    ): CookieMeta? {
+        val path = if (pagePath.isBlank()) "/" else pagePath
+        var best: CookieMeta? = null
+        var bestScore = -1
+        var ambiguous = false
+        for (meta in metas) {
+            if (meta.name != cookieName) continue
+            if (!hostMatches(meta.hostKey, pageHost)) continue
+            val metaPath = if (meta.path.isBlank()) "/" else meta.path
+            if (!path.startsWith(metaPath)) continue
+            val score = meta.hostKey.trimStart('.').length * 1000 + metaPath.length
+            when {
+                score > bestScore -> {
+                    best = meta
+                    bestScore = score
+                    ambiguous = false
+                }
+                score == bestScore && best != null &&
+                    meta.expiresChromiumUtc != best.expiresChromiumUtc -> {
+                    ambiguous = true
+                }
+            }
+        }
+        return if (ambiguous) null else best
+    }
+
+    // ---------- first/last seen monitoring (names + timestamps only) ----------
+
+    data class SeenRecord(val firstSeenMillis: Long, val lastSeenMillis: Long)
+
+    fun mergeSeen(existing: SeenRecord?, nowMillis: Long): SeenRecord =
+        if (existing == null) {
+            SeenRecord(nowMillis, nowMillis)
+        } else {
+            SeenRecord(minOf(existing.firstSeenMillis, nowMillis), maxOf(existing.lastSeenMillis, nowMillis))
+        }
+
+    fun encodeSeen(record: SeenRecord): String = "${record.firstSeenMillis},${record.lastSeenMillis}"
+
+    fun decodeSeen(raw: String?): SeenRecord? {
+        if (raw.isNullOrBlank()) return null
+        val parts = raw.split(',')
+        if (parts.size != 2) return null
+        val first = parts[0].trim().toLongOrNull() ?: return null
+        val last = parts[1].trim().toLongOrNull() ?: return null
+        if (first <= 0L || last < first) return null
+        return SeenRecord(first, last)
+    }
+
+    /** Keep at most [cap] entries, dropping the least recently seen. */
+    fun pruneSeen(entries: Map<String, SeenRecord>, cap: Int): Map<String, SeenRecord> {
+        if (entries.size <= cap) return entries
+        return entries.entries
+            .sortedByDescending { it.value.lastSeenMillis }
+            .take(cap)
+            .associate { it.key to it.value }
+    }
+
+    // ---------- cookie import ----------
+
+    data class ImportCookie(
+        val name: String,
+        val value: String,
+        val domain: String? = null,
+        val path: String? = null,
+        val expiresEpochSeconds: Long? = null,
+        val secure: Boolean = false,
+        val httpOnly: Boolean = false,
+    )
+
+    data class ImportResult(val items: List<ImportCookie>, val skipped: Int)
+
+    private fun validCookieName(name: String): Boolean =
+        name.isNotEmpty() && name.length <= 256 &&
+            name.none { it.isWhitespace() || it == '=' || it == ';' || it == ',' || it.code < 0x20 }
+
+    private fun validCookieValue(value: String): Boolean =
+        value.length <= 8192 && value.none { it == ';' || it == '\n' || it == '\r' || it.code < 0x20 }
+
+    /**
+     * Parse pasted cookies in header ("a=1; b=2"), JSON (array of
+     * {name,value,...}, {"cookies":[...]}, or a flat {name:value} map)
+     * or Netscape cookies.txt form. Invalid entries are counted as
+     * skipped, never thrown.
+     */
+    fun parseCookieImport(text: String?): ImportResult {
+        if (text.isNullOrBlank()) return ImportResult(emptyList(), 0)
+        val trimmed = text.trim()
+        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            return parseCookieImportJson(trimmed)
+        }
+        val lines = trimmed.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        val netscapeLines = lines.filter { it.contains('\t') }
+        if (netscapeLines.isNotEmpty() && netscapeLines.size >= lines.size / 2) {
+            return parseCookieImportNetscape(lines)
+        }
+        val pairs = DevToolsParse.parseCookieHeader(trimmed.replace('\n', ';'))
+        val items = ArrayList<ImportCookie>()
+        var skipped = 0
+        for (pair in pairs) {
+            if (validCookieName(pair.name) && validCookieValue(pair.value)) {
+                items.add(ImportCookie(pair.name, pair.value))
+            } else {
+                skipped++
+            }
+        }
+        return ImportResult(items.take(DevToolsParse.MAX_ITEMS), skipped)
+    }
+
+    private fun parseCookieImportJson(text: String): ImportResult {
+        val root = try {
+            JsonMini.parse(text)
+        } catch (_: Exception) {
+            null
+        } ?: return ImportResult(emptyList(), 1)
+        val items = ArrayList<ImportCookie>()
+        var skipped = 0
+        fun addEntry(name: String?, value: String?, entry: Map<*, *>? = null) {
+            if (name == null || value == null ||
+                !validCookieName(name) || !validCookieValue(value)
+            ) {
+                skipped++
+                return
+            }
+            val expires = when (val e = entry?.get("expirationDate") ?: entry?.get("expires")) {
+                is Double -> e.toLong()
+                is String -> e.toLongOrNull()
+                else -> null
+            }
+            items.add(
+                ImportCookie(
+                    name = name,
+                    value = value,
+                    domain = (entry?.get("domain") as? String)?.takeIf { it.isNotBlank() },
+                    path = (entry?.get("path") as? String)?.takeIf { it.isNotBlank() },
+                    expiresEpochSeconds = expires?.takeIf { it > 0L },
+                    secure = entry?.get("secure") == true,
+                    httpOnly = entry?.get("httpOnly") == true || entry?.get("httponly") == true,
+                ),
+            )
+        }
+        when (root) {
+            is List<*> -> for (entry in root) {
+                val dict = entry as? Map<*, *>
+                if (dict == null) {
+                    skipped++
+                } else {
+                    addEntry(dict["name"]?.toString(), dict["value"]?.toString(), dict)
+                }
+            }
+            is Map<*, *> -> {
+                val cookies = root["cookies"] as? List<*>
+                if (cookies != null) {
+                    for (entry in cookies) {
+                        val dict = entry as? Map<*, *>
+                        if (dict == null) {
+                            skipped++
+                        } else {
+                            addEntry(dict["name"]?.toString(), dict["value"]?.toString(), dict)
+                        }
+                    }
+                } else {
+                    for ((k, v) in root) {
+                        if (k?.toString() == "url") continue
+                        addEntry(k?.toString(), v?.toString())
+                    }
+                }
+            }
+            else -> skipped++
+        }
+        return ImportResult(items.take(DevToolsParse.MAX_ITEMS), skipped)
+    }
+
+    private fun parseCookieImportNetscape(lines: List<String>): ImportResult {
+        val items = ArrayList<ImportCookie>()
+        var skipped = 0
+        for (line in lines) {
+            if (line.startsWith("#") && !line.startsWith("#HttpOnly_")) continue
+            val httpOnly = line.startsWith("#HttpOnly_")
+            val body = if (httpOnly) line.removePrefix("#HttpOnly_") else line
+            val fields = body.split('\t')
+            if (fields.size < 7) {
+                skipped++
+                continue
+            }
+            val name = fields[5].trim()
+            val value = fields[6].trim()
+            if (!validCookieName(name) || !validCookieValue(value)) {
+                skipped++
+                continue
+            }
+            items.add(
+                ImportCookie(
+                    name = name,
+                    value = value,
+                    domain = fields[0].trim().takeIf { it.isNotEmpty() },
+                    path = fields[2].trim().takeIf { it.isNotEmpty() },
+                    expiresEpochSeconds = fields[4].trim().toLongOrNull()?.takeIf { it > 0L },
+                    secure = fields[3].trim().equals("TRUE", ignoreCase = true),
+                    httpOnly = httpOnly,
+                ),
+            )
+        }
+        return ImportResult(items.take(DevToolsParse.MAX_ITEMS), skipped)
+    }
+
+    /**
+     * Build a Set-Cookie header for [item] on the current page, or null
+     * when the cookie's domain does not belong to [pageHost] (import is
+     * scoped to the domain currently open; other domains are skipped,
+     * never planted).
+     */
+    fun buildSetCookieHeader(item: ImportCookie, pageHost: String, pageIsHttps: Boolean): String? {
+        if (!validCookieName(item.name) || !validCookieValue(item.value)) return null
+        val domain = item.domain?.trim()?.lowercase()
+        if (!domain.isNullOrEmpty() && !hostMatches(domain, pageHost)) return null
+        val sb = StringBuilder()
+        sb.append(item.name).append('=').append(item.value)
+        val path = item.path?.takeIf { it.startsWith("/") && it.none { c -> c == ';' || c.isWhitespace() } } ?: "/"
+        sb.append("; Path=").append(path)
+        if (!domain.isNullOrEmpty()) sb.append("; Domain=").append(domain)
+        item.expiresEpochSeconds?.let { exp ->
+            sb.append("; Expires=").append(rfc1123Utc(exp * 1000L))
+        }
+        if (item.secure && pageIsHttps) sb.append("; Secure")
+        if (item.httpOnly) sb.append("; HttpOnly")
+        return sb.toString()
+    }
+
+    fun expiredCookieHeader(name: String, path: String = "/"): String =
+        "$name=; Path=$path; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Max-Age=0"
+
+    fun rfc1123Utc(epochMillis: Long): String {
+        val fmt = java.text.SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", java.util.Locale.US)
+        fmt.timeZone = java.util.TimeZone.getTimeZone("GMT")
+        return fmt.format(java.util.Date(epochMillis))
+    }
+
+    // ---------- IP echo ----------
+
+    data class IpInfo(
+        val ip: String,
+        val country: String,
+        val region: String,
+        val city: String,
+        val isp: String,
+    )
+
+    /** Parse ipwho.is or ipapi.co shaped JSON. Null when no IP present. */
+    fun parseIpEcho(json: String?): IpInfo? {
+        if (json.isNullOrBlank()) return null
+        val root = try {
+            JsonMini.parse(json.trim())
+        } catch (_: Exception) {
+            null
+        } as? Map<*, *> ?: return null
+        if (root["success"] == false || root["error"] == true) return null
+        val ip = (root["ip"] as? String)?.trim().orEmpty()
+        if (ip.isEmpty() || ip.length > 64 || ip.any { it.isWhitespace() }) return null
+        fun str(key: String): String = (root[key] as? String)?.trim().orEmpty()
+        val connection = root["connection"] as? Map<*, *>
+        val isp = str("org").ifEmpty { str("isp") }
+            .ifEmpty { (connection?.get("isp") as? String)?.trim().orEmpty() }
+            .ifEmpty { (connection?.get("org") as? String)?.trim().orEmpty() }
+        return IpInfo(
+            ip = ip,
+            country = str("country").ifEmpty { str("country_name") },
+            region = str("region"),
+            city = str("city"),
+            isp = isp,
+        )
+    }
+
+    // ---------- IndexedDB payload ----------
+
+    /**
+     * The page script stores JSON.stringify({items:[[key,value,source]..],
+     * error?}) in a window slot; evaluateJavascript returns it as a
+     * JSON-encoded string, so unwrap twice like the storage payload.
+     */
+    fun parseIndexedDbPayload(evaluateResult: String?): DevToolsParse.StorageDump {
+        if (evaluateResult.isNullOrBlank() || evaluateResult == "null") {
+            return DevToolsParse.StorageDump(emptyList(), emptyList(), "empty")
+        }
+        val outer = try {
+            JsonMini.parse(evaluateResult)
+        } catch (_: Exception) {
+            null
+        }
+        val innerText = outer as? String
+            ?: return DevToolsParse.StorageDump(emptyList(), emptyList(), "bad-payload")
+        if (innerText.isBlank()) {
+            return DevToolsParse.StorageDump(emptyList(), emptyList(), "pending")
+        }
+        val root = try {
+            JsonMini.parse(innerText)
+        } catch (_: Exception) {
+            null
+        } as? Map<*, *> ?: return DevToolsParse.StorageDump(emptyList(), emptyList(), "bad-json")
+        val list = root["items"] as? List<*> ?: emptyList<Any?>()
+        val out = ArrayList<DevToolsParse.NameValue>()
+        for (item in list) {
+            val triple = item as? List<*> ?: continue
+            if (triple.size < 2) continue
+            val k = triple[0]?.toString() ?: continue
+            var v = triple[1]?.toString() ?: ""
+            if (v.length > DevToolsParse.MAX_VALUE_CHARS) {
+                v = v.substring(0, DevToolsParse.MAX_VALUE_CHARS)
+            }
+            val source = triple.getOrNull(2)?.toString()?.takeIf { it.isNotBlank() } ?: "IndexedDB"
+            out.add(DevToolsParse.NameValue(k, v, source))
+            if (out.size >= DevToolsParse.MAX_ITEMS) break
+        }
+        return DevToolsParse.StorageDump(
+            local = out,
+            session = emptyList(),
+            error = (root["error"] as? String)?.takeIf { it.isNotBlank() },
+        )
+    }
+}
