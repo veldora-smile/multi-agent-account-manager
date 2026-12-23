@@ -78,6 +78,8 @@ class AccountWebActivity : AppCompatActivity() {
     private lateinit var headerTitleView: TextView
     private lateinit var backBtn: Button
     private lateinit var refreshBtn: Button
+    private lateinit var devToolsBtn: Button
+    private lateinit var devToolsPanel: AccountDevToolsPanel
     private lateinit var closePopupBtn: Button
     private lateinit var mainWebContainer: FrameLayout
     private lateinit var loadingView: ProgressBar
@@ -1094,6 +1096,10 @@ class AccountWebActivity : AppCompatActivity() {
                         hideFullscreenCustomView()
                         return
                     }
+                    if (::devToolsPanel.isInitialized && devToolsPanel.isOpen) {
+                        devToolsPanel.close()
+                        return
+                    }
                     if (popupWebView != null) {
                         destroyPopupWebView()
                         return
@@ -1231,9 +1237,17 @@ class AccountWebActivity : AppCompatActivity() {
             }
         }
 
+        devToolsBtn = Button(this).apply {
+            text = "DevTools"
+            textSize = 13f
+            isAllCaps = false
+            setOnClickListener { devToolsPanel.open() }
+        }
+
         topBar.addView(backBtn)
         topBar.addView(headerTitleView)
         topBar.addView(refreshBtn)
+        topBar.addView(devToolsBtn)
 
         val contentFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -1397,9 +1411,35 @@ class AccountWebActivity : AppCompatActivity() {
             )
         }
 
+        devToolsPanel = AccountDevToolsPanel(this, object : AccountDevToolsPanel.Host {
+            override fun currentUrl(): String? {
+                val target = popupWebView ?: mainWebView
+                return target?.url ?: currentSpec?.entryUrl
+            }
+
+            override fun cookieHeaderFor(url: String): String? {
+                val target = popupWebView ?: mainWebView ?: return null
+                return try {
+                    WebViewCompat.getProfile(target).cookieManager.getCookie(url)
+                } catch (_: Exception) {
+                    null
+                }
+            }
+
+            override fun evaluateJs(script: String, callback: (String?) -> Unit) {
+                val target = popupWebView ?: mainWebView
+                if (target == null) {
+                    callback(null)
+                    return
+                }
+                target.evaluateJavascript(script) { result -> callback(result) }
+            }
+        })
+
         root.addView(column)
         root.addView(popupOverlayRoot)
         root.addView(downloadBannerRoot)
+        root.addView(devToolsPanel.root)
         root.addView(fullscreenContainer)
         ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
             val sysBars = insets.getInsets(
@@ -1421,6 +1461,7 @@ class AccountWebActivity : AppCompatActivity() {
                 dp(10) + sysBars.right,
                 dp(6),
             )
+            devToolsPanel.root.setPadding(sysBars.left, sysBars.top, sysBars.right, bottomInset)
             contentFrame.setPadding(sysBars.left, 0, sysBars.right, bottomInset)
             popupWebContainer.setPadding(sysBars.left, 0, sysBars.right, bottomInset)
             val lp = downloadBannerRoot.layoutParams as FrameLayout.LayoutParams
@@ -2072,6 +2113,7 @@ class AccountWebActivity : AppCompatActivity() {
     }
 
     private fun releaseSessionViews(keepPage: Boolean = false) {
+        if (::devToolsPanel.isInitialized) devToolsPanel.close()
         val spec = currentSpec
         val view = mainWebView
         val retain = keepPage && mainInputEnabled && popupWebView == null && committedAuthority != null &&
