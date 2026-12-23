@@ -21,7 +21,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Message
 import android.provider.MediaStore
+import android.text.Editable
 import android.text.TextUtils
+import android.text.TextWatcher
 import android.util.Base64
 import android.util.TypedValue
 import android.view.Gravity
@@ -42,9 +44,11 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.HorizontalScrollView
+import android.widget.PopupWindow
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.Toast
@@ -92,11 +96,9 @@ internal class BrowserTab(
 
 class AccountWebActivity : AppCompatActivity() {
 
-    private lateinit var headerTitleView: TextView
     private lateinit var backBtn: Button
-    private lateinit var refreshBtn: Button
-    private lateinit var devToolsBtn: Button
-    private lateinit var desktopBtn: Button
+    private lateinit var addTabBtn: Button
+    private lateinit var menuBtn: Button
     private lateinit var devToolsPanel: AccountDevToolsPanel
     private lateinit var closePopupBtn: Button
     private lateinit var mainWebContainer: FrameLayout
@@ -1252,11 +1254,16 @@ class AccountWebActivity : AppCompatActivity() {
             )
         }
 
+        // v0.5.87: bar browser SATU baris sesimpel preview yang
+        // disetujui user: kembali, chip tab (scroll horizontal),
+        // +, titik tiga. Refresh/Desktop/DevTools/Cek IP di menu
+        // titik tiga; tidak ada tombol teks Accounts/Desktop/
+        // DevTools dan tidak ada baris judul terpisah.
         val topBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(theme.bar)
-            setPadding(dp(10), dp(6), dp(12), dp(6))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
             minimumHeight = dp(52)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
@@ -1265,8 +1272,9 @@ class AccountWebActivity : AppCompatActivity() {
         }
 
         backBtn = Button(this).apply {
-            textSize = 13f
-            isAllCaps = false
+            text = "‹"
+            contentDescription =
+                AccountSessionLanguage.text3("返回账号列表", "Back to accounts", "Kembali ke daftar akun")
             setOnClickListener {
                 if (popupWebView != null) {
                     destroyPopupWebView()
@@ -1275,62 +1283,42 @@ class AccountWebActivity : AppCompatActivity() {
                 }
             }
         }
+        theme.styleIconButton(backBtn, textSizeSp = 20f)
 
-        headerTitleView = TextView(this).apply {
-            setTextColor(theme.text)
-            textSize = 15f
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            maxLines = 1
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(10), 0, dp(10), 0)
+        tabBarRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        tabBarScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
             layoutParams = LinearLayout.LayoutParams(
                 0,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 1f,
             )
+            addView(tabBarRow)
         }
 
-        refreshBtn = Button(this).apply {
-            textSize = 13f
-            isAllCaps = false
-            setOnClickListener {
-                val target = popupWebView ?: mainWebView
-                if (target != null) {
-                    if (target.url.isNullOrBlank()) {
-                        currentSpec?.let { target.loadUrl(it.entryUrl) }
-                    } else {
-                        target.reload()
-                    }
-                }
-            }
+        addTabBtn = Button(this).apply {
+            text = "+"
+            contentDescription =
+                AccountSessionLanguage.text3("打开新标签", "Open new tab", "Buka tab baru")
+            setOnClickListener { showTabPicker() }
         }
+        theme.styleIconButton(addTabBtn, selected = true, textSizeSp = 17f)
 
-        devToolsBtn = Button(this).apply {
-            text = "DevTools"
-            textSize = 13f
-            isAllCaps = false
-            setOnClickListener { devToolsPanel.open() }
+        menuBtn = Button(this).apply {
+            text = "⋮"
+            contentDescription =
+                AccountSessionLanguage.text3("更多", "More", "Lainnya")
+            setOnClickListener { showBrowserMenu(this) }
         }
+        theme.styleIconButton(menuBtn, textSizeSp = 17f)
 
-        desktopBtn = Button(this).apply {
-            text = "Desktop"
-            textSize = 13f
-            isAllCaps = false
-            setOnClickListener { toggleDesktopMode() }
-        }
-
-        theme.stylePillButton(backBtn)
-        backBtn.setPadding(dp(12), dp(6), dp(12), dp(6))
-        theme.styleIconButton(refreshBtn, textSizeSp = 17f)
-        theme.stylePillButton(desktopBtn)
-        desktopBtn.setPadding(dp(12), dp(6), dp(12), dp(6))
-        theme.stylePillButton(devToolsBtn, selected = true)
-        devToolsBtn.setPadding(dp(12), dp(6), dp(12), dp(6))
         topBar.addView(backBtn)
-        topBar.addView(headerTitleView)
-        topBar.addView(refreshBtn)
-        topBar.addView(desktopBtn)
-        topBar.addView(devToolsBtn)
+        topBar.addView(tabBarScroll)
+        topBar.addView(addTabBtn)
+        topBar.addView(menuBtn)
 
         val contentFrame = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
@@ -1358,23 +1346,6 @@ class AccountWebActivity : AppCompatActivity() {
         contentFrame.addView(loadingView)
         contentFrame.addView(mainWebContainer)
         column.addView(topBar)
-        tabBarRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            background = theme.shape(this@AccountWebActivity, theme.surface)
-            setPadding(dp(6), dp(4), dp(6), dp(4))
-        }
-        tabBarScroll = HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            setBackgroundColor(theme.bar)
-            setPadding(dp(10), dp(2), dp(10), dp(6))
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-            )
-            addView(tabBarRow)
-        }
-        column.addView(tabBarScroll)
         column.addView(contentFrame)
 
         popupOverlayRoot = LinearLayout(this).apply {
@@ -1626,96 +1597,227 @@ class AccountWebActivity : AppCompatActivity() {
         AccountSessionCoordinator.setOpenTabUuids(tabs.map { it.spec.uuid }.toSet())
     }
 
-    private fun tabLabel(tab: BrowserTab): String {
-        val base = tab.spec.alias.ifBlank { tab.spec.providerName }
-        val pin = if (tab.pinned) " ◆" else ""
-        val cold = if (tab.cold) " ↻" else ""
-        return base + pin + cold
+    private fun togglePin(tab: BrowserTab) {
+        tab.pinned = !tab.pinned
+        Toast.makeText(
+            this,
+            if (tab.pinned) AccountSessionLanguage.text3("已固定标签", "Tab pinned", "Tab di-pin")
+            else AccountSessionLanguage.text3("已取消固定", "Tab unpinned", "Pin tab dilepas"),
+            Toast.LENGTH_SHORT,
+        ).show()
+        renderTabBar()
     }
 
+    /**
+     * Chip tab v0.5.87 persis preview: avatar inisial + nama pendek
+     * (bukan email penuh). Pin + × hanya di chip aktif; chip lain
+     * kecil, dingin ditandai ↻, pin latar ◆. Long-press chip =
+     * toggle pin (perilaku lama dipertahankan).
+     */
     private fun renderTabBar() {
         if (!::tabBarRow.isInitialized) return
         val theme = browserTheme()
         tabBarRow.removeAllViews()
         for (tab in tabs) {
             val focused = tab === focusedTab
-            val chip = Button(this).apply {
-                text = tabLabel(tab)
-                textSize = 12f
-                isAllCaps = false
-                minWidth = 0
-                minimumWidth = 0
-                setPadding(dp(14), dp(7), dp(14), dp(7))
+            val chip = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                background = theme.ripple(
+                    this@AccountWebActivity,
+                    if (focused) theme.accentSoft else theme.surface,
+                    stroke = if (focused) theme.accent else theme.divider,
+                )
+                setPadding(dp(5), dp(4), dp(10), dp(4))
                 alpha = if (tab.cold) 0.55f else 1f
-                theme.stylePillButton(this, selected = focused)
                 layoutParams = LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
                 ).apply { setMargins(dp(2), 0, dp(2), 0) }
+                isClickable = true
+                isFocusable = true
                 setOnClickListener { focusTab(tab) }
-                setOnLongClickListener {
-                    tab.pinned = !tab.pinned
-                    Toast.makeText(
-                        this@AccountWebActivity,
-                        if (tab.pinned) AccountSessionLanguage.text3("已固定标签", "Tab pinned", "Tab di-pin")
-                        else AccountSessionLanguage.text3("已取消固定", "Tab unpinned", "Pin tab dilepas"),
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                    renderTabBar()
-                    true
-                }
+                setOnLongClickListener { togglePin(tab); true }
             }
-            val pin = Button(this).apply {
-                text = if (tab.pinned) "◆" else "◇"
+            chip.addView(TextView(this).apply {
+                text = BrowserBarLogic.initial(tab.spec.alias, tab.spec.providerName)
                 textSize = 12f
-                isAllCaps = false
-                minWidth = 0
-                minimumWidth = 0
-                theme.styleIconButton(this, selected = tab.pinned, textSizeSp = 12f)
-                setOnClickListener {
-                    tab.pinned = !tab.pinned
-                    Toast.makeText(
-                        this@AccountWebActivity,
-                        if (tab.pinned) AccountSessionLanguage.text3("已固定标签", "Tab pinned", "Tab di-pin")
-                        else AccountSessionLanguage.text3("已取消固定", "Tab unpinned", "Pin tab dilepas"),
-                        Toast.LENGTH_SHORT,
-                    ).show()
-                    renderTabBar()
+                gravity = Gravity.CENTER
+                setTextColor(if (focused) theme.onAccent else theme.accentDeep)
+                setTypeface(typeface, android.graphics.Typeface.BOLD)
+                background = theme.shape(
+                    this@AccountWebActivity,
+                    if (focused) theme.accent else theme.accentSoft,
+                    stroke = if (focused) theme.accent else theme.accentSoft,
+                )
+                layoutParams = LinearLayout.LayoutParams(dp(26), dp(26))
+            })
+            chip.addView(TextView(this).apply {
+                text = buildString {
+                    append(BrowserBarLogic.shortName(tab.spec.alias, tab.spec.providerName))
+                    if (!focused && tab.pinned) append(" ◆")
+                    if (tab.cold) append(" ↻")
                 }
-            }
-            val close = Button(this).apply {
-                text = "×"
-                textSize = 15f
-                isAllCaps = false
-                minWidth = 0
-                minimumWidth = 0
-                theme.styleIconButton(this, textSizeSp = 15f)
-                setOnClickListener { closeTab(tab) }
+                textSize = 12.5f
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setTextColor(if (focused) theme.accentDeep else theme.text)
+                if (focused) setTypeface(typeface, android.graphics.Typeface.BOLD)
+                setPadding(dp(7), 0, 0, 0)
+            })
+            if (focused) {
+                chip.addView(TextView(this).apply {
+                    text = if (tab.pinned) "◆" else "◇"
+                    textSize = 12f
+                    gravity = Gravity.CENTER
+                    setTextColor(theme.accentDeep)
+                    setPadding(dp(8), dp(4), dp(2), dp(4))
+                    contentDescription =
+                        AccountSessionLanguage.text3("固定标签", "Pin tab", "Pin tab")
+                    setOnClickListener { togglePin(tab) }
+                })
+                chip.addView(TextView(this).apply {
+                    text = "×"
+                    textSize = 15f
+                    gravity = Gravity.CENTER
+                    setTextColor(theme.accentDeep)
+                    setPadding(dp(4), dp(2), dp(2), dp(2))
+                    contentDescription =
+                        AccountSessionLanguage.text3("关闭标签", "Close tab", "Tutup tab")
+                    setOnClickListener { closeTab(tab) }
+                })
             }
             tabBarRow.addView(chip)
-            tabBarRow.addView(pin)
-            tabBarRow.addView(close)
         }
-        val add = Button(this).apply {
-            text = "+"
-            textSize = 17f
-            isAllCaps = false
-            minWidth = 0
-            minimumWidth = 0
-            theme.styleIconButton(this, selected = true, textSizeSp = 17f)
-            setOnClickListener { showTabPicker() }
-        }
-        tabBarRow.addView(add)
         tabBarScroll.visibility = View.VISIBLE
     }
 
+    /**
+     * Menu titik tiga v0.5.87: Refresh, Desktop (tanda ✓ bila
+     * aktif untuk akun fokus), DevTools, Cek IP. Semua fungsi lama
+     * tetap jalan dari sini; bar tinggal satu baris.
+     */
+    private fun showBrowserMenu(anchor: View) {
+        val theme = browserTheme()
+        val spec = currentSpec
+        val desktopOn = spec?.let { desktopModeEnabled(it) } ?: false
+        lateinit var popup: PopupWindow
+        fun row(label: String, action: () -> Unit): TextView = TextView(this).apply {
+            text = label
+            textSize = 14f
+            setTextColor(theme.text)
+            setPadding(dp(18), dp(13), dp(22), dp(13))
+            background = theme.ripple(this@AccountWebActivity, theme.surface, radiusDp = 0, stroke = theme.surface)
+            setOnClickListener { popup.dismiss(); action() }
+        }
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = theme.shape(this@AccountWebActivity, theme.surface, radiusDp = 20)
+            setPadding(0, dp(6), 0, dp(6))
+            elevation = dp(8).toFloat()
+        }
+        card.addView(row(AccountSessionLanguage.text3("刷新", "Refresh", "Muat ulang")) {
+            val target = popupWebView ?: mainWebView
+            if (target != null) {
+                if (target.url.isNullOrBlank()) {
+                    currentSpec?.let { target.loadUrl(it.entryUrl) }
+                } else {
+                    target.reload()
+                }
+            }
+        })
+        card.addView(row(
+            if (desktopOn) "Desktop  ✓" else "Desktop",
+        ) { toggleDesktopMode() })
+        card.addView(row("DevTools") { devToolsPanel.open() })
+        card.addView(row(
+            AccountSessionLanguage.text3("检查出口 IP", "Check exit IP", "Cek IP"),
+        ) { showExitIpDialog() })
+        popup = PopupWindow(
+            card,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            true,
+        ).apply {
+            isOutsideTouchable = true
+            setBackgroundDrawable(android.graphics.drawable.ColorDrawable(Color.TRANSPARENT))
+        }
+        popup.showAsDropDown(anchor, -dp(150), dp(4), Gravity.END)
+    }
+
+    /** Cek IP dari menu: jalur profil+proxy yang sama seperti DevTools. */
+    private fun showExitIpDialog() {
+        val theme = browserTheme()
+        val body = TextView(this).apply {
+            text = AccountSessionLanguage.text3(
+                "正在通过本账号的浏览器配置检查出口 IP…",
+                "Checking exit IP through this account's browser profile…",
+                "Memeriksa IP keluar lewat profil browser akun ini…",
+            )
+            setTextColor(theme.text)
+            textSize = 13.5f
+            setPadding(dp(20), dp(16), dp(20), dp(16))
+        }
+        val dialog = AlertDialog.Builder(this)
+            .setView(body)
+            .setPositiveButton(
+                AccountSessionLanguage.text3("关闭", "Close", "Tutup"),
+            ) { d, _ -> d.dismiss() }
+            .create()
+        dialog.show()
+        dialog.window?.setBackgroundDrawable(theme.shape(this, theme.bg, radiusDp = 24))
+        checkExitIpThroughProfile { raw ->
+            if (!dialog.isShowing) return@checkExitIpThroughProfile
+            val info = DevToolsExpiry.parseIpEcho(raw)
+            val proxyLine = if (proxyOverrideApplied && !currentSpec?.proxyUrl.isNullOrBlank()) {
+                AccountSessionLanguage.text3(
+                    "账号代理：已启用（请求经同一 WebView 配置与代理发出）",
+                    "Account proxy: active (request sent through the same WebView profile and proxy)",
+                    "Proxy akun: aktif (request lewat profil WebView dan proxy yang sama)",
+                )
+            } else {
+                AccountSessionLanguage.text3(
+                    "账号代理：未启用，这是直连 IP",
+                    "Account proxy: off, this is the direct IP",
+                    "Proxy akun: tidak aktif, ini IP langsung",
+                )
+            }
+            body.text = if (info == null) {
+                AccountSessionLanguage.text3(
+                    "出口 IP 检查失败（服务无响应）。$proxyLine",
+                    "Exit IP check failed (service did not respond). $proxyLine",
+                    "Cek IP keluar gagal (layanan tidak merespons). $proxyLine",
+                )
+            } else {
+                val place = listOf(info.city, info.region, info.country)
+                    .filter { it.isNotBlank() }.distinct().joinToString(", ")
+                val isp = if (info.isp.isBlank()) "" else " · ${info.isp}"
+                AccountSessionLanguage.text3(
+                    "出口 IP：${info.ip}${if (place.isBlank()) "" else " · $place"}$isp\n$proxyLine\n未向该服务发送 Cookie/Token；仅凭此结果无法断定是否泄漏。",
+                    "Exit IP: ${info.ip}${if (place.isBlank()) "" else " · $place"}$isp\n$proxyLine\nNo cookies/tokens were sent to that service; this alone cannot prove or rule out a leak.",
+                    "IP keluar: ${info.ip}${if (place.isBlank()) "" else " · $place"}$isp\n$proxyLine\nTidak ada cookie/token dikirim ke layanan itu; hasil ini saja tidak membuktikan bocor atau tidak.",
+                )
+            }
+        }
+    }
+
+    private fun categoryLabel(category: String): String = when (category) {
+        "all" -> AccountSessionLanguage.text3("全部", "All", "Semua")
+        "social" -> AccountSessionLanguage.text3("社交", "Social", "Sosmed")
+        "mail" -> "Mail"
+        "other" -> AccountSessionLanguage.text3("其他", "Other", "Lainnya")
+        else -> "Agent"
+    }
 
     /**
-     * Pemilih akun di dalam browser (v0.5.84). Dulu "+" melempar ke
-     * daftar akun: akun Muse/Hark terautentikasi dari daftar membuka
-     * chat direct, bukan browser, jadi tab tidak pernah bertambah.
-     * Sekarang memilih akun di sini meminta Rust membuka tab langsung
-     * (event tabOpenRequested), melewati direct stage.
+     * Pemilih akun di dalam browser (v0.5.84, dirapikan v0.5.87
+     * persis preview): cari + chip kategori Semua/Agent/Sosmed/
+     * Mail/Lainnya + section kategori·provider, baris avatar
+     * inisial + nama + provider, akun yang sudah jadi tab
+     * bertanda ✓ dan tap = fokus. Kategori sudah dibawa payload
+     * picker Rust→plugin→Kotlin sejak v0.5.84, tanpa ACL baru.
+     * Memilih akun meminta Rust membuka tab langsung (event
+     * tabOpenRequested), melewati direct stage.
      */
     private fun showTabPicker() {
         val accounts = AccountSessionCoordinator.tabPickerAccounts()
@@ -1727,64 +1829,208 @@ class AccountWebActivity : AppCompatActivity() {
             ).show()
             return
         }
-        val openUuids = tabs.map { it.spec.uuid }.toSet()
         val theme = browserTheme()
-        val list = LinearLayout(this).apply {
+        val entries = accounts.map {
+            BrowserBarLogic.PickerEntry(it.providerId, it.providerName, it.uuid, it.alias, it.category)
+        }
+        var categoryFilter = "all"
+        var query = ""
+        lateinit var dialog: AlertDialog
+
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(theme.bg)
-            setPadding(dp(14), dp(10), dp(14), dp(14))
+            setPadding(dp(16), dp(14), dp(16), dp(10))
         }
-        list.addView(TextView(this).apply {
+        root.addView(TextView(this).apply {
             text = AccountSessionLanguage.text3(
                 "在新标签中打开账号", "Open account in a tab", "Buka akun sebagai tab",
             )
             setTextColor(theme.text)
-            textSize = 16f
+            textSize = 17f
             setTypeface(typeface, android.graphics.Typeface.BOLD)
-            setPadding(dp(4), dp(2), dp(4), dp(10))
+            setPadding(dp(2), 0, dp(2), dp(12))
         })
-        lateinit var dialog: AlertDialog
-        for (acc in accounts) {
-            val isOpen = acc.uuid in openUuids
-            val row = Button(this).apply {
-                text = buildString {
-                    append(acc.alias.ifBlank { acc.providerName })
-                    append("  ·  ")
-                    append(acc.providerName)
-                    if (isOpen) append("  ✓")
-                }
-                gravity = Gravity.CENTER_VERTICAL or Gravity.START
-                setPadding(dp(16), dp(12), dp(16), dp(12))
-                theme.stylePillButton(this, selected = isOpen, textSizeSp = 13.5f)
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                ).apply { setMargins(0, dp(3), 0, dp(3)) }
-                setOnClickListener {
-                    dialog.dismiss()
-                    val existing = tabs.firstOrNull { it.spec.uuid == acc.uuid }
-                    when {
-                        existing != null -> focusTab(existing)
-                        !TabLogic.canOpenTab(tabs.map { it.spec.uuid }, acc.uuid) ->
-                            Toast.makeText(
-                                this@AccountWebActivity,
-                                AccountSessionLanguage.text3(
-                                    "最多 4 个标签，请先关闭一个",
-                                    "Max 4 tabs — close one first",
-                                    "Maksimal 4 tab — tutup satu dulu",
-                                ),
-                                Toast.LENGTH_LONG,
-                            ).show()
-                        else -> AccountSessionCoordinator.emitTabOpenRequested(
-                            acc.providerId,
-                            acc.uuid,
-                        )
+        val search = EditText(this).apply {
+            hint = AccountSessionLanguage.text3("搜索账号…", "Search accounts…", "Cari akun…")
+            textSize = 14f
+            maxLines = 1
+            setTextColor(theme.text)
+            setHintTextColor(theme.muted)
+            background = theme.shape(this@AccountWebActivity, theme.surface)
+            setPadding(dp(18), dp(11), dp(18), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            )
+        }
+        root.addView(search)
+
+        val chipRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(10), 0, dp(4))
+        }
+        root.addView(HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            addView(chipRow)
+        })
+
+        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val listScroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f,
+            )
+            addView(listBox)
+        }
+        root.addView(listScroll)
+
+        fun renderList() {
+            // Chip kategori
+            chipRow.removeAllViews()
+            for (cat in BrowserBarLogic.CATEGORIES) {
+                val selected = cat == categoryFilter
+                chipRow.addView(Button(this).apply {
+                    text = categoryLabel(cat)
+                    setPadding(dp(16), dp(7), dp(16), dp(7))
+                    theme.stylePillButton(this, selected = selected, textSizeSp = 13f)
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ).apply { setMargins(0, 0, dp(8), 0) }
+                    setOnClickListener {
+                        categoryFilter = cat
+                        renderList()
                     }
+                })
+            }
+            // Section + baris
+            listBox.removeAllViews()
+            val openUuids = tabs.map { it.spec.uuid }.toSet()
+            val sections = BrowserBarLogic.sections(entries, categoryFilter, query)
+            if (sections.isEmpty()) {
+                listBox.addView(TextView(this).apply {
+                    text = AccountSessionLanguage.text3(
+                        "此分类中没有账号",
+                        "No accounts in this category",
+                        "Tidak ada akun di kategori ini",
+                    )
+                    setTextColor(theme.muted)
+                    textSize = 13.5f
+                    gravity = Gravity.CENTER
+                    setPadding(dp(8), dp(28), dp(8), dp(28))
+                })
+                return
+            }
+            for (section in sections) {
+                listBox.addView(TextView(this).apply {
+                    text = "${categoryLabel(section.category).uppercase()} · ${section.providerName.uppercase()}"
+                    setTextColor(theme.accentDeep)
+                    textSize = 11f
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    letterSpacing = 0.08f
+                    setPadding(dp(4), dp(14), dp(4), dp(6))
+                })
+                for (acc in section.entries) {
+                    val isOpen = acc.uuid in openUuids
+                    val row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        background = theme.ripple(
+                            this@AccountWebActivity,
+                            if (isOpen) theme.accentSoft else theme.surface,
+                            radiusDp = 20,
+                            stroke = if (isOpen) theme.accent else theme.divider,
+                        )
+                        setPadding(dp(12), dp(10), dp(14), dp(10))
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ).apply { setMargins(0, dp(3), 0, dp(3)) }
+                        isClickable = true
+                        isFocusable = true
+                        setOnClickListener {
+                            dialog.dismiss()
+                            val existing = tabs.firstOrNull { it.spec.uuid == acc.uuid }
+                            when {
+                                existing != null -> focusTab(existing)
+                                !TabLogic.canOpenTab(tabs.map { it.spec.uuid }, acc.uuid) ->
+                                    Toast.makeText(
+                                        this@AccountWebActivity,
+                                        AccountSessionLanguage.text3(
+                                            "最多 4 个标签，请先关闭一个",
+                                            "Max 4 tabs — close one first",
+                                            "Maksimal 4 tab — tutup satu dulu",
+                                        ),
+                                        Toast.LENGTH_LONG,
+                                    ).show()
+                                else -> AccountSessionCoordinator.emitTabOpenRequested(
+                                    acc.providerId,
+                                    acc.uuid,
+                                )
+                            }
+                        }
+                    }
+                    row.addView(TextView(this).apply {
+                        text = BrowserBarLogic.initial(acc.alias, acc.providerName)
+                        textSize = 14f
+                        gravity = Gravity.CENTER
+                        setTextColor(if (isOpen) theme.onAccent else theme.accentDeep)
+                        setTypeface(typeface, android.graphics.Typeface.BOLD)
+                        background = theme.shape(
+                            this@AccountWebActivity,
+                            if (isOpen) theme.accent else theme.accentSoft,
+                            stroke = if (isOpen) theme.accent else theme.accentSoft,
+                        )
+                        layoutParams = LinearLayout.LayoutParams(dp(40), dp(40))
+                    })
+                    row.addView(LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(12), 0, 0, 0)
+                        layoutParams = LinearLayout.LayoutParams(
+                            0,
+                            ViewGroup.LayoutParams.WRAP_CONTENT,
+                            1f,
+                        )
+                        addView(TextView(this@AccountWebActivity).apply {
+                            text = BrowserBarLogic.shortName(acc.alias, acc.providerName)
+                            textSize = 14.5f
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                            setTextColor(theme.text)
+                            setTypeface(typeface, android.graphics.Typeface.BOLD)
+                        })
+                        addView(TextView(this@AccountWebActivity).apply {
+                            text = acc.providerName
+                            textSize = 12f
+                            maxLines = 1
+                            ellipsize = TextUtils.TruncateAt.END
+                            setTextColor(theme.sub)
+                        })
+                    })
+                    if (isOpen) {
+                        row.addView(TextView(this).apply {
+                            text = "✓ " + AccountSessionLanguage.text3("已打开", "open", "terbuka")
+                            textSize = 12.5f
+                            setTextColor(theme.accentDeep)
+                            setTypeface(typeface, android.graphics.Typeface.BOLD)
+                        })
+                    }
+                    listBox.addView(row)
                 }
             }
-            list.addView(row)
         }
-        list.addView(Button(this).apply {
+        search.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
+            override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {
+                query = s?.toString() ?: ""
+                renderList()
+            }
+            override fun afterTextChanged(s: Editable?) {}
+        })
+        renderList()
+        root.addView(Button(this).apply {
             text = AccountSessionLanguage.text3("取消", "Cancel", "Batal")
             setPadding(dp(16), dp(10), dp(16), dp(10))
             theme.stylePillButton(this, textSizeSp = 13.5f)
@@ -1794,12 +2040,14 @@ class AccountWebActivity : AppCompatActivity() {
             ).apply { setMargins(0, dp(8), 0, 0) }
             setOnClickListener { dialog.dismiss() }
         })
-        dialog = AlertDialog.Builder(this)
-            .setView(ScrollView(this).apply { addView(list) })
-            .create()
+        dialog = AlertDialog.Builder(this).setView(root).create()
         dialog.show()
-        dialog.window?.setBackgroundDrawable(
-            theme.shape(this, theme.bg, radiusDp = 24),
+        dialog.window?.setBackgroundDrawable(theme.shape(this, theme.bg, radiusDp = 24))
+        // Daftar akun bisa panjang: dialog hampir setinggi layar,
+        // search + chip tetap terlihat, hanya daftar yang scroll.
+        dialog.window?.setLayout(
+            (resources.displayMetrics.widthPixels * 0.94).toInt(),
+            (resources.displayMetrics.heightPixels * 0.88).toInt(),
         )
     }
 
@@ -1956,9 +2204,6 @@ class AccountWebActivity : AppCompatActivity() {
             AccountSessionCoordinator.restoreActiveSpec(tab.spec)
             AccountSessionCoordinator.emitTabFocusChanged(tab.spec)
             updateDesktopButtonLabel(tab.spec)
-            headerTitleView.text = tab.title.ifBlank {
-                tab.spec.alias.ifBlank { tab.spec.providerName }
-            }
             loadingView.visibility = View.GONE
             val view = tab.view!!
             (view.context as? MutableContextWrapper)?.baseContext = this
@@ -2089,14 +2334,11 @@ class AccountWebActivity : AppCompatActivity() {
         currentSpec = spec
         mainInputEnabled = false
         updateDesktopButtonLabel(spec)
-        backBtn.text = AccountSessionLanguage.text3("← 账号", "← Accounts", "← Akun")
-        refreshBtn.text = "↻"
-        refreshBtn.contentDescription =
-            AccountSessionLanguage.text3("刷新", "Refresh", "Muat ulang")
+        backBtn.contentDescription =
+            AccountSessionLanguage.text3("返回账号列表", "Back to accounts", "Kembali ke daftar akun")
         closePopupBtn.text = AccountSessionLanguage.text3("关闭认证", "Close", "Tutup")
         downloadOpenBtn.text = AccountSessionLanguage.text3("打开", "Open", "Buka")
         downloadDirBtn.text = AccountSessionLanguage.text3("下载目录", "Downloads", "Unduhan")
-        headerTitleView.text = AccountSessionLanguage.text3("正在核验会话…", "Verifying session…", "Memverifikasi sesi…")
         loadingView.visibility = View.VISIBLE
 
         if (!WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)) {
@@ -2416,16 +2658,14 @@ class AccountWebActivity : AppCompatActivity() {
         getSharedPreferences(BROWSER_PREFS, MODE_PRIVATE)
             .getBoolean("desktop_${spec.uuid}", false)
 
+    /**
+     * v0.5.87: tidak ada tombol Desktop di bar lagi; tanda aktif
+     * Desktop dibaca saat menu titik tiga dibuka (showBrowserMenu).
+     * Fungsi dipertahankan sebagai titik sinkron pemanggil lama.
+     */
     private fun updateDesktopButtonLabel(spec: AndroidAccountSessionSpec? = currentSpec) {
-        if (!::desktopBtn.isInitialized) return
-        val enabled = spec?.let { desktopModeEnabled(it) } ?: false
-        desktopBtn.text = if (enabled) {
-            AccountSessionLanguage.text3("手机版", "Mobile", "Mobile")
-        } else {
-            "Desktop"
-        }
-        browserTheme().stylePillButton(desktopBtn, selected = enabled)
-        desktopBtn.setPadding(dp(12), dp(6), dp(12), dp(6))
+        // Sengaja kosong: state Desktop per akun dibaca dari prefs.
+        spec?.uuid
     }
 
     /**
@@ -2767,7 +3007,6 @@ class AccountWebActivity : AppCompatActivity() {
             return
         }
         val wv = mainWebView ?: return
-        headerTitleView.text = title
         focusedTab?.let { it.title = title; it.inputEnabled = true }
         renderTabBar()
         loadingView.visibility = View.GONE
