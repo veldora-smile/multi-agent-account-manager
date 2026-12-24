@@ -4638,7 +4638,18 @@ body {
 .stack-search--modal {
   height: 40px;
   width: 100%;
-  background: var(--bg-panel, #f8f8f6);
+  /* Stack v0.5.89: modal search (group member picker, model
+     picker, pool filter, diag log) joins the v0.5.88 sage pill
+     language instead of the pale panel colour that vanished
+     into the modal background in light mode. */
+  background: var(--wx-mob-search-bg, var(--bg-panel, #f8f8f6));
+  color: var(--wx-mob-text, var(--text-main));
+}
+.stack-search--modal .stack-search-icon {
+  color: var(--wx-mob-accent, var(--text-muted));
+}
+.stack-search--modal .stack-search-input::placeholder {
+  color: var(--wx-mob-muted, var(--text-muted));
 }
 .stack-search--pool {
   width: auto;
@@ -16772,7 +16783,8 @@ button.direct-msg-quote {
   --wx-mob-cat-inner: #242f24;
 }
 .stack-search--list,
-.stack-search--chat {
+.stack-search--chat,
+.stack-search--modal {
   border: 1px solid var(--wx-mob-search-border, var(--border));
   box-shadow: 0 2px 10px rgba(29, 43, 31, 0.06);
 }
@@ -16889,8 +16901,27 @@ button.direct-msg-quote {
 .wx-mobile .drag-lifted {
   box-shadow: 0 14px 34px rgba(20, 32, 22, 0.28);
   border-radius: 20px;
-  opacity: 0.97;
+  /* Stack v0.5.89: fully opaque while lifted. Account/group rows
+     are transparent inside the category card, so text showed
+     through over the rows below; provider sections already had
+     a solid inner background. */
+  opacity: 1;
+  background: var(--wx-mob-surface);
   will-change: transform;
+}
+/* Stack v0.5.89: while a row is lifted its category card /
+   provider section stop clipping, so it floats over neighbouring
+   cards instead of being cut at the card boundary. */
+/* Specificity must beat the transparent-in-card row rule above. */
+.wx-mobile .qq-category-card .account-row.drag-lifted,
+.wx-mobile .qq-category-card .qq-group-item.drag-lifted,
+.wx-mobile .qq-category-card .qq-ext-item.drag-lifted,
+.wx-mobile .qq-category-card .qq-section.drag-lifted {
+  background: var(--wx-mob-surface);
+}
+.wx-mobile .qq-category-card.drag-ancestor-open,
+.wx-mobile .qq-section.drag-ancestor-open {
+  overflow: visible;
 }
 
 /* swipe destination ghost: static skeleton, transform only */

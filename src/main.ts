@@ -6362,6 +6362,12 @@ let tabSwipeSettleUntil = 0;
 /** Stack v0.5.88: true while a Contacts drag-drop reorder is
  * lifted; the main-tab swipe must never engage under it. */
 let contactsDragActive = false;
+/** Stack v0.5.89: a finished Contacts drag must not let the same
+ * touch's touchend flush pull-to-refresh (the drag handlers stop
+ * touchmove propagation, so PTR only ever saw start+end and read
+ * the full drag distance as a pull). PTR ignores touches until
+ * this passes. */
+let contactsDragSuppressPtrUntil = 0;
 
 function prefersReducedMotion(): boolean {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -7654,8 +7660,26 @@ let pendingQuickTask: { template: string; mode: GroupWorkflowMode } | null = nul
 /** Reminders (Stack v0.5.4): session-expired (daily), token ≥85% (weekly),
  *  backup older than 14 days. Throttled in localStorage; dismissible. */
 const REMINDER_DAY_MS = 24 * 60 * 60 * 1000;
-function reminderTodayKey(): string {
-  return new Date().toISOString().slice(0, 10);
+function reminderTodayKey(now: Date = new Date()): string {
+  // Stack v0.5.89: LOCAL date, not UTC — dismissing at 06:30 WIB
+  // used to record yesterday (UTC) and the banner returned at
+  // 07:00 the same morning.
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
+/** Stack v0.5.89: backup reminder state. days=null means never
+ * backed up (no timestamp) — the old banner hardcoded "14 days"
+ * for every age including never. Pure, Node-tested. */
+function backupReminderState(
+  nowMs: number,
+  lastMs: number
+): { show: boolean; days: number | null } {
+  if (!(lastMs > 0)) return { show: true, days: null };
+  const age = nowMs - lastMs;
+  return {
+    show: age > 14 * REMINDER_DAY_MS,
+    days: Math.floor(age / REMINDER_DAY_MS),
+  };
 }
 function reminderWeekKey(): string {
   const now = new Date();
@@ -7695,7 +7719,7 @@ function markBackupDone(): void {
 type MeReminderItem =
   | { kind: "session"; providerId: string; uuid: string; label: string }
   | { kind: "token"; providerId: string; uuid: string; label: string; usage: number }
-  | { kind: "backup"; label: string };
+  | { kind: "backup"; label: string; days: number | null };
 
 function collectMeReminders(state: ManagerSnapshot): MeReminderItem[] {
   const items: MeReminderItem[] = [];
@@ -7719,9 +7743,10 @@ function collectMeReminders(state: ManagerSnapshot): MeReminderItem[] {
       }
     }
   }
-  if (Date.now() - getLastBackupMs() > 14 * REMINDER_DAY_MS) {
+  const backupState = backupReminderState(Date.now(), getLastBackupMs());
+  if (backupState.show) {
     if (!reminderShown("stack_reminder_backup", today)) {
-      items.push({ kind: "backup", label: "" });
+      items.push({ kind: "backup", label: "", days: backupState.days });
     }
   }
   return items;
@@ -7781,7 +7806,7 @@ function renderMeReminders(state: ManagerSnapshot): string {
         <div class="me-reminder-card">
           <span class="me-reminder-icon">${ICON_SYNC}</span>
           <div class="me-reminder-main">
-            <div class="me-reminder-title">${escapeHtml(t("已有 14 天没有备份"))}</div>
+            <div class="me-reminder-title">${escapeHtml(item.days === null ? t("尚未备份") : t("已有 {0} 天没有备份", item.days))}</div>
             <div class="me-reminder-sub">${escapeHtml(t("备份是加密的 .maam 文件，账号信息不会丢失。"))}</div>
           </div>
           <button class="btn primary me-reminder-action" type="button" data-reminder-action="backup">${tHtml("立即备份")}</button>
@@ -18085,7 +18110,7 @@ function renderAccountRowHtml(
           ${!hasDetail && !isLoggedOut && !hasPageError && !switching && cookieInfo ? `<div class="cookie-expiry-line inline ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.shortText)}</span></div>` : ""}
         </div>
         <div class="row-ops">
-          ${canReorder && isMobile ? `<span class="drag-grip" data-drag-grip="account" data-drag-id="${escapeHtml(acc.uuid)}" aria-hidden="true">${ICON_GRIP}</span>` : ""}
+          ${canReorder && isMobile && totalCount > 1 ? `<span class="drag-grip" data-drag-grip="account" data-drag-id="${escapeHtml(acc.uuid)}" aria-hidden="true">${ICON_GRIP}</span>` : ""}
           ${canReorder && !isMobile ? `
             <div class="reorder-stack">
               <button class="reorder-btn" data-move-uuid="${escapeHtml(acc.uuid)}" data-move-dir="up" title="${tHtml("上移")}" aria-label="${tHtml("上移")}" type="button" ${idx === 0 ? "disabled" : ""}>▲</button>
@@ -19138,6 +19163,7 @@ async function exportConversationMarkdown(
     document.body.appendChild(a);
     a.click();
     a.remove();
+    markBackupDone();
     URL.revokeObjectURL(url);
     await navigator.clipboard.writeText(content).catch(() => {});
     if (snapshot) {
@@ -24989,16 +25015,32 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       ) {
         return true;
       }
+      // Stack v0.5.89: an active main-page search no longer blocks
+      // the tab swipe. The query lives in its own per-page variable
+      // (mobileMessagesQuery / mobileContactQuery), so it survives
+      // the switch untouched and never leaks to the other page;
+      // engaging the swipe blurs the field (keyboard closes).
+      // Other inputs (composer, modal fields) still block.
       const active = document.activeElement;
+      const activeIsMainSearch =
+        active instanceof HTMLInputElement &&
+        (active.id === "mobile-messages-search" ||
+          active.id === "mobile-contact-search");
       if (
-        active instanceof HTMLInputElement ||
-        active instanceof HTMLTextAreaElement ||
-        active instanceof HTMLSelectElement
+        !activeIsMainSearch &&
+        (active instanceof HTMLInputElement ||
+          active instanceof HTMLTextAreaElement ||
+          active instanceof HTMLSelectElement)
       ) {
         return true;
       }
       const el = target instanceof Element ? target : null;
       if (!el) return true;
+      if (
+        el.closest("#mobile-messages-search, #mobile-contact-search")
+      ) {
+        return false;
+      }
       return Boolean(
         el.closest(
           "input, textarea, select, [contenteditable], " +
@@ -25250,6 +25292,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
             cachedZoom
           );
           tabSwipePage.style.willChange = "transform";
+          const focused = document.activeElement;
+          if (
+            focused instanceof HTMLInputElement &&
+            (focused.id === "mobile-messages-search" ||
+              focused.id === "mobile-contact-search")
+          ) {
+            focused.blur();
+          }
           beginActiveGesture(swipeGestureToken);
         }
         holdSnapshotRenders(400);
@@ -25369,6 +25419,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
         const clearTransforms = () => {
           unit.classList.remove("drag-lifted");
+          unit
+            .closest(".qq-category-card")
+            ?.classList.remove("drag-ancestor-open");
+          unit
+            .closest(".qq-section")
+            ?.classList.remove("drag-ancestor-open");
           unit.style.transform = "";
           unit.style.zIndex = "";
           siblings.forEach((el) => {
@@ -25411,6 +25467,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           beginActiveGesture(dragToken);
           holdSnapshotRenders(1200);
           unit.classList.add("drag-lifted");
+          // Stack v0.5.89: category card + provider section clip
+          // with overflow:hidden for their rounded corners; open
+          // them while lifted so the row floats over other cards
+          // instead of being cut at the card boundary.
+          unit
+            .closest(".qq-category-card")
+            ?.classList.add("drag-ancestor-open");
+          unit.closest(".qq-section")?.classList.add("drag-ancestor-open");
           unit.style.zIndex = "30";
           siblings.forEach((el) => {
             if (el !== unit)
@@ -25465,6 +25529,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           if (!lifted) return;
           lifted = false;
           contactsDragActive = false;
+          contactsDragSuppressPtrUntil = Date.now() + 600;
           endActiveGesture(dragToken);
           // Swallow the synthetic click so releasing a drag never
           // opens the account / toggles the section.
@@ -25570,6 +25635,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         unit.addEventListener(
           "touchend",
           (e) => {
+            // Stack v0.5.89: a lifted drag owns its touchend — PTR
+            // on the scroller must never flush it as a pull.
+            if (lifted) e.stopPropagation();
             const touch = e.changedTouches[0];
             void finish(true, touch?.clientX ?? startX, touch?.clientY ?? startY);
           },
@@ -25578,6 +25646,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         unit.addEventListener(
           "touchcancel",
           (e) => {
+            if (lifted) e.stopPropagation();
             const touch = e.changedTouches[0];
             void finish(false, touch?.clientX ?? startX, touch?.clientY ?? startY);
           },
@@ -25730,7 +25799,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     ptrScrollEl.addEventListener(
       "touchstart",
       (e) => {
-        if (ptrScrollEl.scrollTop <= 0 && !ptrRefreshing && ptrTouchId === null) {
+        if (
+          ptrScrollEl.scrollTop <= 0 &&
+          !ptrRefreshing &&
+          ptrTouchId === null &&
+          !contactsDragActive &&
+          Date.now() >= contactsDragSuppressPtrUntil
+        ) {
           const touch = e.changedTouches[0];
           ptrTouchId = touch.identifier;
           ptrStartX = touch.clientX;
@@ -25772,6 +25847,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           return;
         }
         if (!ptrPulling) return;
+        if (contactsDragActive || Date.now() < contactsDragSuppressPtrUntil) {
+          ptrReset();
+          return;
+        }
         const touch = ptrTrackedTouch(e);
         if (!touch) return;
         const dx = touch.clientX - ptrStartX;
@@ -25813,6 +25892,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         ptrManualTouchId = null;
         ptrPreventedScroll = false;
         if (!ptrPulling) return;
+        if (contactsDragActive || Date.now() < contactsDragSuppressPtrUntil) {
+          ptrReset();
+          return;
+        }
         const touch = ptrTrackedTouch(e);
         // Flush: the final finger position decides, even if the
         // last rAF never fired.
@@ -30473,6 +30556,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         includeProxy: cur.includeProxy,
         accountKeys: cur.selectedAccountKeys,
       });
+      // Stack v0.5.89: a successful WebDAV push IS a backup.
+      markBackupDone();
       if (modal === cur) {
         const kb = Math.max(1, Math.round(res.sizeBytes / 1024));
         cur.webdavHint = t("已加密上传 {0} 个账号（含 {1} 个登录态，约 {2} KB）至 WebDAV", res.accountCount, res.cookieAccountCount, kb);
@@ -30807,9 +30892,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         includeProxy: cur.includeProxy,
         accountKeys: cur.selectedAccountKeys,
       });
+      // Stack v0.5.89: export alone is not a saved backup on
+      // mobile (savedPath null there); record only when Rust
+      // already wrote the file (desktop), otherwise the
+      // download/copy actions below record it.
+      if (res.savedPath) markBackupDone();
       if (modal === cur) {
         cur.fileExportResult = res;
-        markBackupDone();
       }
     } catch (err) {
       if (modal === cur) cur.error = String(err);
@@ -30847,6 +30936,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     if (cur.kind !== "sync" || !cur.fileExportResult) return;
     try {
       await navigator.clipboard.writeText(cur.fileExportResult.bundleJson);
+      markBackupDone();
       cur.copyHint = t("已复制密文备份内容");
     } catch {
       cur.copyHint = t("复制失败，请点击保存 .maam 文件");

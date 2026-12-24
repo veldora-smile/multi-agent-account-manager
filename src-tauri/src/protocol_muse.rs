@@ -2643,7 +2643,11 @@ async fn connect_muse_noise(
   proxy_url: Option<&url::Url>,
   cookie_header: &str,
 ) -> ProtocolOutcome<MuseNoiseConn> {
-  let mut connected_ws = None;
+  // Stack v0.5.89: the Noise handshake (Msg1-Msg3) shares this
+  // 2-attempt loop with the WS connect. Before, a handshake
+  // failure after a good WS connect fell straight back to the
+  // WebView with no retry; now attempt 1 retries once on a fresh
+  // WS with force-refreshed creds. Still at most 2 WS connects.
   let mut last_ws_err = None;
   for attempt in 0..2 {
     let creds = match get_cached_or_fetch_creds(client, cookie_header, proxy_url, attempt > 0).await {
@@ -2694,117 +2698,151 @@ async fn connect_muse_noise(
       }
     };
 
-    match tokio::time::timeout(
+    let mut ws = match tokio::time::timeout(
       Duration::from_secs(12),
       tokio_tungstenite::client_async_tls(ws_url.as_str(), tcp_stream),
     )
     .await
     {
-      Ok(Ok((ws, _))) => {
-        connected_ws = Some(ws);
-        break;
-      }
+      Ok(Ok((ws, _))) => ws,
       Ok(Err(e)) => {
         last_ws_err = Some(crate::ui_strings::tr_fmt("Muse Noise WS connection failed: {}", &[&e.to_string()]));
+        continue;
       }
       Err(_) => {
         last_ws_err = Some(crate::ui_strings::tr("Muse Noise WS connection timed out"));
+        continue;
+      }
+    };
+
+    // Handshake as a Result so a retryable failure (send/read/
+    // decrypt) falls into the next attempt instead of returning.
+    // The confidential-CVM case is terminal: retrying cannot help.
+    let handshake: Result<MuseNoiseConn, (String, bool)> = async {
+      let builder = snow::Builder::new(NOISE_PATTERN.parse().unwrap());
+      let keypair = builder.generate_keypair().map_err(|e| {
+        (
+          crate::ui_strings::tr_fmt("Noise key generation failed: {}", &[&e.to_string()]),
+          false,
+        )
+      })?;
+      let mut hs = builder
+        .local_private_key(&keypair.private)
+        .build_initiator()
+        .map_err(|e| {
+          (
+            crate::ui_strings::tr_fmt("Noise initialization failed: {}", &[&e.to_string()]),
+            false,
+          )
+        })?;
+
+      let mut buf = vec![0u8; 65535];
+      let len1 = hs.write_message(&[], &mut buf).map_err(|e| {
+        (
+          crate::ui_strings::tr_fmt("Noise Msg1 failed: {}", &[&e.to_string()]),
+          true,
+        )
+      })?;
+      // Stack v0.5.26 (A1): same send timeout as send_request_with_id —
+      // the Msg1 send hung the same way on a half-open socket.
+      match tokio::time::timeout(
+        Duration::from_secs(MUSE_NOISE_SEND_TIMEOUT_SECS),
+        ws.send(Message::Binary(buf[..len1].to_vec().into())),
+      )
+      .await
+      {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+          return Err((crate::ui_strings::tr("Failed to send Muse Noise Msg1"), true));
+        }
+        Err(_) => {
+          let _ = ws.close(None).await;
+          return Err((
+            crate::ui_strings::tr("Muse Noise Msg1 send timed out (connection closed)"),
+            true,
+          ));
+        }
+      }
+
+      let msg2 = match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
+        Ok(Some(Ok(Message::Binary(b)))) => b,
+        _ => return Err((crate::ui_strings::tr("Failed to read Muse Noise Msg2"), true)),
+      };
+      let len2 = hs.read_message(&msg2, &mut buf).map_err(|e| {
+        (
+          crate::ui_strings::tr_fmt("Noise Msg2 decryption failed: {}", &[&e.to_string()]),
+          true,
+        )
+      })?;
+      let payload2 = &buf[..len2];
+      if payload2.windows(12).any(|w| w == b"confidential") {
+        return Err((
+          crate::ui_strings::tr("The Muse CVM confidential instance needs the web flow"),
+          false,
+        ));
+      }
+
+      let len3 = hs.write_message(&[], &mut buf).map_err(|e| {
+        (
+          crate::ui_strings::tr_fmt("Noise Msg3 failed: {}", &[&e.to_string()]),
+          true,
+        )
+      })?;
+      // Stack v0.5.26 (A1): same send timeout as Msg1.
+      match tokio::time::timeout(
+        Duration::from_secs(MUSE_NOISE_SEND_TIMEOUT_SECS),
+        ws.send(Message::Binary(buf[..len3].to_vec().into())),
+      )
+      .await
+      {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) => {
+          return Err((crate::ui_strings::tr("Failed to send Muse Noise Msg3"), true));
+        }
+        Err(_) => {
+          let _ = ws.close(None).await;
+          return Err((
+            crate::ui_strings::tr("Muse Noise Msg3 send timed out (connection closed)"),
+            true,
+          ));
+        }
+      }
+
+      let transport = hs.into_stateless_transport_mode().map_err(|e| {
+        (
+          crate::ui_strings::tr_fmt("Failed to switch the Noise transport state: {}", &[&e.to_string()]),
+          true,
+        )
+      })?;
+
+      Ok(MuseNoiseConn {
+        ws,
+        transport,
+        send_nonce: 0,
+        recv_nonce: 0,
+        assemblies: HashMap::new(),
+        next_stream_id: 2,
+        sub_line_buf: String::new(),
+        queued_sub_lines: VecDeque::new(),
+      })
+    }
+    .await;
+
+    match handshake {
+      Ok(conn) => return ProtocolOutcome::Ok(conn),
+      Err((msg, retryable)) => {
+        if !retryable {
+          return ProtocolOutcome::FallbackWebView(msg);
+        }
+        last_ws_err = Some(msg);
+        continue;
       }
     }
   }
 
-  let Some(mut ws) = connected_ws else {
-    return ProtocolOutcome::FallbackWebView(
-      last_ws_err.unwrap_or_else(|| crate::ui_strings::tr("Muse Noise WS connection failed")),
-    );
-  };
-
-  let builder = snow::Builder::new(NOISE_PATTERN.parse().unwrap());
-  let keypair = match builder.generate_keypair() {
-    Ok(kp) => kp,
-    Err(e) => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Noise key generation failed: {}", &[&e.to_string()])),
-  };
-  let mut hs = match builder.local_private_key(&keypair.private).build_initiator() {
-    Ok(h) => h,
-    Err(e) => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Noise initialization failed: {}", &[&e.to_string()])),
-  };
-
-  let mut buf = vec![0u8; 65535];
-  let len1 = match hs.write_message(&[], &mut buf) {
-    Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Noise Msg1 failed: {}", &[&e.to_string()])),
-  };
-  // Stack v0.5.26 (A1): same send timeout as send_request_with_id —
-  // the Msg1 send hung the same way on a half-open socket.
-  match tokio::time::timeout(
-    Duration::from_secs(MUSE_NOISE_SEND_TIMEOUT_SECS),
-    ws.send(Message::Binary(buf[..len1].to_vec().into())),
+  ProtocolOutcome::FallbackWebView(
+    last_ws_err.unwrap_or_else(|| crate::ui_strings::tr("Muse Noise WS connection failed")),
   )
-  .await
-  {
-    Ok(Ok(())) => {}
-    Ok(Err(_)) => {
-      return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Failed to send Muse Noise Msg1"));
-    }
-    Err(_) => {
-      let _ = ws.close(None).await;
-      return ProtocolOutcome::FallbackWebView(
-        crate::ui_strings::tr("Muse Noise Msg1 send timed out (connection closed)"),
-      );
-    }
-  }
-
-  let msg2 = match tokio::time::timeout(Duration::from_secs(10), ws.next()).await {
-    Ok(Some(Ok(Message::Binary(b)))) => b,
-    _ => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Failed to read Muse Noise Msg2")),
-  };
-  let len2 = match hs.read_message(&msg2, &mut buf) {
-    Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Noise Msg2 decryption failed: {}", &[&e.to_string()])),
-  };
-  let payload2 = &buf[..len2];
-  if payload2.windows(12).any(|w| w == b"confidential") {
-    return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("The Muse CVM confidential instance needs the web flow"));
-  }
-
-  let len3 = match hs.write_message(&[], &mut buf) {
-    Ok(n) => n,
-    Err(e) => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Noise Msg3 failed: {}", &[&e.to_string()])),
-  };
-  // Stack v0.5.26 (A1): same send timeout as Msg1.
-  match tokio::time::timeout(
-    Duration::from_secs(MUSE_NOISE_SEND_TIMEOUT_SECS),
-    ws.send(Message::Binary(buf[..len3].to_vec().into())),
-  )
-  .await
-  {
-    Ok(Ok(())) => {}
-    Ok(Err(_)) => {
-      return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Failed to send Muse Noise Msg3"));
-    }
-    Err(_) => {
-      let _ = ws.close(None).await;
-      return ProtocolOutcome::FallbackWebView(
-        crate::ui_strings::tr("Muse Noise Msg3 send timed out (connection closed)"),
-      );
-    }
-  }
-
-  let transport = match hs.into_stateless_transport_mode() {
-    Ok(t) => t,
-    Err(e) => return ProtocolOutcome::FallbackWebView(crate::ui_strings::tr_fmt("Failed to switch the Noise transport state: {}", &[&e.to_string()])),
-  };
-
-  ProtocolOutcome::Ok(MuseNoiseConn {
-    ws,
-    transport,
-    send_nonce: 0,
-    recv_nonce: 0,
-    assemblies: HashMap::new(),
-    next_stream_id: 2,
-    sub_line_buf: String::new(),
-    queued_sub_lines: VecDeque::new(),
-  })
 }
 
 fn is_muse_idle_activity(code: &str) -> bool {

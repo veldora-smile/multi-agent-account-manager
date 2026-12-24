@@ -2826,6 +2826,21 @@ class AccountWebActivity : AppCompatActivity() {
             onReady()
             return
         }
+        // Stack v0.5.89: ProxyController callbacks had no timeout —
+        // a callback that never arrives left the tab hanging
+        // silently (never resumed/loaded). Fire onReady exactly
+        // once: whichever of callback / 3s timeout wins. Callers
+        // still guard focusedTab/currentSpec, so a late timeout
+        // cannot resume the wrong tab.
+        val fired = java.util.concurrent.atomic.AtomicBoolean(false)
+        lateinit var timeoutRunnable: Runnable
+        val fireOnce = {
+            if (fired.compareAndSet(false, true)) {
+                uiHandler.removeCallbacks(timeoutRunnable)
+                onReady()
+            }
+        }
+        timeoutRunnable = Runnable { fireOnce() }
         val executor = java.util.concurrent.Executor { r -> uiHandler.post(r) }
         try {
             if (isSupportedAndroidProxyRule(cleaned)) {
@@ -2838,16 +2853,18 @@ class AccountWebActivity : AppCompatActivity() {
                     .addBypassRule("*.localhost")
                     .build()
                 proxyOverrideApplied = true
-                ProxyController.getInstance().setProxyOverride(cfg, executor) { onReady() }
+                uiHandler.postDelayed(timeoutRunnable, 3000)
+                ProxyController.getInstance().setProxyOverride(cfg, executor) { fireOnce() }
             } else if (proxyOverrideApplied) {
                 proxyOverrideApplied = false
-                ProxyController.getInstance().clearProxyOverride(executor) { onReady() }
+                uiHandler.postDelayed(timeoutRunnable, 3000)
+                ProxyController.getInstance().clearProxyOverride(executor) { fireOnce() }
             } else {
                 onReady()
             }
         } catch (_: Throwable) {
             proxyOverrideApplied = false
-            onReady()
+            fireOnce()
         }
     }
 
