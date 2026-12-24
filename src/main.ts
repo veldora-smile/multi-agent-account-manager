@@ -2680,6 +2680,8 @@ const ICON_MORE_DOTS = `<svg width="17" height="17" viewBox="0 0 24 24" fill="cu
 const ICON_CHEVRON_DOWN = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`;
 const ICON_CHEVRON_RIGHT = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
 /** Stack v0.5.70 (tahap 5): back chevron as SVG (stroke 2.4) — the old text glyph rendered far thinner than the search/dots SVGs at the same color, so it looked dim. */
+const ICON_MAIL = `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="3"/><path d="m3 6 9 7 9-7"/></svg>`;
+const ICON_GRIP = `<svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="9" cy="5" r="1.7"/><circle cx="15" cy="5" r="1.7"/><circle cx="9" cy="12" r="1.7"/><circle cx="15" cy="12" r="1.7"/><circle cx="9" cy="19" r="1.7"/><circle cx="15" cy="19" r="1.7"/></svg>`;
 const ICON_BACK = `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>`;
 const ICON_COMMUNITY = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3z"/><path d="M20 14v7h-6"/></svg>`;
 const ICON_WIN_MIN = `<svg width="10" height="10" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.4"><line x1="2" y1="6" x2="10" y2="6"/></svg>`;
@@ -3765,6 +3767,48 @@ function mobileTabSwipeOffsetLayout(
 ): number {
   const layout = visualToLayoutPx(dxVisual, zoom);
   return hasNeighbour ? layout : layout * 0.35;
+}
+
+/** Stack v0.5.88: drag-drop reorder (Contacts). Pure helpers,
+ * Node-tested. moveIdInList returns a NEW list with the id moved
+ * to the target index (clamped); unknown id / no-op returns the
+ * original order unchanged so the user's old order is never
+ * shuffled by a cancelled or stale drag. */
+function moveIdInList(ids: string[], id: string, targetIndex: number): string[] {
+  const from = ids.indexOf(id);
+  if (from === -1) return ids.slice();
+  const to = Math.max(0, Math.min(ids.length - 1, targetIndex));
+  if (to === from) return ids.slice();
+  const out = ids.slice();
+  out.splice(from, 1);
+  out.splice(to, 0, id);
+  return out;
+}
+
+/** Provider drag stays inside its category: the same-category
+ * subsequence is reordered and written back into the exact slots
+ * those providers already occupied in the full enabled list, so
+ * providers of other categories never move. Pure. */
+function reorderProviderSlots(
+  enabledIds: string[],
+  sameCategoryIds: string[],
+  id: string,
+  targetIndexInCategory: number
+): string[] {
+  const moved = moveIdInList(sameCategoryIds, id, targetIndexInCategory);
+  let i = 0;
+  return enabledIds.map((pid) =>
+    sameCategoryIds.includes(pid) ? moved[i++] : pid
+  );
+}
+
+/** Insertion index from sibling midpoints (layout px, cached at
+ * lift): how many sibling centres the dragged centre has passed.
+ * Pure. */
+function dragTargetIndex(centres: number[], draggedCentre: number): number {
+  let idx = 0;
+  for (const c of centres) if (draggedCentre > c) idx++;
+  return idx;
 }
 
 /** Stack v0.5.75 tahap 1: group swipe and group long-press live in
@@ -6315,6 +6359,9 @@ const NAV_PILL_MS = 240;
  * the lock the old binding set; new touches during settle
  * are ignored instead of racing the commit timer. */
 let tabSwipeSettleUntil = 0;
+/** Stack v0.5.88: true while a Contacts drag-drop reorder is
+ * lifted; the main-tab swipe must never engage under it. */
+let contactsDragActive = false;
 
 function prefersReducedMotion(): boolean {
   return window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -18017,7 +18064,7 @@ function renderAccountRowHtml(
     acc.alias === "已登录账号";
 
   return `
-    <div class="${rowClass}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" ${!isMobile && canReorder ? `draggable="true"` : ""}>
+    <div class="${rowClass}" data-provider-id="${escapeHtml(acc.providerId)}" data-switch-uuid="${escapeHtml(acc.uuid)}" data-drag-unit="account" data-drag-id="${escapeHtml(acc.uuid)}" ${!isMobile && canReorder ? `draggable="true"` : ""}>
       <div class="account-header">
         <div class="avatar-wrap">
           ${avatarNodeHtml}
@@ -18038,7 +18085,8 @@ function renderAccountRowHtml(
           ${!hasDetail && !isLoggedOut && !hasPageError && !switching && cookieInfo ? `<div class="cookie-expiry-line inline ${cookieInfo.tone}" title="${escapeHtml(cookieInfo.tooltip)}"><span class="cookie-expiry-dot"></span><span>${escapeHtml(cookieInfo.shortText)}</span></div>` : ""}
         </div>
         <div class="row-ops">
-          ${canReorder ? `
+          ${canReorder && isMobile ? `<span class="drag-grip" data-drag-grip="account" data-drag-id="${escapeHtml(acc.uuid)}" aria-hidden="true">${ICON_GRIP}</span>` : ""}
+          ${canReorder && !isMobile ? `
             <div class="reorder-stack">
               <button class="reorder-btn" data-move-uuid="${escapeHtml(acc.uuid)}" data-move-dir="up" title="${tHtml("上移")}" aria-label="${tHtml("上移")}" type="button" ${idx === 0 ? "disabled" : ""}>▲</button>
               <button class="reorder-btn" data-move-uuid="${escapeHtml(acc.uuid)}" data-move-dir="down" title="${tHtml("下移")}" aria-label="${tHtml("下移")}" type="button" ${idx === totalCount - 1 ? "disabled" : ""}>▼</button>
@@ -18119,14 +18167,20 @@ function renderPtrIndicatorHtml(): string {
     quotaSyncSummary !== null &&
     quotaSyncSummary.manual &&
     Date.now() < quotaSyncSummaryUntilMs;
-  return `
-    <div class="ptr-indicator ${refreshing ? "refreshing" : ""} ${showSummary ? "summary" : ""}" aria-live="polite">
-      ${refreshing
-        ? `<span class="ptr-spinner"></span><span>${tHtml("正在同步额度…")}</span>`
-        : showSummary && quotaSyncSummary
-          ? `<span>${escapeHtml(quotaSyncSummaryText(quotaSyncSummary))}</span>`
-          : `<span>${tHtml("继续下拉刷新")}</span>`}
-    </div>`;
+  // Stack v0.5.88: floating sage pill (was a plain full-width
+  // strip). Outer geometry/transform contract unchanged (-44px
+  // rest, finger-tracked), so it cannot stick; only inner pill.
+  const icon = refreshing
+    ? `<span class="ptr-spinner"></span>`
+    : showSummary
+      ? `<span class="ptr-icon">${ICON_CHECK_ALL}</span>`
+      : `<span class="ptr-icon ptr-icon-arrow">${ICON_CHEVRON_DOWN}</span>`;
+  const label = refreshing
+    ? tHtml("正在同步额度…")
+    : showSummary && quotaSyncSummary
+      ? escapeHtml(quotaSyncSummaryText(quotaSyncSummary))
+      : tHtml("继续下拉刷新");
+  return `<div class="ptr-indicator ${refreshing ? "refreshing" : ""} ${showSummary ? "summary" : ""}" aria-live="polite"><span class="ptr-pill">${icon}<span class="ptr-label">${label}</span></span></div>`;
 }
 
 function renderMobileMessagesTab(state: ManagerSnapshot): string {
@@ -18548,7 +18602,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                           })
                           .join("");
                         return `
-                          <div class="group-row qq-group-item ${active ? "active" : ""}" data-select-group-id="${escapeHtml(g.id)}">
+                          <div class="group-row qq-group-item ${active ? "active" : ""}" data-select-group-id="${escapeHtml(g.id)}" data-drag-unit="group" data-drag-id="${escapeHtml(g.id)}">
                             <div class="group-avatar-stack">
                               ${avatarStack || `<div class="avatar custom group-mini-avatar">${tHtml("群")}</div>`}
                             </div>
@@ -18560,7 +18614,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                               </div>
                             </div>
                             <div class="row-ops">
-                              ${reorderButtonsHtml("group", g.id, gIdx, filteredGroups.length, Boolean(query))}
+                              ${reorderButtonsHtml("group", g.id, gIdx, filteredGroups.length, Boolean(query), true)}
                               <button class="action-icon-btn" data-edit-group-id="${escapeHtml(g.id)}" title="${tHtml("编辑群成员与名称")}" type="button">${ICON_EDIT}</button>
                               <button class="action-icon-btn danger" data-delete-group-id="${escapeHtml(g.id)}" title="${tHtml("删除群聊")}" type="button">${ICON_TRASH}</button>
                             </div>
@@ -18603,13 +18657,13 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
         cat,
         count: filteredAccs.length,
         html: `
-        <div class="qq-section">
+        <div class="qq-section" data-drag-unit="provider" data-drag-id="${escapeHtml(p.id)}">
           <div class="qq-section-head" data-toggle-qq-group="${escapeHtml(groupKey)}">
             <span class="qq-chevron ${collapsed ? "collapsed" : ""}">▾</span>
             <span class="qq-section-logo">${renderProviderLogo(p, "qq-logo-img")}</span>
             <span class="qq-section-title">${escapeHtml(p.name)}</span>
             <span class="qq-section-count">${countText}</span>
-            ${reorderButtonsHtml("provider", p.id, pIdx, catProviders.length, Boolean(query))}
+            ${reorderButtonsHtml("provider", p.id, pIdx, catProviders.length, Boolean(query), true)}
             ${p.isCustom ? `<button class="qq-head-add-btn" data-delete-custom-provider="${escapeHtml(p.id)}" type="button" title="${tHtml("删除自定义站点")}">${ICON_TRASH}</button>` : ""}
             <button class="qq-head-add-btn" data-quick-add-provider="${escapeHtml(p.id)}" type="button" title="${tHtml("新增 {0} 账号", escapeHtml(t(p.shortName)))}" aria-label="${tHtml("新增账号")}">${ICON_PLUS}</button>
           </div>
@@ -18628,7 +18682,7 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
                               idx,
                               filteredAccs.length,
                               true,
-                              false,
+                              !query,
                               false,
                               false,
                               mobileContactQuery
@@ -18698,13 +18752,24 @@ function renderMobileContactsTab(state: ManagerSnapshot): string {
     if (secs.length === 0 && !extraHtml) return "";
     const collapsed = !forceExpand && mobileCollapsedGroups.has(`cat:${cat}`);
     const count = secs.reduce((n, x) => n + x.count, 0);
+    const catIcon =
+      cat === "mail"
+        ? ICON_MAIL
+        : cat === "social"
+          ? ICON_CONTACTS
+          : cat === "other"
+            ? ICON_COMMUNITY
+            : ICON_CHAT_BUBBLE;
     return `
-      <div class="qq-category-head" data-toggle-qq-group="cat:${cat}">
-        <span class="qq-chevron ${collapsed ? "collapsed" : ""}">▾</span>
-        <span class="qq-category-title">${escapeHtml(categoryLabel(cat))}</span>
-        <span class="qq-section-count">${count}</span>
-      </div>
-      ${collapsed ? "" : secs.map((x) => x.html).join("") + extraHtml}
+      <section class="qq-category-card">
+        <div class="qq-category-head" data-toggle-qq-group="cat:${cat}">
+          <span class="qq-category-icon">${catIcon}</span>
+          <span class="qq-category-title">${escapeHtml(categoryLabel(cat))}</span>
+          <span class="qq-section-count">${count}</span>
+          <span class="qq-category-chevron ${collapsed ? "collapsed" : ""}">${ICON_CHEVRON_DOWN}</span>
+        </div>
+        ${collapsed ? "" : `<div class="qq-category-body">${secs.map((x) => x.html).join("") + extraHtml}</div>`}
+      </section>
     `;
   };
   const contactsBodyHtml =
@@ -20939,9 +21004,18 @@ function reorderButtonsHtml(
   id: string,
   idx: number,
   total: number,
-  disabled: boolean
+  disabled: boolean,
+  mobile = false
 ): string {
   if (total <= 1) return "";
+  // Stack v0.5.88: on the phone the tiny up/down arrows are gone;
+  // a grip handle + long-press drag replaces them (desktop keeps
+  // the arrows, it has no touch drag for provider/group rows).
+  if (mobile) {
+    return disabled
+      ? ""
+      : `<span class="drag-grip" data-drag-grip="${kind}" data-drag-id="${escapeHtml(id)}" aria-hidden="true">${ICON_GRIP}</span>`;
+  }
   return `<span class="reorder-stack">
     <button class="reorder-btn" data-move-${kind}-id="${escapeHtml(id)}" data-move-dir="up" title="${tHtml("上移")}" aria-label="${tHtml("上移")}" type="button" ${disabled || idx === 0 ? "disabled" : ""}>▲</button>
     <button class="reorder-btn" data-move-${kind}-id="${escapeHtml(id)}" data-move-dir="down" title="${tHtml("下移")}" aria-label="${tHtml("下移")}" type="button" ${disabled || idx === total - 1 ? "disabled" : ""}>▼</button>
@@ -24888,6 +24962,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     let rafId: number | null = null;
     let pendingDx: number | null = null;
     let settleGeneration = 0;
+    // Stack v0.5.88: lightweight destination ghost (header +
+    // search pill + skeleton rows, a handful of static divs)
+    // fills the gap the moving page reveals, so the swipe no
+    // longer shows an empty page. It is NOT a live neighbour
+    // list (v0.5.85 doubled + dropped frames); built once when
+    // the direction is known, transform-only afterwards.
+    let ghostEl: HTMLElement | null = null;
+    let ghostDir = 0;
     const swipeGestureToken = {};
     const indicatorEl = document.querySelector<HTMLElement>(".mobile-nav-indicator");
 
@@ -24901,6 +24983,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         filePreview ||
         videoFullscreen ||
         mobileQuickMenuOpen ||
+        contactsDragActive ||
         chatSelectMode ||
         diagLogOpen
       ) {
@@ -24938,6 +25021,36 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     // One frame write: page transform + pill fraction from the
     // same offset. No layout reads here — width/zoom were
     // cached once at engage.
+    const removeGhost = () => {
+      ghostEl?.remove();
+      ghostEl = null;
+      ghostDir = 0;
+    };
+
+    const ensureGhost = (dir: number) => {
+      if (ghostEl && ghostDir === dir) return ghostEl;
+      removeGhost();
+      const target = TAB_ORDER[mobileTabIndex(mobileTab) + dir];
+      if (!target) return null;
+      const title =
+        target === "contacts"
+          ? t("联系人")
+          : target === "me"
+            ? t("我")
+            : "Stack";
+      const el = document.createElement("div");
+      el.className = "mobile-tab-ghost";
+      el.setAttribute("aria-hidden", "true");
+      el.innerHTML =
+        `<div class="mobile-tab-ghost-title">${escapeHtml(title)}</div>` +
+        (target === "me" ? "" : `<div class="mobile-tab-ghost-search"></div>`) +
+        `<div class="mobile-tab-ghost-rows">${"<div class=\"mobile-tab-ghost-row\"><span></span><i></i></div>".repeat(5)}</div>`;
+      tabSwipeBody.insertBefore(el, tabSwipePage);
+      ghostEl = el;
+      ghostDir = dir;
+      return el;
+    };
+
     const applySwipeFrame = (dxVisual: number) => {
       if (!tabSwipePage.isConnected) return;
       const dir = dxVisual < 0 ? 1 : -1;
@@ -24947,6 +25060,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         hasTarget(dir)
       );
       tabSwipePage.style.transform = `translateX(${offset}px)`;
+      if (hasTarget(dir) && cachedWidthLayout > 0) {
+        const ghost = ensureGhost(dir);
+        if (ghost) {
+          ghost.style.transform = `translateX(${offset + dir * cachedWidthLayout}px)`;
+        }
+      } else if (ghostEl) {
+        removeGhost();
+      }
       if (indicatorEl && cachedWidthLayout > 0) {
         const frac =
           mobileTabIndex(mobileTab) +
@@ -25010,12 +25131,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         indicatorEl.style.transition = `transform ${ms}ms ${SETTLE_EASE}`;
         indicatorEl.style.transform = `translateX(calc(${targetIndex} * (100% + 6px)))`;
       }
+      if (ghostEl) {
+        ghostEl.style.transition = `transform ${ms}ms ${SETTLE_EASE}`;
+        ghostEl.style.transform = `translateX(${
+          commitDir === 0 ? ghostDir * cachedWidthLayout : 0
+        }px)`;
+      }
       window.setTimeout(() => {
         if (generation !== settleGeneration) return;
         endActiveGesture(swipeGestureToken);
         if (commitDir === 0) {
           cleanupPageStyles();
           cleanupIndicatorStyles();
+          removeGhost();
           return;
         }
         if (!tabSwipePage.isConnected) return;
@@ -25029,22 +25157,24 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         // page is off-screen. pillFrom = target slot: the pill
         // already arrived with the page, FLIP must not restart.
         switchMobileTab(next, targetIndex);
+        // The ghost already sits where the destination belongs,
+        // so the real page replaces it in place with a short
+        // fade — no second slide over the ghost, no doubling.
+        removeGhost();
         if (reduced) return;
         const incoming =
           document.querySelector<HTMLElement>(".mobile-tab-page");
         if (!incoming || incoming === tabSwipePage) return;
-        incoming.style.willChange = "transform";
         incoming.style.transition = "none";
-        incoming.style.transform = `translateX(${commitDir * cachedWidthLayout}px)`;
+        incoming.style.opacity = "0.35";
         void incoming.offsetWidth;
-        incoming.style.transition = `transform ${ms}ms ${SETTLE_EASE}`;
-        incoming.style.transform = "translateX(0px)";
+        incoming.style.transition = `opacity ${Math.min(ms, 140)}ms ${SETTLE_EASE}`;
+        incoming.style.opacity = "1";
         window.setTimeout(() => {
           if (!incoming.isConnected) return;
           incoming.style.transition = "";
-          incoming.style.transform = "";
-          incoming.style.willChange = "";
-        }, ms + 40);
+          incoming.style.opacity = "";
+        }, Math.min(ms, 140) + 40);
       }, ms);
     };
 
@@ -25207,6 +25337,258 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       }
   });
 
+
+  // Stack v0.5.88: Contacts drag-drop reorder. Long-press a
+  // provider section / group row / account row (or its grip) to
+  // lift it, slide up/down, release to save through the SAME
+  // reorder commands the old arrows used (persisted in Rust, so
+  // the order survives restart). A move before the press fires
+  // cancels, so list scroll always wins; release outside the
+  // list or touchcancel reverts with no command sent, and the
+  // old order is never shuffled. Disabled while searching (the
+  // visible list is a filtered subset). Siblings shift with
+  // transform only; geometry is cached once at lift.
+  if (isMobilePlatform(state.platform) && !mobileContactQuery.trim()) {
+    document
+      .querySelectorAll<HTMLElement>(".qq-group-list [data-drag-unit]")
+      .forEach((unit) => {
+        let pressTimer: number | null = null;
+        let startX = 0;
+        let startY = 0;
+        let lifted = false;
+        let siblings: HTMLElement[] = [];
+        let centres: number[] = [];
+        let fromIndex = -1;
+        let targetIndex = -1;
+        let shiftLayout = 0;
+        let zoom = 1;
+        let scroller: HTMLElement | null = null;
+        let startScrollTop = 0;
+        let startCentre = 0;
+        const dragToken = {};
+
+        const clearTransforms = () => {
+          unit.classList.remove("drag-lifted");
+          unit.style.transform = "";
+          unit.style.zIndex = "";
+          siblings.forEach((el) => {
+            el.style.transform = "";
+            el.style.transition = "";
+          });
+        };
+
+        const lift = () => {
+          const kind = unit.dataset.dragUnit;
+          const parent = unit.parentElement;
+          if (!kind || !parent) return;
+          siblings = Array.from(
+            parent.querySelectorAll<HTMLElement>(
+              `:scope > [data-drag-unit="${kind}"]`
+            )
+          );
+          if (siblings.length <= 1) return;
+          fromIndex = siblings.indexOf(unit);
+          targetIndex = fromIndex;
+          zoom = uiZoomFactor();
+          scroller = unit.closest<HTMLElement>(".mobile-im-scroll");
+          startScrollTop = scroller?.scrollTop ?? 0;
+          const rects = siblings.map((el) => el.getBoundingClientRect());
+          centres = rects.map((r) => r.top + r.height / 2);
+          startCentre = centres[fromIndex];
+          const gapVisual =
+            rects.length > 1
+              ? Math.max(
+                  0,
+                  Math.abs(rects[1].top - rects[0].bottom)
+                )
+              : 0;
+          shiftLayout = visualToLayoutPx(
+            rects[fromIndex].height + gapVisual,
+            zoom
+          );
+          lifted = true;
+          contactsDragActive = true;
+          beginActiveGesture(dragToken);
+          holdSnapshotRenders(1200);
+          unit.classList.add("drag-lifted");
+          unit.style.zIndex = "30";
+          siblings.forEach((el) => {
+            if (el !== unit)
+              el.style.transition = "transform 160ms cubic-bezier(0.2,0,0,1)";
+          });
+          try {
+            navigator.vibrate?.(12);
+          } catch {
+            /* haptics are a nicety only */
+          }
+        };
+
+        const applyDrag = (clientY: number) => {
+          if (!lifted) return;
+          // Auto-scroll near the list edges; the scroll delta is
+          // folded into the drag distance so the row stays glued
+          // to the finger.
+          if (scroller) {
+            const sr = scroller.getBoundingClientRect();
+            if (clientY < sr.top + 72) scroller.scrollTop -= 10;
+            else if (clientY > sr.bottom - 72) scroller.scrollTop += 10;
+          }
+          const dyVisual =
+            clientY - startY + ((scroller?.scrollTop ?? 0) - startScrollTop);
+          unit.style.transform = `translateY(${visualToLayoutPx(dyVisual, zoom)}px) scale(1.02)`;
+          const others = centres.filter((_, i) => i !== fromIndex);
+          targetIndex = dragTargetIndex(
+            others.map(
+              (c) => c - ((scroller?.scrollTop ?? 0) - startScrollTop)
+            ),
+            startCentre + (clientY - startY)
+          );
+          siblings.forEach((el, i) => {
+            if (el === unit) return;
+            let shift = 0;
+            if (fromIndex < targetIndex && i > fromIndex && i <= targetIndex)
+              shift = -shiftLayout;
+            else if (
+              targetIndex < fromIndex &&
+              i >= targetIndex &&
+              i < fromIndex
+            )
+              shift = shiftLayout;
+            el.style.transform = shift ? `translateY(${shift}px)` : "";
+          });
+          holdSnapshotRenders(600);
+        };
+
+        const finish = async (commit: boolean, clientX: number, clientY: number) => {
+          if (pressTimer !== null) window.clearTimeout(pressTimer);
+          pressTimer = null;
+          if (!lifted) return;
+          lifted = false;
+          contactsDragActive = false;
+          endActiveGesture(dragToken);
+          // Swallow the synthetic click so releasing a drag never
+          // opens the account / toggles the section.
+          const swallow = (ev: Event) => {
+            ev.stopPropagation();
+            ev.preventDefault();
+          };
+          document.addEventListener("click", swallow, {
+            capture: true,
+            once: true,
+          });
+          window.setTimeout(
+            () => document.removeEventListener("click", swallow, true),
+            450
+          );
+          const kind = unit.dataset.dragUnit;
+          const id = unit.dataset.dragId;
+          const sr = scroller?.getBoundingClientRect();
+          const outside =
+            Math.abs(clientX - startX) > 110 ||
+            (sr !== undefined &&
+              (clientY < sr.top - 24 || clientY > sr.bottom + 24));
+          clearTransforms();
+          if (!commit || outside || !kind || !id || targetIndex === fromIndex)
+            return;
+          if (kind === "provider") {
+            const enabledIds = state.providers
+              .filter((x) => x.enabled)
+              .map((x) => x.id);
+            const cat = providerCategoryOf(state, id);
+            const sameCat = enabledIds.filter(
+              (pid) => providerCategoryOf(state, pid) === cat
+            );
+            await callCommand("reorder_providers", {
+              orderedIds: reorderProviderSlots(
+                enabledIds,
+                sameCat,
+                id,
+                targetIndex
+              ),
+            });
+          } else if (kind === "group") {
+            await callCommand("reorder_group_chats", {
+              orderedIds: moveIdInList(
+                state.groupChats.map((g) => g.id),
+                id,
+                targetIndex
+              ),
+            });
+          } else if (kind === "account") {
+            const pid = unit.dataset.providerId;
+            if (!pid) return;
+            await callCommand("reorder_accounts", {
+              providerId: pid,
+              orderedUuids: moveIdInList(
+                state.accounts
+                  .filter((a) => a.providerId === pid)
+                  .map((a) => a.uuid),
+                id,
+                targetIndex
+              ),
+            });
+          }
+        };
+
+        unit.addEventListener(
+          "touchstart",
+          (e) => {
+            if (modal.kind !== "none" || e.changedTouches.length !== 1) return;
+            const t = e.target instanceof Element ? e.target : null;
+            if (t?.closest("button, input, textarea, select, a")) return;
+            // Nested units (account inside provider section): the
+            // innermost unit owns the press.
+            if (t?.closest("[data-drag-unit]") !== unit) return;
+            const touch = e.changedTouches[0];
+            startX = touch.clientX;
+            startY = touch.clientY;
+            pressTimer = window.setTimeout(lift, 380);
+          },
+          { passive: true }
+        );
+        unit.addEventListener(
+          "touchmove",
+          (e) => {
+            const touch = e.changedTouches[0];
+            if (!touch) return;
+            if (!lifted) {
+              if (
+                Math.abs(touch.clientX - startX) > 10 ||
+                Math.abs(touch.clientY - startY) > 10
+              ) {
+                if (pressTimer !== null) window.clearTimeout(pressTimer);
+                pressTimer = null;
+              }
+              return;
+            }
+            e.preventDefault();
+            e.stopPropagation();
+            applyDrag(touch.clientY);
+          },
+          { passive: false }
+        );
+        unit.addEventListener(
+          "touchend",
+          (e) => {
+            const touch = e.changedTouches[0];
+            void finish(true, touch?.clientX ?? startX, touch?.clientY ?? startY);
+          },
+          { passive: true }
+        );
+        unit.addEventListener(
+          "touchcancel",
+          (e) => {
+            const touch = e.changedTouches[0];
+            void finish(false, touch?.clientX ?? startX, touch?.clientY ?? startY);
+          },
+          { passive: true }
+        );
+        unit.addEventListener("contextmenu", (e) => {
+          if (lifted) e.preventDefault();
+        });
+      });
+  }
+
   delegateClick("[data-toggle-qq-group]", (head) => {
     const groupKey = head.dataset.toggleQqGroup;
     if (!groupKey) return;
@@ -25308,7 +25690,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         ptrLastReady = ready;
         ptrIndicatorEl.classList.toggle("ready", ready);
         ptrIndicatorEl
-          .querySelector("span:last-child")
+          .querySelector(".ptr-label")
           ?.replaceChildren(t(ready ? "松开立即刷新" : "继续下拉刷新"));
       }
     };
@@ -25330,7 +25712,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       ptrIndicatorEl.style.transform = "";
       window.setTimeout(() => ptrIndicatorEl.classList.remove("ptr-snap"), 200);
       ptrIndicatorEl.classList.remove("ready");
-      ptrIndicatorEl.querySelector("span:last-child")?.replaceChildren(t("继续下拉刷新"));
+      ptrIndicatorEl.querySelector(".ptr-label")?.replaceChildren(t("继续下拉刷新"));
     };
     const ptrApplyFrame = () => {
       ptrRafId = 0;
@@ -25362,7 +25744,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           ptrIndicatorEl.classList.remove("ptr-snap");
           ptrIndicatorEl.classList.remove("summary");
           ptrIndicatorEl
-            .querySelector("span:last-child")
+            .querySelector(".ptr-label")
             ?.replaceChildren(t("继续下拉刷新"));
         }
       },
