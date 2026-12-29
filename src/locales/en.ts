@@ -1695,4 +1695,8 @@ export const english = {
   "自动允许社交媒体发帖": "Auto-approve social media posts",
   "自动允许发送邮件": "Auto-approve sending email",
   "自动允许结账/付款": "Auto-approve checkout / payment",
+  "浏览器已完成 · {0}": "Browser completed · {0}",
+  "浏览器已完成": "Browser completed",
+  "浏览器失败 · {0}": "Browser failed · {0}",
+  "浏览器失败": "Browser failed",
 } as const;

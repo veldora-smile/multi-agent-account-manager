@@ -69,6 +69,10 @@ pub struct ProtocolReply {
   /// turns and for providers without multi-bubble support. Capped at
   /// 9 extras (10 bubbles total) by the poller.
   pub extra_bubbles: Vec<ProtocolReplyBubble>,
+  /// Stack v0.5.92: terminal browser result proven in this turn,
+  /// "completed:{site}" / "failed:{site}". The session manager
+  /// stamps it on the final bubble (persistent activity_result).
+  pub activity_result: Option<String>,
 }
 
 /// Stack v0.5.22 (F2): one follow-up bubble of a multi-bubble reply —

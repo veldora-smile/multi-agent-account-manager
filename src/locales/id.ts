@@ -1695,4 +1695,8 @@ export const indonesian: Readonly<Record<string, string>> = {
   "自动允许社交媒体发帖": "Auto-approve post sosial media",
   "自动允许发送邮件": "Auto-approve kirim email",
   "自动允许结账/付款": "Auto-approve belanja/checkout",
+  "浏览器已完成 · {0}": "Browser selesai · {0}",
+  "浏览器已完成": "Browser selesai",
+  "浏览器失败 · {0}": "Browser gagal · {0}",
+  "浏览器失败": "Browser gagal",
 };

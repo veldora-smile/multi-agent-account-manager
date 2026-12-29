@@ -5208,6 +5208,15 @@ pub struct LateSweepContext {
   pub generation: u64,
   pub anchor_text: String,
   pub expires_ms: u64,
+  /// Stack v0.5.92 (audit d): this turn's extra-bubble media
+  /// identity keys/names. The monitor-trigger sweep skipped only
+  /// the anchor's media, so media delivered on an extra bubble was
+  /// re-downloaded and attached to the anchor — media twice (the
+  /// v0.5.66 bug, reintroduced on the monitor path). Same-turn
+  /// scope only, like the regular sweep.
+  pub extra_media_keys: std::collections::HashSet<String>,
+  pub extra_media_names: std::collections::HashSet<String>,
+  pub extra_has_media: bool,
 }
 
 pub struct PendingSyncPull {
@@ -8294,16 +8303,61 @@ impl SessionManager {
       if !cookie_header.trim().is_empty()
         && mgr.sweep_generation(&ctx.group_id, &key_task).await == ctx.generation
       {
-        let skip_media = {
+        // Stack v0.5.92 (audit d): skip media on the anchor AND its
+        // contiguous same-sender extra bubbles AND the turn's
+        // extra-bubble keys from the context — anchor-only skip
+        // re-attached extra-bubble media to the anchor (dobel).
+        // Names/has-media feed the caption-text drop, same as the
+        // regular sweep.
+        let (skip_media, anchor_media_names, anchor_has_media) = {
           let locked = mgr.inner.lock().await;
-          locked
+          let found = locked
             .store
             .group_chats
             .iter()
             .find(|g| g.id == ctx.group_id)
-            .and_then(|g| g.messages.iter().find(|m| m.id == ctx.msg_id))
-            .map(|m| Self::media_identity_key_set(&m.media))
-            .unwrap_or_default()
+            .and_then(|g| {
+              let pos = g.messages.iter().position(|m| m.id == ctx.msg_id)?;
+              let anchor = &g.messages[pos];
+              let mut skip = Self::media_identity_key_set(&anchor.media);
+              let mut names: std::collections::HashSet<String> = anchor
+                .media
+                .iter()
+                .filter_map(|item| Self::media_item_filename(item))
+                .map(|n| n.trim().to_ascii_lowercase())
+                .filter(|n| !n.is_empty())
+                .collect();
+              let mut has = !anchor.media.is_empty();
+              for m in g.messages.iter().skip(pos + 1) {
+                if m.sender != anchor.sender || m.role != "assistant" {
+                  break;
+                }
+                skip.extend(Self::media_identity_key_set(&m.media));
+                names.extend(
+                  m.media
+                    .iter()
+                    .filter_map(|item| Self::media_item_filename(item))
+                    .map(|n| n.trim().to_ascii_lowercase())
+                    .filter(|n| !n.is_empty()),
+                );
+                has = has || !m.media.is_empty();
+              }
+              Some((skip, names, has))
+            })
+            .unwrap_or_default();
+          (
+            found
+              .0
+              .union(&ctx.extra_media_keys)
+              .cloned()
+              .collect::<std::collections::HashSet<String>>(),
+            found
+              .1
+              .union(&ctx.extra_media_names)
+              .cloned()
+              .collect::<std::collections::HashSet<String>>(),
+            found.2 || ctx.extra_has_media,
+          )
         };
         let sweep = crate::protocol_muse::sweep_late_side_chat_media(
           proxy_url.as_ref(),
@@ -8322,6 +8376,16 @@ impl SessionManager {
           sweep.tool_active
         ));
         if mgr.sweep_generation(&ctx.group_id, &key_task).await == ctx.generation {
+          let sweep_had_media = !sweep.media.is_empty();
+          let sweep_media_names: std::collections::HashSet<String> = sweep
+            .media
+            .iter()
+            .filter_map(|item| item.name.as_deref())
+            .map(|n| {
+              n.rsplit('/').next().unwrap_or(n).trim().to_ascii_lowercase()
+            })
+            .filter(|n| !n.is_empty())
+            .collect();
           if !sweep.media.is_empty() {
             mgr
               .attach_late_sweep_media(&app_task, &ctx.group_id, &ctx.msg_id, &ctx.anchor_text, sweep.media)
@@ -8360,6 +8424,13 @@ impl SessionManager {
                 && !existing.contains(
                   crate::protocol_muse::strip_muse_sandbox_markdown_placeholders(t).trim(),
                 )
+                && !Self::should_drop_sweep_text(
+                  crate::protocol_muse::strip_muse_sandbox_markdown_placeholders(t).trim(),
+                  sweep_had_media,
+                  anchor_has_media,
+                  &sweep_media_names,
+                  &anchor_media_names,
+                )
             })
             .take(9)
             .map(|text| crate::protocol_client::ProtocolReplyBubble {
@@ -8381,6 +8452,14 @@ impl SessionManager {
               )
               .await;
           }
+          mgr
+            .stamp_activity_result(
+              &app_task,
+              &ctx.group_id,
+              &ctx.msg_id,
+              sweep.activity_result.as_deref(),
+            )
+            .await;
         }
       }
       let mut locked = mgr.inner.lock().await;
@@ -12385,6 +12464,7 @@ impl SessionManager {
             reply_to_sender_name: String::new(),
             reply_to_snippet: String::new(),
             activity_label: None,
+            activity_result: None,
 });
           dirty = true;
         }
@@ -15081,6 +15161,7 @@ impl SessionManager {
         reply_to_sender_name: String::new(),
         reply_to_snippet: String::new(),
         activity_label: None,
+        activity_result: None,
 };
       let assistant_id = Uuid::new_v4().hyphenated().to_string();
       let assistant_msg = GroupChatMessage {
@@ -15106,6 +15187,7 @@ impl SessionManager {
         reply_to_sender_name: String::new(),
         reply_to_snippet: String::new(),
         activity_label: None,
+        activity_result: None,
 };
 
       let pos = locked
@@ -16688,6 +16770,7 @@ impl SessionManager {
           let final_text = merge_protocol_reply_text(&base_text, &reply.text);
           let media = reply.media.clone();
           let extra_bubbles = reply.extra_bubbles.clone();
+          let activity_result = reply.activity_result.clone();
           mgr
             .update_group_message_state(
               &app_handle,
@@ -16718,6 +16801,14 @@ impl SessionManager {
               )
               .await;
           }
+          mgr
+            .stamp_activity_result(
+              &app_handle,
+              &gid,
+              &mid,
+              activity_result.as_deref(),
+            )
+            .await;
         }
         crate::protocol_client::ProtocolOutcome::NeedsAuth(msg) => {
           mgr
@@ -27296,6 +27387,7 @@ impl SessionManager {
           reply_to_sender_name: String::new(),
           reply_to_snippet: String::new(),
           activity_label: None,
+          activity_result: None,
         });
         // Stack v0.5.26 (E8): trim without dropping in-flight
         // placeholders, undecided approvals, or reply targets.
@@ -28659,6 +28751,7 @@ impl SessionManager {
             .map(|(_, _, s)| s.clone())
             .unwrap_or_default(),
           activity_label: None,
+          activity_result: None,
         });
 
         // Stack v0.5.12 (P1-7 §8.2.9): plan-mode jobs = the planner +
@@ -28795,6 +28888,7 @@ impl SessionManager {
             reply_to_sender_name: String::new(),
             reply_to_snippet: String::new(),
             activity_label: None,
+            activity_result: None,
 });
           jobs.push((offset, member_key, reply_msg_id, stage_label, auto_ch));
         }
@@ -29485,6 +29579,7 @@ impl SessionManager {
           reply_to_sender_name: String::new(),
           reply_to_snippet: String::new(),
           activity_label: None,
+          activity_result: None,
 });
         let subtask_prompt = if original.is_empty() {
           GroupPromptStrings::fill(prompts.subtask_prompt_fmt, &subtask)
@@ -31908,6 +32003,67 @@ impl SessionManager {
     self.emit_snapshot(app, &snap);
   }
 
+  /// Stack v0.5.92: stamp the persistent terminal browser result
+  /// on the FINAL bubble of this turn — the last contiguous
+  /// same-sender assistant bubble after the anchor, else the anchor
+  /// itself. Earlier bubbles of the run are cleared so the label
+  /// never doubles when a sweep appends the real final later.
+  /// Persists + emits; no-op when unchanged or result is None.
+  async fn stamp_activity_result(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    anchor_msg_id: &str,
+    result: Option<&str>,
+  ) {
+    let Some(result) = result.filter(|r| !r.trim().is_empty()) else {
+      return;
+    };
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let Some(g) = locked
+        .store
+        .group_chats
+        .iter_mut()
+        .find(|g| g.id == group_id)
+      else {
+        return;
+      };
+      let Some(pos) = g.messages.iter().position(|m| m.id == anchor_msg_id) else {
+        return;
+      };
+      let sender = g.messages[pos].sender.clone();
+      let mut last = pos;
+      for i in pos + 1..g.messages.len() {
+        let m = &g.messages[i];
+        if m.role != "assistant" || m.sender != sender {
+          break;
+        }
+        last = i;
+      }
+      let mut changed = false;
+      for i in pos..=last {
+        let want = if i == last {
+          Some(result.to_string())
+        } else {
+          None
+        };
+        if g.messages[i].activity_result != want {
+          g.messages[i].activity_result = want;
+          changed = true;
+        }
+      }
+      if !changed {
+        return;
+      }
+      if save_store_atomic(&locked.store_path, &locked.store).is_ok() {
+        self.mark_store_dirty();
+      }
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+  }
+
   async fn update_group_message_state(
     &self,
     app: &AppHandle,
@@ -33869,6 +34025,7 @@ impl SessionManager {
           reply_to_sender_name: String::new(),
           reply_to_snippet: String::new(),
           activity_label: None,
+          activity_result: None,
         });
         insert_pos += 1;
         created.push((new_id, bubble.text.clone(), bubble.media.clone()));
@@ -37285,6 +37442,10 @@ impl SessionManager {
             )
             .await;
         }
+        // Stack v0.5.92: persistent browser result on the final bubble.
+        self
+          .stamp_activity_result(app, group_id, msg_id, reply.activity_result.as_deref())
+          .await;
         // Stack v0.5.20 (F1): delayed late-media sweep — generated
         // media arrives ~20 s after the text, so the sweep runs +25 s
         // after the turn, NOT immediately in the Ok arm. Anything it
@@ -37370,6 +37531,9 @@ impl SessionManager {
                 generation: sweep_gen,
                 anchor_text: text_sweep.clone(),
                 expires_ms: now_ms() + 15 * 60 * 1000,
+                extra_media_keys: turn_extra_media_keys.clone(),
+                extra_media_names: turn_extra_media_names.clone(),
+                extra_has_media: turn_extra_has_media,
               },
             );
           }
@@ -37603,6 +37767,17 @@ impl SessionManager {
                     .await;
                 }
               }
+              // Stack v0.5.92: terminal browser result proven in
+              // this round stamps the final bubble (idempotent;
+              // moves if a later run appends the real final).
+              mgr
+                .stamp_activity_result(
+                  &app_sweep,
+                  &gid,
+                  &mid,
+                  sweep.activity_result.as_deref(),
+                )
+                .await;
               // Stack v0.5.91: extend while the tool task is active
               // or this run pulled new material, up to 10 min total.
               let keep_going = sweep.tool_active || appended_bubbles > 0 || sweep_had_media;
@@ -40870,6 +41045,7 @@ impl SessionManager {
         reply_to_sender_name: String::new(),
         reply_to_snippet: String::new(),
         activity_label: None,
+        activity_result: None,
       });
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         eprintln!("[summary] failed to save summary message: {err}");
@@ -42028,6 +42204,7 @@ impl SessionManager {
           reply_to_sender_name: String::new(),
           reply_to_snippet: String::new(),
           activity_label: None,
+          activity_result: None,
         });
         spawned.push((target_key, reply_msg_id));
       }
@@ -42537,6 +42714,7 @@ impl SessionManager {
         reply_to_sender_name: String::new(),
         reply_to_snippet: String::new(),
         activity_label: None,
+        activity_result: None,
 });
       spawned.push((
         target_key,
@@ -43340,6 +43518,7 @@ impl SessionManager {
         reply_to_sender_name: String::new(),
         reply_to_snippet: String::new(),
         activity_label: None,
+        activity_result: None,
       });
       let trimmed_msgs = Self::trim_group_messages_to_cap(
         group_id,
@@ -44041,6 +44220,7 @@ impl SessionManager {
         reply_to_sender_name: String::new(),
         reply_to_snippet: String::new(),
         activity_label: None,
+        activity_result: None,
       });
       if save_store_atomic(&locked.store_path, &locked.store).is_err() {
         return false;
@@ -44457,6 +44637,7 @@ mod tests {
       reply_to_sender_name: String::new(),
       reply_to_snippet: String::new(),
       activity_label: None,
+      activity_result: None,
     });
     store.group_chats.push(group);
     store.cue_direct_chats.push(CueDirectChatRecord {
@@ -44906,6 +45087,7 @@ mod tests {
           reply_to_sender_name: String::new(),
           reply_to_snippet: String::new(),
           activity_label: None,
+          activity_result: None,
 },
         GroupChatMessage {
           id: "msg-u-1".to_string(),
@@ -44928,6 +45110,7 @@ mod tests {
           reply_to_sender_name: String::new(),
           reply_to_snippet: String::new(),
           activity_label: None,
+          activity_result: None,
 },
         GroupChatMessage {
           id: "msg-a-1".to_string(),
@@ -44950,6 +45133,7 @@ mod tests {
           reply_to_sender_name: String::new(),
           reply_to_snippet: String::new(),
           activity_label: None,
+          activity_result: None,
 },
         GroupChatMessage {
           id: "msg-a-2".to_string(),
@@ -44972,6 +45156,7 @@ mod tests {
           reply_to_sender_name: String::new(),
           reply_to_snippet: String::new(),
           activity_label: None,
+          activity_result: None,
 },
       ],
     };
@@ -45412,6 +45597,7 @@ mod tests {
       reply_to_sender_name: String::new(),
       reply_to_snippet: String::new(),
       activity_label: None,
+      activity_result: None,
     };
     let initial = AccountsStoreFile {
       version: crate::storage::STORE_VERSION,
@@ -46608,6 +46794,7 @@ mod tests {
         reply_to_sender_name: String::new(),
         reply_to_snippet: String::new(),
         activity_label: None,
+        activity_result: None,
       }
     }
     let messages = vec![
@@ -46653,6 +46840,7 @@ mod tests {
         reply_to_sender_name: String::new(),
         reply_to_snippet: String::new(),
         activity_label: None,
+        activity_result: None,
       }
     }
     // 121 messages: drop exactly the 1 oldest, keep 120.

@@ -1329,6 +1329,7 @@ async fn poll_hark_reply(
             sent_id: None,
             prompt_seq: None,
             extra_bubbles: Vec::new(),
+            activity_result: None,
           });
         }
       }

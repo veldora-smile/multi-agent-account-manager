@@ -544,6 +544,7 @@ mod tests {
       reply_to_sender_name: String::new(),
       reply_to_snippet: String::new(),
       activity_label: None,
+      activity_result: None,
     }
   }
 

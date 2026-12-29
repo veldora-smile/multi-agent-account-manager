@@ -1451,6 +1451,12 @@ pub struct GroupChatMessage {
   /// terminal status; never part of the reply content.
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub activity_label: Option<String>,
+  /// Stack v0.5.92: persistent terminal browser result for this
+  /// bubble, "completed:{site}" / "failed:{site}" (site may be
+  /// empty). Only set when a browser presentation in the turn
+  /// proved terminal; rendered as a small line on the final bubble.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub activity_result: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3167,6 +3173,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             reply_to_sender_name,
             reply_to_snippet,
             activity_label: None,
+            activity_result: None,
           });
         }
       }

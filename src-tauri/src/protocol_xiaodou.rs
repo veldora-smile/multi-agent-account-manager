@@ -1155,6 +1155,7 @@ pub async fn send_and_stream_reply(
     sent_id: None,
     prompt_seq: None,
     extra_bubbles: Vec::new(),
+    activity_result: None,
   })
 }
 

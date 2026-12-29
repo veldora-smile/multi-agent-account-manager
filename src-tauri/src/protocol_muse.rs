@@ -3034,6 +3034,7 @@ async fn process_muse_event_line(
           sent_id: None,
           prompt_seq: None,
           extra_bubbles: Vec::new(),
+          activity_result: None,
         }));
       }
       // Stack v0.5.10 (R-2): a non-idle status AFTER message_done must not
@@ -3362,6 +3363,7 @@ async fn stream_muse_reply(
           sent_id: None,
           prompt_seq: None,
           extra_bubbles: Vec::new(),
+          activity_result: None,
         });
       }
       state.settle_deadline = None;
@@ -3420,6 +3422,7 @@ async fn stream_muse_reply(
               sent_id: None,
               prompt_seq: None,
               extra_bubbles: Vec::new(),
+              activity_result: None,
             });
           }
           state.settle_deadline = None;
@@ -3483,6 +3486,7 @@ async fn stream_muse_reply(
       sent_id: None,
       prompt_seq: None,
       extra_bubbles: Vec::new(),
+      activity_result: None,
     })
   } else {
     ProtocolOutcome::FallbackWebView(crate::ui_strings::tr("Muse Noise hasn't received a complete reply yet. Falling back to WebView."))
@@ -5290,6 +5294,15 @@ pub struct MuseHistoryBaseline {
   /// (0 = no real seqs). muse-cli's is_reply rule is `seq > baseline`;
   /// without it an old assistant event could be mistaken for the reply.
   max_seq: i64,
+  /// Stack v0.5.92 (audit a): tool/browser activity carried across
+  /// an approval-resume baseline. The normal resume baseline is the
+  /// full pre-decide history, so an active browser presentation sat
+  /// at/below max_seq and the resumed poller never saw it — the
+  /// turn hold died and the next interim ack closed the turn. Only
+  /// the resume path sets this (fresh-turn baselines must not hold
+  /// on a previous turn's browser); the Blocked baseline itself is
+  /// untouched.
+  tool_activity: Option<MuseToolActivity>,
 }
 
 impl MuseHistoryBaseline {
@@ -5307,6 +5320,7 @@ impl MuseHistoryBaseline {
         .map(|m| m.seq)
         .max()
         .unwrap_or(0),
+      tool_activity: None,
     }
   }
 
@@ -5323,6 +5337,7 @@ impl MuseHistoryBaseline {
       ids: HashSet::new(),
       texts: texts.into_iter().collect(),
       max_seq: 0,
+      tool_activity: None,
     }
   }
 
@@ -5335,6 +5350,7 @@ impl MuseHistoryBaseline {
       ids: HashSet::new(),
       texts: HashSet::new(),
       max_seq,
+      tool_activity: None,
     }
   }
 
@@ -5350,7 +5366,14 @@ impl MuseHistoryBaseline {
       ids: HashSet::new(),
       texts: texts.into_iter().collect(),
       max_seq,
+      tool_activity: None,
     }
+  }
+
+  /// Stack v0.5.92: attach carried resume activity (see field doc).
+  pub fn with_tool_activity(mut self, act: Option<MuseToolActivity>) -> Self {
+    self.tool_activity = act;
+    self
   }
 }
 
@@ -5441,6 +5464,24 @@ fn muse_resume_baseline_msgs(
   } else {
     msgs[..=anchor].to_vec()
   }
+}
+
+/// Stack v0.5.92 (audit a): the latest tool/browser activity of
+/// THIS turn inside a resume baseline snapshot — after the origin
+/// prompt anchor when it can be located, else the latest overall
+/// (manual approval resume carries no origin prompt; the approval
+/// being resumed belongs to the current task). Carried into the
+/// resumed poller so the hold + activity label + terminal result
+/// survive the baseline. Pure.
+fn muse_carried_resume_activity(
+  msgs: &[MuseHistoryMessage],
+  prompt_text: &str,
+) -> Option<MuseToolActivity> {
+  let floor = muse_prompt_anchor_idx(msgs, prompt_text, true)
+    .filter(|&i| msgs[i].seq_real)
+    .map(|i| msgs[i].seq)
+    .unwrap_or(0);
+  muse_latest_tool_activity(msgs, &MuseHistoryBaseline::from_max_seq(floor))
 }
 
 /// Stack v0.5.12 (P0-1): collapse all whitespace runs (the prompt is a
@@ -6736,6 +6777,12 @@ pub struct MuseToolActivity {
   pub seq: i64,
   pub terminal: bool,
   pub failed: bool,
+  /// Stack v0.5.92: proven browser presentation (browser_task_id
+  /// or kind contains "browser") — only these earn the persistent
+  /// "Browser selesai/gagal" result label.
+  pub is_browser: bool,
+  /// Stack v0.5.92: cleaned current_site, for the result label.
+  pub site: String,
   /// Human label from the server (activity_title / title /
   /// current_site / display text), truncated; empty when none.
   pub label: String,
@@ -6815,10 +6862,20 @@ pub fn muse_latest_tool_activity(
       .chars()
       .take(80)
       .collect();
+    let site: String = get_str("current_site")
+      .chars()
+      .filter(|c| !matches!(c, '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'))
+      .collect::<String>()
+      .trim()
+      .chars()
+      .take(80)
+      .collect();
     let cand = MuseToolActivity {
       seq: if m.seq_real { m.seq } else { 0 },
       terminal: term.is_some(),
       failed: term == Some(true),
+      is_browser: has_browser_task || kind.contains("browser"),
+      site,
       label,
       status,
     };
@@ -6829,10 +6886,14 @@ pub fn muse_latest_tool_activity(
   best
 }
 
-/// Stack v0.5.91: hold the turn open while a tool/browser task is
-/// still active AND no assistant text has landed after it. A final
-/// text after the tool event closes the turn even if the tool status
-/// never flipped terminal (stale status must not hang the turn).
+/// Stack v0.5.91/92: hold the turn open while a tool/browser task
+/// is still active. v0.5.92 audit (b): ANY assistant text after the
+/// tool event used to release the hold, so an interim ack written
+/// mid-browser ("masih jalan ya") closed the turn exactly like the
+/// 19:20 case. Text alone never releases now; the poller layers a
+/// quiet-window release on top (text after the tool + no new
+/// presentation/text for MUSE_TOOL_QUIET_RELEASE_SECS) so a stale
+/// non-terminal status cannot hang a finished turn to the cap.
 /// Pure, harness-tested.
 pub fn muse_should_hold_for_tool(
   msgs: &[MuseHistoryMessage],
@@ -6840,23 +6901,62 @@ pub fn muse_should_hold_for_tool(
 ) -> Option<MuseToolActivity> {
   let act = muse_latest_tool_activity(msgs, baseline)?;
   if act.terminal {
-    return None;
+    None
+  } else {
+    Some(act)
   }
-  let text_after = msgs.iter().any(|m| {
+}
+
+/// Stack v0.5.92: quiet window after the last tool/text change
+/// before a text-after-tool may close the turn despite a stale
+/// active presentation. Approvals/presentations in the 19:20 log
+/// landed every ~30-60 s, so 75 s of total silence after a text is
+/// the honest "probably final" line; the extended late sweep +
+/// monitor sweep remain the net if it was interim after all.
+pub const MUSE_TOOL_QUIET_RELEASE_SECS: u64 = 75;
+
+/// Stack v0.5.92: is there assistant text after this tool event in
+/// the window? (Carried resume activity sits at/below the baseline
+/// max seq, so any new text in the fetch window counts.) Pure.
+pub fn muse_text_after_tool(
+  msgs: &[MuseHistoryMessage],
+  baseline: &MuseHistoryBaseline,
+  act_seq: i64,
+) -> bool {
+  msgs.iter().any(|m| {
     !m.is_user
       && m.event_name != "delta.presentation"
       && muse_is_assistant_role(&m.role)
       && !m.text.trim().is_empty()
       && m.seq_real
-      && act.seq > 0
-      && m.seq > act.seq
+      && m.seq > act_seq
       && !(baseline.max_seq > 0 && m.seq <= baseline.max_seq)
-  });
-  if text_after {
-    None
-  } else {
-    Some(act)
+  })
+}
+
+/// Stack v0.5.92: the hold decision with the quiet release. Pure.
+pub fn muse_tool_hold_active(
+  act: Option<&MuseToolActivity>,
+  text_after: bool,
+  quiet_secs: u64,
+) -> bool {
+  match act {
+    Some(a) if !a.terminal => !(text_after && quiet_secs >= MUSE_TOOL_QUIET_RELEASE_SECS),
+    _ => false,
   }
+}
+
+/// Stack v0.5.92: persistent result encoding for a terminal
+/// BROWSER presentation only; None for tool/other or non-terminal.
+pub fn muse_activity_result(act: &MuseToolActivity) -> Option<String> {
+  if !act.terminal || !act.is_browser {
+    return None;
+  }
+  Some(format!(
+    "{}:{}",
+    if act.failed { "failed" } else { "completed" },
+    act.site
+  ))
 }
 
 /// Stack v0.5.30 (D7): is this history-fetch failure a TRANSPORT
@@ -6989,6 +7089,20 @@ async fn poll_muse_side_chat_reply(
   let mut tool_probe_logged: HashSet<String> = HashSet::new();
   let mut last_activity_sent = String::new();
   let hold_cap = poll_started_at + Duration::from_secs(900);
+  // Stack v0.5.92: tool/browser state tracked separately from the
+  // hold decision — the active label shows while the presentation
+  // is active even when interim text lands or the quiet release
+  // lets the turn close; a terminal browser presentation becomes
+  // the persistent activity_result on the final bubble. Seeded
+  // from the approval-resume carry (audit a).
+  let mut tool_act: Option<MuseToolActivity> = baseline.tool_activity.clone();
+  let mut tool_result: Option<String> =
+    tool_act.as_ref().and_then(muse_activity_result);
+  let mut tool_last_change = tokio::time::Instant::now();
+  let mut tool_last_text_sig: (i64, usize) = (0, 0);
+  // Hold state for THIS poll iteration (stream path reads it too).
+  let mut tool_hold_now = false;
+  let mut stream_hold_logged = false;
   loop {
     if tokio::time::Instant::now() >= deadline {
       break;
@@ -7192,21 +7306,69 @@ async fn poll_muse_side_chat_reply(
           ));
         }
       }
-      if let Some(act) = muse_should_hold_for_tool(&msgs, baseline) {
+      // Stack v0.5.92: fold the newest presentation into tool_act
+      // (a carried resume activity stays until a newer presentation
+      // replaces it); any presentation/text change resets the
+      // quiet clock. Label + hold are separate decisions below.
+      if let Some(act) = muse_latest_tool_activity(&msgs, baseline) {
+        let changed = tool_act.as_ref().map_or(true, |prev| {
+          prev.seq != act.seq
+            || prev.status != act.status
+            || prev.label != act.label
+            || prev.terminal != act.terminal
+        });
+        if changed {
+          tool_last_change = tokio::time::Instant::now();
+        }
+        if let Some(res) = muse_activity_result(&act) {
+          tool_result = Some(res);
+        }
+        tool_act = Some(act);
+      }
+      let newest_text_sig = msgs
+        .iter()
+        .filter(|m| {
+          !m.is_user
+            && m.event_name != "delta.presentation"
+            && muse_is_assistant_role(&m.role)
+            && !m.text.trim().is_empty()
+            && m.seq_real
+            && !(baseline.max_seq > 0 && m.seq <= baseline.max_seq)
+        })
+        .map(|m| (m.seq, m.text.len()))
+        .max()
+        .unwrap_or((0, 0));
+      if newest_text_sig != tool_last_text_sig && newest_text_sig.0 > 0 {
+        tool_last_text_sig = newest_text_sig;
+        tool_last_change = tokio::time::Instant::now();
+      }
+      let text_after = tool_act
+        .as_ref()
+        .map(|a| muse_text_after_tool(&msgs, baseline, a.seq))
+        .unwrap_or(false);
+      tool_hold_now = muse_tool_hold_active(
+        tool_act.as_ref(),
+        text_after,
+        tool_last_change.elapsed().as_secs(),
+      );
+      if tool_hold_now {
         let extended = (tokio::time::Instant::now() + Duration::from_secs(240)).min(hold_cap);
         if extended > deadline {
           deadline = extended;
         }
-        if act.label != last_activity_sent {
-          last_activity_sent = act.label.clone();
-          if let Some(ref tx) = progress_tx {
-            let _ = tx.send(format!("{MUSE_PROGRESS_ACTIVITY_PREFIX}{}", act.label));
-          }
-        }
-      } else if !last_activity_sent.is_empty() {
-        last_activity_sent.clear();
+      }
+      // Active label: shown while the presentation is active,
+      // independent of the hold (interim text / quiet release do
+      // not clear it; only a terminal presentation does).
+      let active_label = tool_act
+        .as_ref()
+        .filter(|a| !a.terminal)
+        .map(|a| a.label.clone())
+        .unwrap_or_default();
+      if active_label != last_activity_sent {
+        last_activity_sent = active_label.clone();
         if let Some(ref tx) = progress_tx {
-          let _ = tx.send(MUSE_PROGRESS_ACTIVITY_PREFIX.to_string());
+          let _ = tx.send(format!("{MUSE_PROGRESS_ACTIVITY_PREFIX}{active_label}"));
         }
       }
     }
@@ -7287,7 +7449,36 @@ async fn poll_muse_side_chat_reply(
         )
         .await
         {
-          return muse_patch_thread_url(res, &thread_url, baseline.max_seq, sent_id.as_deref());
+          // Stack v0.5.92 (audit c): the stream path closed the turn
+          // without checking the tool hold — an interim stream
+          // settle while the browser task ran lost the final reply
+          // exactly like the poll path did. Hold Ok results while
+          // the tool is active (NeedsApproval still pauses the turn
+          // legitimately); the history poll carries the final.
+          let hold_stream_ok = matches!(res, ProtocolOutcome::Ok(_))
+            && tool_hold_now
+            && tokio::time::Instant::now() < deadline;
+          if hold_stream_ok {
+            if !stream_hold_logged {
+              stream_hold_logged = true;
+              crate::diag_log::diag_log(
+                "[muse-sidechat] stream settle held: browser/tool still active",
+              );
+            }
+            if let ProtocolOutcome::Ok(reply) = &res {
+              if last_text.trim().is_empty() && !reply.text.trim().is_empty() {
+                last_text = reply.text.clone();
+              }
+            }
+          } else {
+            let mut res = res;
+            if let ProtocolOutcome::Ok(reply) = &mut res {
+              if reply.activity_result.is_none() {
+                reply.activity_result = tool_result.clone();
+              }
+            }
+            return muse_patch_thread_url(res, &thread_url, baseline.max_seq, sent_id.as_deref());
+          }
         }
       }
       if stream_other_dropped > 0 && stream_lines_seen == 0 {
@@ -7304,7 +7495,17 @@ async fn poll_muse_side_chat_reply(
         || stream_state
           .done_grace_deadline
           .is_some_and(|gd| now >= gd);
+      // Stack v0.5.92 (audit c): same hold on the settle return.
       if settle_due
+        && tool_hold_now
+        && tokio::time::Instant::now() < deadline
+        && last_text.trim().is_empty()
+        && !stream_state.reply_text.trim().is_empty()
+      {
+        last_text = stream_state.reply_text.clone();
+      }
+      if settle_due
+        && !(tool_hold_now && tokio::time::Instant::now() < deadline)
         && (!stream_state.reply_text.trim().is_empty() || !stream_state.media.is_empty())
       {
         crate::diag_log::diag_log(&format!(
@@ -7332,6 +7533,7 @@ async fn poll_muse_side_chat_reply(
           // Stack v0.5.22 (F2): the live stream is one message — a
           // second bubble arrives via history, caught by the sweep.
           extra_bubbles: Vec::new(),
+          activity_result: tool_result.clone(),
         });
       }
     }
@@ -7481,7 +7683,7 @@ async fn poll_muse_side_chat_reply(
     // (extended) deadline passes; the timeout fallback then returns
     // the interim and the extended late sweep pulls the final.
     if (cand.done || stable_polls >= 2)
-      && muse_should_hold_for_tool(&msgs, baseline).is_some()
+      && tool_hold_now
       && tokio::time::Instant::now() < deadline
     {
       stable_polls = 0;
@@ -7619,6 +7821,7 @@ async fn poll_muse_side_chat_reply(
         sent_id: sent_id.clone(),
         prompt_seq,
         extra_bubbles,
+        activity_result: tool_result.clone(),
       });
     }
     if tokio::time::Instant::now() >= deadline {
@@ -7726,6 +7929,7 @@ async fn poll_muse_side_chat_reply(
       sent_id: sent_id.clone(),
       prompt_seq,
       extra_bubbles,
+      activity_result: tool_result.clone(),
     });
   }
   // Stack v0.5.12 (P0-2): the protocol RAN (the message was sent to the
@@ -7876,6 +8080,7 @@ async fn poll_muse_side_chat_reply(
       sent_id: sent_id.clone(),
       prompt_seq,
       extra_bubbles,
+      activity_result: tool_result.clone(),
     });
   }
   crate::diag_log::diag_log(&format!("[muse-sidechat] poll timeout: {diag}"));
@@ -8173,6 +8378,9 @@ pub struct LateSweepResult {
   /// active — the caller keeps sweeping (the final reply has not
   /// landed yet).
   pub tool_active: bool,
+  /// Stack v0.5.92: terminal browser result proven in this round's
+  /// window, for the persistent final-bubble label.
+  pub activity_result: Option<String>,
 }
 
 /// Stack v0.5.25 (F6): the sweep window for ONE round — the messages
@@ -8283,6 +8491,7 @@ async fn sweep_late_side_chat_media_with_conn(
     texts: Vec::new(),
     fetch_failed,
     tool_active: false,
+    activity_result: None,
   };
   let sid = session_id.trim();
   if sid.is_empty() || cookie_header.trim().is_empty() {
@@ -8373,6 +8582,9 @@ async fn sweep_late_side_chat_media_with_conn(
     texts,
     fetch_failed: false,
     tool_active: muse_should_hold_for_tool(&msgs, &baseline).is_some(),
+    activity_result: muse_latest_tool_activity(&msgs, &baseline)
+      .as_ref()
+      .and_then(muse_activity_result),
   }
 }
 
@@ -8400,6 +8612,7 @@ pub async fn sweep_late_side_chat_media(
     texts: Vec::new(),
     fetch_failed,
     tool_active: false,
+    activity_result: None,
   };
   if cookie_header.trim().is_empty() || session_id.trim().is_empty() {
     return empty(false);
@@ -10944,7 +11157,17 @@ pub async fn resolve_approval_and_resume(
         };
         let baseline_msgs =
           muse_resume_baseline_msgs(&msgs, origin_prompt, already_decided);
-        resume_baseline = Some(MuseHistoryBaseline::from_messages(&baseline_msgs));
+        // Stack v0.5.92 (audit a): carry this turn's browser/tool
+        // activity across the baseline (see baseline field doc).
+        let carried = muse_carried_resume_activity(&msgs, origin_prompt);
+        if let Some(act) = &carried {
+          crate::diag_log::diag_log(&format!(
+            "[muse-activity] resume carries tool activity seq={} terminal={} failed={} site={:?}",
+            act.seq, act.terminal, act.failed, act.site
+          ));
+        }
+        resume_baseline =
+          Some(MuseHistoryBaseline::from_messages(&baseline_msgs).with_tool_activity(carried));
         crate::diag_log::diag_log(&format!(
           "[muse-sidechat] approval-resume baseline before decide sid={} baseline_max_seq={} already_decided={}",
           log_ctx.sid8,
@@ -11028,9 +11251,9 @@ pub async fn resolve_approval_and_resume(
 
 #[cfg(test)]
 mod tests {
-  // Stack v0.5.91: interim ack + active browser presentation holds
-  // the turn; final text after the tool event or a terminal tool
-  // status releases it.
+  // Stack v0.5.91/92: interim ack + active browser presentation
+  // holds the turn; text after the tool event does NOT release it
+  // (audit b) — only a terminal status or the quiet window does.
   fn tool_msg(seq: i64, status: &str) -> MuseHistoryMessage {
     MuseHistoryMessage {
       seq,
@@ -11073,15 +11296,42 @@ mod tests {
     let interim = vec![text_msg(3104, "lagi kuupload"), tool_msg(3105, "working")];
     let act = muse_should_hold_for_tool(&interim, &base).expect("hold");
     assert_eq!(act.label, "www.swisstransfer.com");
+    // Audit (b): interim/final-looking text after the tool event
+    // must not release the hold by itself.
     let final_msgs = vec![
       text_msg(3104, "lagi kuupload"),
       tool_msg(3105, "working"),
-      text_msg(3110, "Sudah, host baru file.io"),
+      text_msg(3110, "masih jalan ya"),
     ];
-    assert!(muse_should_hold_for_tool(&final_msgs, &base).is_none());
+    let act2 = muse_should_hold_for_tool(&final_msgs, &base).expect("still hold");
+    assert!(muse_text_after_tool(&final_msgs, &base, act2.seq));
+    // Quiet release: text after tool + 75 s silence releases; a
+    // fresh change (quiet < 75) keeps holding; no text never does.
+    assert!(muse_tool_hold_active(Some(&act2), true, 74));
+    assert!(!muse_tool_hold_active(Some(&act2), true, 75));
+    assert!(muse_tool_hold_active(Some(&act2), false, 10_000));
+    assert!(!muse_tool_hold_active(None, true, 0));
     let failed = vec![text_msg(3104, "lagi kuupload"), tool_msg(3105, "failed")];
     assert!(muse_should_hold_for_tool(&failed, &base).is_none());
-    assert!(muse_latest_tool_activity(&failed, &base).unwrap().failed);
+    let fact = muse_latest_tool_activity(&failed, &base).unwrap();
+    assert!(fact.failed && fact.is_browser);
+    assert_eq!(
+      muse_activity_result(&fact).as_deref(),
+      Some("failed:www.swisstransfer.com")
+    );
+    let done = vec![tool_msg(3105, "completed")];
+    assert_eq!(
+      muse_activity_result(&muse_latest_tool_activity(&done, &base).unwrap()).as_deref(),
+      Some("completed:www.swisstransfer.com")
+    );
+    // Non-browser tool terminal earns no Browser label.
+    let mut tool_only = tool_msg(3105, "completed");
+    tool_only.payload =
+      serde_json::json!({"kind":"tool","data":{"status":"completed","title":"x"}});
+    assert!(muse_activity_result(
+      &muse_latest_tool_activity(&[tool_only], &base).unwrap()
+    )
+    .is_none());
     // Old tool event at/below baseline never holds a new turn.
     let old = vec![tool_msg(3090, "working"), text_msg(3104, "halo")];
     assert!(muse_should_hold_for_tool(&old, &base).is_none());
@@ -11090,6 +11340,25 @@ mod tests {
     media_pres.payload = serde_json::json!({"kind":"presentation","data":{}});
     let fast = vec![text_msg(3104, "Sudah"), media_pres];
     assert!(muse_should_hold_for_tool(&fast, &base).is_none());
+    // Audit (a): resume baseline snapshot contains the active
+    // browser presentation; the carried activity survives it, and
+    // an old turn's browser before the prompt anchor does not.
+    let mut prompt = text_msg(3101, "upload ke host baru");
+    prompt.is_user = true;
+    prompt.role = "user".to_string();
+    prompt.event_name = "message.user".to_string();
+    let snapshot = vec![
+      tool_msg(3050, "working"),
+      prompt,
+      text_msg(3104, "lagi kuupload"),
+      tool_msg(3105, "working"),
+    ];
+    let carried = muse_carried_resume_activity(&snapshot, "upload ke host baru")
+      .expect("carried");
+    assert_eq!(carried.seq, 3105);
+    assert!(!carried.terminal);
+    let only_old = vec![tool_msg(3050, "working"), snapshot[1].clone()];
+    assert!(muse_carried_resume_activity(&only_old, "upload ke host baru").is_none());
   }
   use super::*;
 

@@ -373,6 +373,9 @@ export interface GroupChatMessage {
   }>;
   pendingApproval?: DirectApprovalRequest | null;
   activityLabel?: string | null;
+  // Stack v0.5.92: persistent terminal browser result,
+  // "completed:{site}" / "failed:{site}".
+  activityResult?: string | null;
   // Stack v0.5.6 (item 6): swipe-to-reply quote stored on the user's message.
   replyToMsgId?: string | null;
   replyToSenderName?: string;

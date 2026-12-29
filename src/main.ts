@@ -101,6 +101,11 @@ const STACK_GITHUB_URL = "https://github.com/veldora-smile/multi-agent-account-m
  * localStorage. "Later" only dismisses this launch. */
 const WELCOME_POPUP_KEY = "maam.welcomePopupDone";
 let welcomePopupScheduled = false;
+// Stack v0.5.92 (audit e): the Android Back button reaches the UI
+// only through __stackHandleAndroidBack's layer list — the welcome
+// popup (outside #app, Esc-only) was not in it, so Back exited the
+// app under the popup. Register its close here for the top layer.
+let welcomePopupClose: (() => void) | null = null;
 function maybeShowWelcomePopup(attempt = 0): void {
   if (welcomePopupScheduled && attempt === 0) return;
   welcomePopupScheduled = true;
@@ -147,6 +152,7 @@ function maybeShowWelcomePopup(attempt = 0): void {
   const close = (done: boolean) => {
     if (closed) return;
     closed = true;
+    welcomePopupClose = null;
     if (done) {
       try {
         localStorage.setItem(WELCOME_POPUP_KEY, "1");
@@ -166,6 +172,7 @@ function maybeShowWelcomePopup(attempt = 0): void {
     }
   };
   document.addEventListener("keydown", onKey, true);
+  welcomePopupClose = () => close(false);
   el.addEventListener("pointerdown", (e) => {
     if (e.target === el) close(false);
   });
@@ -3835,6 +3842,39 @@ function classifyMobileTabSwipe(
   if (ady >= 20 && ady > 1.5 * adx) return "rejected";
   if (adx >= 16 && adx >= 1.4 * ady) return "engaged";
   return "pending";
+}
+
+/** Stack v0.5.92: which open surfaces block the main-tab swipe.
+ * The Diagnosis log is deliberately NOT a blocker (user 20:45):
+ * it is an inline section of the Me page, not a modal — vertical
+ * drags still scroll the log (classifier rejects vertical), a
+ * clear horizontal drag switches page and closes the log cleanly
+ * on commit. Every modal/sheet/menu surface still blocks. Pure,
+ * Node-tested. */
+function tabSwipeOverlayBlocked(f: {
+  modal: boolean;
+  sheet: boolean;
+  chatRowMenu: boolean;
+  lightbox: boolean;
+  filePreview: boolean;
+  video: boolean;
+  quickMenu: boolean;
+  contactsDrag: boolean;
+  chatSelect: boolean;
+  diagOpen: boolean;
+}): boolean {
+  void f.diagOpen;
+  return (
+    f.modal ||
+    f.sheet ||
+    f.chatRowMenu ||
+    f.lightbox ||
+    f.filePreview ||
+    f.video ||
+    f.quickMenu ||
+    f.contactsDrag ||
+    f.chatSelect
+  );
 }
 
 /** Commit decision on release: -1 previous tab, +1 next tab,
@@ -23017,9 +23057,12 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                     "等待授权：{0}",
                     (msg.pendingApproval.summary || "").slice(0, 80)
                   )
-                : (msg.status === "streaming" || msg.status === "sending") &&
-                    (msg.content.trim() || msg.activityLabel)
-                  ? msg.activityLabel
+                : msg.status === "streaming" || msg.status === "sending"
+                  ? // v0.5.92: the working line shows from
+                    // sending/streaming even before any text; the
+                    // server activity label rides along while the
+                    // presentation is active, interim text or not.
+                    msg.activityLabel
                     ? t("正在工作：{0}", msg.activityLabel)
                     : t("正在工作…")
                   : msg.status === "error" && msg.content.trim()
@@ -23027,6 +23070,24 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                     : "";
             const activityLineHtml = activityText
               ? `<div class="group-activity-line">${escapeHtml(activityText)}${thinkingDotsHtml()}</div>`
+              : "";
+            // Stack v0.5.92: small persistent terminal browser
+            // label on the final bubble — only when a browser
+            // presentation in that turn proved completed/failed.
+            const activityResultText = (() => {
+              const raw = msg.activityResult ?? "";
+              const sep = raw.indexOf(":");
+              if (sep < 0) return "";
+              const kind = raw.slice(0, sep);
+              const site = raw.slice(sep + 1).trim();
+              if (kind === "completed")
+                return site ? t("浏览器已完成 · {0}", site) : t("浏览器已完成");
+              if (kind === "failed")
+                return site ? t("浏览器失败 · {0}", site) : t("浏览器失败");
+              return "";
+            })();
+            const activityResultHtml = activityResultText
+              ? `<div class="group-activity-result">${escapeHtml(activityResultText)}</div>`
               : "";
             const stagePill = msg.stageLabel
               ? `<span class="group-stage-pill">${escapeHtml(localizeStageLabel(msg.stageLabel))}</span>`
@@ -23174,6 +23235,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                     ${statusPill}
                   </div>
                   ${activityLineHtml}
+                  ${activityResultHtml}
                   <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
                     ${bodyContent}
                     ${relayEndNoticeHtml(msg)}
@@ -25185,17 +25247,19 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
 
     const swipeBlocked = (target: EventTarget | null): boolean => {
       if (
-        modal.kind !== "none" ||
-        groupActionSheet ||
-        directActionSheet ||
-        chatRowMenu ||
-        mediaLightbox ||
-        filePreview ||
-        videoFullscreen ||
-        mobileQuickMenuOpen ||
-        contactsDragActive ||
-        chatSelectMode ||
-        diagLogOpen
+        tabSwipeOverlayBlocked({
+          modal: modal.kind !== "none",
+          sheet: Boolean(groupActionSheet || directActionSheet),
+          chatRowMenu: Boolean(chatRowMenu),
+          lightbox: Boolean(mediaLightbox),
+          filePreview: Boolean(filePreview),
+          video: Boolean(videoFullscreen),
+          quickMenu: mobileQuickMenuOpen,
+          contactsDrag: contactsDragActive,
+          chatSelect: Boolean(chatSelectMode),
+          // v0.5.92: Diagnosis open no longer blocks the swipe.
+          diagOpen: diagLogOpen,
+        })
       ) {
         return true;
       }
@@ -25373,6 +25437,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           cleanupIndicatorStyles();
           return;
         }
+        // v0.5.92: a committed swipe closes the Diagnosis log
+        // (incl. expanded overlay) so it never sticks over the
+        // destination or reappears expanded on return.
+        if (diagLogOpen) {
+          diagLogOpen = false;
+          diagLogExpanded = false;
+        }
         // The one wholesale render, mid-motion while the old
         // page is off-screen. pillFrom = target slot: the pill
         // already arrived with the page, FLIP must not restart.
@@ -25513,6 +25584,21 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           swipeState = "rejected";
           abortSwipe();
           return;
+        }
+        // v0.5.92: dragging a text-selection handle inside the
+        // Diagnosis log must not turn into a page swipe.
+        if (swipeState !== "engaged" && diagLogOpen) {
+          const sel = window.getSelection();
+          if (
+            sel &&
+            !sel.isCollapsed &&
+            sel.anchorNode &&
+            sel.anchorNode.parentElement?.closest(".diag-log-pre")
+          ) {
+            swipeState = "rejected";
+            abortSwipe();
+            return;
+          }
         }
         const nextState = classifyMobileTabSwipe(dx, dy, swipeState);
         if (nextState === "rejected") {
@@ -35792,6 +35878,7 @@ function groupModalVisualSignature(s: ManagerSnapshot): string {
  * the whole chat under an open photo (back once = chat gone, back
  * twice = main menu). Node-tested verbatim. */
 function androidBackTopLayer(f: {
+  welcomePopup: boolean;
   directTextSelect: boolean;
   textSelect: boolean;
   directSheet: boolean;
@@ -35813,6 +35900,7 @@ function androidBackTopLayer(f: {
   groupStage: boolean;
   providerStage: boolean;
 }): string {
+  if (f.welcomePopup) return "welcome-popup";
   if (f.directTextSelect) return "direct-text-select";
   if (f.textSelect) return "text-select";
   if (f.directSheet) return "direct-sheet";
@@ -35844,6 +35932,7 @@ function handleAndroidBackPress(): "handled" | "exit" {
   if (!s || !isMobilePlatform(s.platform)) return "exit";
   const extFormForBack = currentExtForm();
   const layer = androidBackTopLayer({
+    welcomePopup: Boolean(welcomePopupClose),
     directTextSelect: Boolean(directTextSelectMode),
     textSelect: Boolean(textSelectMode),
     directSheet: Boolean(directActionSheet),
@@ -35869,6 +35958,9 @@ function handleAndroidBackPress(): "handled" | "exit" {
     providerStage: viewMode === "provider" && Boolean(s.activeAccount),
   });
   switch (layer) {
+    case "welcome-popup":
+      welcomePopupClose?.();
+      return "handled";
     case "direct-text-select":
       exitDirectTextSelectMode("back");
       render();

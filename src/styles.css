@@ -17046,6 +17046,17 @@ button.direct-msg-quote {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+/* Stack v0.5.92: persistent terminal browser label, small+muted. */
+.group-activity-result {
+  font-size: 11px;
+  color: var(--text-muted, var(--primary));
+  opacity: 0.75;
+  margin: 1px 0 3px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .welcome-popup-backdrop {
   position: fixed;
   inset: 0;
