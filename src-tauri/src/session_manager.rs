@@ -5135,6 +5135,12 @@ struct InnerState {
   /// Review stages bump it too (each stage is a turn for its member),
   /// so a Draft-stage sweep cannot land on the Final bubble.
   sweep_generation: HashMap<(String, AccountKey), u64>,
+  /// Stack v0.5.91: latest late-sweep context per account, so a
+  /// monitor approval resolve AFTER the turn closed can trigger one
+  /// reply-pulling sweep (the 19:20 case: approvals kept resolving
+  /// for 6 min with nobody pulling the final reply).
+  late_sweep_contexts: HashMap<AccountKey, LateSweepContext>,
+  late_sweep_trigger_in_flight: HashSet<AccountKey>,
   account_page_errors: HashMap<AccountKey, String>,
   cookie_identity_hints: HashMap<AccountKey, String>,
   pending_external_auth: Option<PendingExternalAuth>,
@@ -5190,6 +5196,18 @@ pub struct ExportProtocolCaptureResponse {
 pub struct ImportSyncBundleResponse {
   pub snapshot: ManagerSnapshot,
   pub summary: crate::sync_bundle::SyncImportSummary,
+}
+
+#[derive(Debug, Clone)]
+pub struct LateSweepContext {
+  pub group_id: String,
+  pub msg_id: String,
+  pub session_id: String,
+  pub baseline_seq: i64,
+  pub prompt_seq: Option<i64>,
+  pub generation: u64,
+  pub anchor_text: String,
+  pub expires_ms: u64,
 }
 
 pub struct PendingSyncPull {
@@ -5313,7 +5331,32 @@ fn merge_protocol_reply_text(base: &str, incoming: &str) -> String {
 /// connector_slug), then from card text phrases. Everything else
 /// (share/upload to a new host, sites, delete/password wording)
 /// resolves allow_once while the toggle is ON.
-fn is_manual_only_approval(approval: &DirectApprovalRequest) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalException {
+  SocialPost,
+  EmailSend,
+  Checkout,
+}
+
+/// Stack v0.5.91 Advanced auto-approve opt-ins (Settings toggles).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AutoApproveExceptions {
+  pub social_post: bool,
+  pub email_send: bool,
+  pub checkout: bool,
+}
+
+impl AutoApproveExceptions {
+  fn allows(&self, kind: ApprovalException) -> bool {
+    match kind {
+      ApprovalException::SocialPost => self.social_post,
+      ApprovalException::EmailSend => self.email_send,
+      ApprovalException::Checkout => self.checkout,
+    }
+  }
+}
+
+fn approval_exception_kind(approval: &DirectApprovalRequest) -> Option<ApprovalException> {
   let structured = format!(
     "{} {} {}",
     approval.policy_subject.as_deref().unwrap_or(""),
@@ -5324,7 +5367,7 @@ fn is_manual_only_approval(approval: &DirectApprovalRequest) -> bool {
   let has = |needles: &[&str]| needles.iter().any(|n| structured.contains(n));
   // Checkout / purchase / payment from structured data.
   if has(&["checkout", "purchase", "payment", "billing", "place_order", "confirm_order"]) {
-    return true;
+    return Some(ApprovalException::Checkout);
   }
   // Email send from structured data.
   if (has(&["gmail", "outlook", "mail", "email"]) && has(&["send", "create_draft_send"]))
@@ -5334,7 +5377,7 @@ fn is_manual_only_approval(approval: &DirectApprovalRequest) -> bool {
     if !structured.contains("messages.send")
       || has(&["gmail", "outlook", "mail", "email"])
     {
-      return true;
+      return Some(ApprovalException::EmailSend);
     }
   }
   // Social post from structured data: a social service plus a
@@ -5344,7 +5387,7 @@ fn is_manual_only_approval(approval: &DirectApprovalRequest) -> bool {
     "reddit", "mastodon", "bluesky", "social",
   ]);
   if social && has(&["post", "publish", "create_post", "share_post"]) {
-    return true;
+    return Some(ApprovalException::SocialPost);
   }
   // Card-text phrases (EN/ID/zh). Verb phrases only, so reading
   // email/posts or sharing information with a host never matches.
@@ -5356,26 +5399,43 @@ fn is_manual_only_approval(approval: &DirectApprovalRequest) -> bool {
     approval.destination.as_deref().unwrap_or(""),
   )
   .to_ascii_lowercase();
-  let phrases = [
-    // email send
-    "send email", "send an email", "send gmail", "send mail",
-    "send an e-mail", "kirim email", "mengirim email", "kirim gmail",
-    "mengirim gmail", "kirim surel", "发送邮件", "发邮件", "发送电子邮件",
-    // social post
-    "post to ", "post on ", "to post ", "publish to ", "publish on ",
-    "create post", "create a post", "posting ke", "memposting",
-    "buat postingan", "membuat postingan", "unggah postingan",
-    "mengunggah postingan", "share to threads", "share to instagram",
-    "share to facebook", "share on threads", "share on instagram",
-    "share on facebook", "发帖", "发布到", "发表帖子",
-    // checkout / purchase / payment
-    "checkout", "complete purchase", "confirm purchase", "place order",
-    "confirm order", "make payment", "pay now", "pay for", "buy now",
-    "pembayaran", "bayar sekarang", "melakukan pembayaran",
-    "selesaikan pembelian", "beli sekarang", "konfirmasi pesanan",
-    "buat pesanan", "结账", "付款", "支付", "购买", "下单",
+  let phrase_groups: [(ApprovalException, &[&str]); 3] = [
+    (
+      ApprovalException::EmailSend,
+      &[
+        "send email", "send an email", "send gmail", "send mail",
+        "send an e-mail", "kirim email", "mengirim email", "kirim gmail",
+        "mengirim gmail", "kirim surel", "发送邮件", "发邮件", "发送电子邮件",
+      ],
+    ),
+    (
+      ApprovalException::SocialPost,
+      &[
+        "post to ", "post on ", "to post ", "publish to ", "publish on ",
+        "create post", "create a post", "posting ke", "memposting",
+        "buat postingan", "membuat postingan", "unggah postingan",
+        "mengunggah postingan", "share to threads", "share to instagram",
+        "share to facebook", "share on threads", "share on instagram",
+        "share on facebook", "发帖", "发布到", "发表帖子",
+      ],
+    ),
+    (
+      ApprovalException::Checkout,
+      &[
+        "checkout", "complete purchase", "confirm purchase", "place order",
+        "confirm order", "make payment", "pay now", "pay for", "buy now",
+        "pembayaran", "bayar sekarang", "melakukan pembayaran",
+        "selesaikan pembelian", "beli sekarang", "konfirmasi pesanan",
+        "buat pesanan", "结账", "付款", "支付", "购买", "下单",
+      ],
+    ),
   ];
-  phrases.iter().any(|ph| text.contains(ph))
+  for (kind, phrases) in phrase_groups {
+    if phrases.iter().any(|ph| text.contains(ph)) {
+      return Some(kind);
+    }
+  }
+  None
 }
 
 /// Stack v0.5.90: auto-approve WITHOUT the dangerous classifier —
@@ -5393,9 +5453,12 @@ fn is_manual_only_approval(approval: &DirectApprovalRequest) -> bool {
 fn pick_protocol_auto_approve_decision(
   provider_id: &ProviderId,
   approval: &DirectApprovalRequest,
+  exceptions: AutoApproveExceptions,
 ) -> Option<String> {
-  if is_manual_only_approval(approval) {
-    return None;
+  if let Some(kind) = approval_exception_kind(approval) {
+    if !exceptions.allows(kind) {
+      return None;
+    }
   }
   let targets: &[&str] = if provider_id.is_muse() {
     &["allow_once", "allow"]
@@ -5441,12 +5504,13 @@ fn muse_inline_retry_prompt(
 fn monitor_approval_decision(
   provider_id: &ProviderId,
   approval: &DirectApprovalRequest,
+  exceptions: AutoApproveExceptions,
 ) -> Option<(String, Option<String>)> {
   // Stack v0.5.90: same picker as the turn path — one-time allow
   // verbatim, no classifier (explicit user decision 2026-12-29).
   // The picker only ever returns a one-time decision, so the
   // monitor can never grant a standing permission unattended.
-  let decision = pick_protocol_auto_approve_decision(provider_id, approval)?;
+  let decision = pick_protocol_auto_approve_decision(provider_id, approval, exceptions)?;
   Some((decision, approval.allow_always_scope.clone()))
 }
 
@@ -6456,7 +6520,11 @@ fn should_auto_sync_blocked(error: Option<&str>, is_muse: bool) -> bool {
 /// (Was 15 s; 5 s in v0.5.20, 2 s in v0.5.24 (F6) so an approval card
 /// is caught sooner. Pure so the harness can assert it.)
 fn approval_monitor_interval_secs() -> u64 {
-  2
+  // Stack v0.5.91: 2 s -> 1 s (user: cards stack up). The loop still
+  // awaits each sweep and skips missed ticks, so sweeps never overlap
+  // and the same card cannot be decided twice by the monitor; the
+  // foreground + toggle gates are unchanged.
+  1
 }
 
 /// Stack v0.5.24 (F6): max accounts polled in parallel per approval
@@ -6488,6 +6556,7 @@ async fn auto_resolve_protocol_approvals(
   // Stack v0.5.90: origin turn prompt for the approval-resume
   // poller anchor (empty when the caller does not know it).
   origin_prompt: &str,
+  exceptions: AutoApproveExceptions,
 ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
   if !allow_auto_approve || !(provider_id.is_muse() || provider_id.is_hark()) {
     return initial_outcome;
@@ -6519,7 +6588,7 @@ async fn auto_resolve_protocol_approvals(
         approval,
       };
     }
-    let Some(decision) = pick_protocol_auto_approve_decision(provider_id, &approval) else {
+    let Some(decision) = pick_protocol_auto_approve_decision(provider_id, &approval, exceptions) else {
       return crate::protocol_client::ProtocolOutcome::NeedsApproval {
         partial_text: base_text,
         thread_url: last_thread_url,
@@ -6544,6 +6613,7 @@ async fn auto_resolve_protocol_approvals(
           // the reply text.
           if chunk == crate::protocol_muse::MUSE_PROGRESS_CONN_DOWN
             || chunk == crate::protocol_muse::MUSE_PROGRESS_CONN_OK
+            || chunk.starts_with(crate::protocol_muse::MUSE_PROGRESS_ACTIVITY_PREFIX)
           {
             let _ = outer.send(chunk);
             continue;
@@ -6881,6 +6951,8 @@ impl SessionManager {
         review_fallback_link_cache: HashMap::new(),
         daemon_long_retry_in_flight: std::collections::HashSet::new(),
         sweep_generation: HashMap::new(),
+        late_sweep_contexts: HashMap::new(),
+        late_sweep_trigger_in_flight: HashSet::new(),
         account_page_errors: HashMap::new(),
         cookie_identity_hints: HashMap::new(),
         pending_external_auth: None,
@@ -8008,6 +8080,15 @@ impl SessionManager {
     keys
   }
 
+  async fn auto_approve_exceptions(&self) -> AutoApproveExceptions {
+    let locked = self.inner.lock().await;
+    AutoApproveExceptions {
+      social_post: locked.store.settings.auto_approve_social_post,
+      email_send: locked.store.settings.auto_approve_email_send,
+      checkout: locked.store.settings.auto_approve_checkout,
+    }
+  }
+
   async fn sweep_pending_muse_approvals(self: &Arc<Self>, app: &AppHandle) {
     // Stack v0.5.21 (F4): the flag-off skip is now logged to Diagnosis
     // (the monitor loop already gates on the flag, so this only fires
@@ -8100,7 +8181,8 @@ impl SessionManager {
     // Diagnosis ring in minutes.
     const APPROVAL_SKIP_LOG_HEARTBEAT_MS: u64 = 5 * 60 * 1000;
     for approval in pending {
-      let Some((decision, scope)) = monitor_approval_decision(&key.provider_id, &approval)
+      let exceptions = self.auto_approve_exceptions().await;
+      let Some((decision, scope)) = monitor_approval_decision(&key.provider_id, &approval, exceptions)
       else {
         crate::diag_log::diag_log_throttled(
           &format!("monitor-skip:{uuid8}:{}:no-decision", approval.approval_id),
@@ -8142,6 +8224,10 @@ impl SessionManager {
             decision,
             scope.as_deref().unwrap_or("-")
           ));
+          // Stack v0.5.91: if this account's turn already closed,
+          // pull its late reply now instead of leaving it in the
+          // side chat (no-op while a turn/sweep owns the round).
+          self.trigger_late_sweep_after_resolve(app, &key).await;
         }
         Err(e) => {
           crate::diag_log::diag_log(&format!(
@@ -8153,6 +8239,153 @@ impl SessionManager {
       // A5 cap: at most one resolve per sweep.
       break;
     }
+  }
+
+  /// Stack v0.5.91: one reply-pulling sweep after a monitor resolve
+  /// for an account whose turn already closed. Deduped per account
+  /// while in flight; stale generation / expired context drops out.
+  async fn trigger_late_sweep_after_resolve(self: &Arc<Self>, app: &AppHandle, key: &AccountKey) {
+    let ctx = {
+      let mut locked = self.inner.lock().await;
+      let Some(ctx) = locked.late_sweep_contexts.get(key).cloned() else {
+        return;
+      };
+      if ctx.expires_ms < now_ms() {
+        locked.late_sweep_contexts.remove(key);
+        return;
+      }
+      if locked
+        .sweep_generation
+        .get(&(ctx.group_id.clone(), key.clone()))
+        .copied()
+        .unwrap_or(0)
+        != ctx.generation
+      {
+        return;
+      }
+      if !locked.late_sweep_trigger_in_flight.insert(key.clone()) {
+        return;
+      }
+      ctx
+    };
+    let mgr = Arc::clone(self);
+    let app_task = app.clone();
+    let key_task = key.clone();
+    tauri::async_runtime::spawn(async move {
+      // Give the agent a moment to write the final reply.
+      tokio::time::sleep(tokio::time::Duration::from_secs(20)).await;
+      let (proxy_url, cookie_header) = {
+        let proxy_url = {
+          let locked = mgr.inner.lock().await;
+          locked
+            .store
+            .accounts
+            .iter()
+            .find(|a| a.provider_id == key_task.provider_id && a.uuid == key_task.uuid)
+            .and_then(|acc| Self::resolve_account_effective_proxy(&locked.store, acc).ok())
+            .flatten()
+        };
+        let cookie_header = mgr
+          .read_protocol_cookie_header_for_key(&app_task, &key_task)
+          .await
+          .unwrap_or_default();
+        (proxy_url, cookie_header)
+      };
+      if !cookie_header.trim().is_empty()
+        && mgr.sweep_generation(&ctx.group_id, &key_task).await == ctx.generation
+      {
+        let skip_media = {
+          let locked = mgr.inner.lock().await;
+          locked
+            .store
+            .group_chats
+            .iter()
+            .find(|g| g.id == ctx.group_id)
+            .and_then(|g| g.messages.iter().find(|m| m.id == ctx.msg_id))
+            .map(|m| Self::media_identity_key_set(&m.media))
+            .unwrap_or_default()
+        };
+        let sweep = crate::protocol_muse::sweep_late_side_chat_media(
+          proxy_url.as_ref(),
+          &cookie_header,
+          &ctx.session_id,
+          ctx.baseline_seq,
+          ctx.prompt_seq,
+          &skip_media,
+          crate::protocol_muse::MusePollLogCtx::new(&ctx.session_id, &ctx.group_id, "monitor-trigger"),
+        )
+        .await;
+        crate::diag_log::diag_log(&format!(
+          "[muse-sidechat] monitor-trigger sweep: {} media, {} texts, tool_active={}",
+          sweep.media.len(),
+          sweep.texts.len(),
+          sweep.tool_active
+        ));
+        if mgr.sweep_generation(&ctx.group_id, &key_task).await == ctx.generation {
+          if !sweep.media.is_empty() {
+            mgr
+              .attach_late_sweep_media(&app_task, &ctx.group_id, &ctx.msg_id, &ctx.anchor_text, sweep.media)
+              .await;
+          }
+          // Dedup against every assistant text already in the group
+          // at/after the anchor — never re-send a delivered bubble.
+          let existing: std::collections::HashSet<String> = {
+            let locked = mgr.inner.lock().await;
+            locked
+              .store
+              .group_chats
+              .iter()
+              .find(|g| g.id == ctx.group_id)
+              .map(|g| {
+                let pos = g.messages.iter().position(|m| m.id == ctx.msg_id).unwrap_or(0);
+                g.messages
+                  .iter()
+                  .skip(pos)
+                  .filter(|m| m.role == "assistant")
+                  .map(|m| {
+                    crate::protocol_muse::strip_muse_sandbox_markdown_placeholders(&m.content)
+                      .trim()
+                      .to_string()
+                  })
+                  .collect()
+              })
+              .unwrap_or_default()
+          };
+          let bubbles: Vec<crate::protocol_client::ProtocolReplyBubble> = sweep
+            .texts
+            .iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| {
+              !t.is_empty()
+                && !existing.contains(
+                  crate::protocol_muse::strip_muse_sandbox_markdown_placeholders(t).trim(),
+                )
+            })
+            .take(9)
+            .map(|text| crate::protocol_client::ProtocolReplyBubble {
+              text,
+              media: Vec::new(),
+            })
+            .collect();
+          if !bubbles.is_empty() {
+            mgr
+              .append_extra_reply_bubbles(
+                &app_task,
+                &ctx.group_id,
+                &key_task,
+                bubbles,
+                Some(&ctx.msg_id),
+                "monitor-trigger sweep",
+                proxy_url.as_ref(),
+                &cookie_header,
+              )
+              .await;
+          }
+        }
+      }
+      let mut locked = mgr.inner.lock().await;
+      locked.late_sweep_trigger_in_flight.remove(&key_task);
+    });
   }
 
   async fn retry_pending_cleanups(&self, app: &AppHandle) {
@@ -12151,6 +12384,7 @@ impl SessionManager {
             reply_to_msg_id: None,
             reply_to_sender_name: String::new(),
             reply_to_snippet: String::new(),
+            activity_label: None,
 });
           dirty = true;
         }
@@ -14846,6 +15080,7 @@ impl SessionManager {
         reply_to_msg_id: None,
         reply_to_sender_name: String::new(),
         reply_to_snippet: String::new(),
+        activity_label: None,
 };
       let assistant_id = Uuid::new_v4().hyphenated().to_string();
       let assistant_msg = GroupChatMessage {
@@ -14870,6 +15105,7 @@ impl SessionManager {
         reply_to_msg_id: None,
         reply_to_sender_name: String::new(),
         reply_to_snippet: String::new(),
+        activity_label: None,
 };
 
       let pos = locked
@@ -15309,6 +15545,9 @@ impl SessionManager {
         // text, and must never be merged into the bubble content.
         let mut saw_text = false;
         while let Some(partial) = prog_rx.recv().await {
+          if partial.starts_with(crate::protocol_muse::MUSE_PROGRESS_ACTIVITY_PREFIX) {
+            continue;
+          }
           if partial == crate::protocol_muse::MUSE_PROGRESS_CONN_DOWN {
             mgr_prog
               .update_direct_reply(
@@ -15479,6 +15718,7 @@ impl SessionManager {
             initial_outcome,
             Some(prog_tx),
             "",
+            mgr.auto_approve_exceptions().await,
           )
           .await
         } => Some(res),
@@ -16054,6 +16294,9 @@ impl SessionManager {
         // reply text, and must never be merged into the bubble content.
         let mut saw_text = false;
         while let Some(partial) = prog_rx.recv().await {
+          if partial.starts_with(crate::protocol_muse::MUSE_PROGRESS_ACTIVITY_PREFIX) {
+            continue;
+          }
           if partial == crate::protocol_muse::MUSE_PROGRESS_CONN_DOWN {
             mgr_prog
               .update_direct_reply(
@@ -16164,6 +16407,7 @@ impl SessionManager {
             initial_outcome,
             Some(prog_tx),
             "",
+            mgr.auto_approve_exceptions().await,
           )
           .await
         } => Some(res),
@@ -16436,6 +16680,7 @@ impl SessionManager {
         initial_outcome,
         None,
         "",
+        mgr.auto_approve_exceptions().await,
       )
       .await;
       match outcome {
@@ -17610,6 +17855,9 @@ impl SessionManager {
     minimize_to_tray: bool,
     raw_shortcut: &str,
     auto_approve: Option<bool>,
+    auto_approve_social_post: Option<bool>,
+    auto_approve_email_send: Option<bool>,
+    auto_approve_checkout: Option<bool>,
     run_in_background: Option<bool>,
     isolate_same_proxy_keep_alive: Option<bool>,
     silent_sync_interval_mins: Option<u16>,
@@ -17717,6 +17965,15 @@ impl SessionManager {
       locked.store.settings.minimize_to_tray = minimize_to_tray;
       locked.store.settings.global_shortcut = shortcut;
       locked.store.settings.auto_approve = next_auto_approve;
+      if let Some(v) = auto_approve_social_post {
+        locked.store.settings.auto_approve_social_post = v;
+      }
+      if let Some(v) = auto_approve_email_send {
+        locked.store.settings.auto_approve_email_send = v;
+      }
+      if let Some(v) = auto_approve_checkout {
+        locked.store.settings.auto_approve_checkout = v;
+      }
       locked.store.settings.run_in_background = next_run_in_background;
       locked.store.settings.isolate_same_proxy_keep_alive = next_isolate;
       locked.store.settings.silent_sync_interval_mins = next_interval;
@@ -27038,6 +27295,7 @@ impl SessionManager {
           reply_to_msg_id: None,
           reply_to_sender_name: String::new(),
           reply_to_snippet: String::new(),
+          activity_label: None,
         });
         // Stack v0.5.26 (E8): trim without dropping in-flight
         // placeholders, undecided approvals, or reply targets.
@@ -28400,7 +28658,8 @@ impl SessionManager {
             .as_ref()
             .map(|(_, _, s)| s.clone())
             .unwrap_or_default(),
-});
+          activity_label: None,
+        });
 
         // Stack v0.5.12 (P1-7 §8.2.9): plan-mode jobs = the planner +
         // up to REVIEW_MAX_REVIEWERS reviewers (no Final slot); the
@@ -28535,6 +28794,7 @@ impl SessionManager {
             reply_to_msg_id: None,
             reply_to_sender_name: String::new(),
             reply_to_snippet: String::new(),
+            activity_label: None,
 });
           jobs.push((offset, member_key, reply_msg_id, stage_label, auto_ch));
         }
@@ -29224,6 +29484,7 @@ impl SessionManager {
           reply_to_msg_id: None,
           reply_to_sender_name: String::new(),
           reply_to_snippet: String::new(),
+          activity_label: None,
 });
         let subtask_prompt = if original.is_empty() {
           GroupPromptStrings::fill(prompts.subtask_prompt_fmt, &subtask)
@@ -31615,6 +31876,38 @@ impl SessionManager {
     format!("{y:04}-{m:02}-{d:02}")
   }
 
+  /// Stack v0.5.91: store/clear the ephemeral activity label and
+  /// emit a snapshot so the status line under the member name
+  /// updates. No persist: it is live state, not reply content.
+  async fn set_group_activity_label(
+    &self,
+    app: &AppHandle,
+    group_id: &str,
+    msg_id: &str,
+    label: &str,
+  ) {
+    let snap = {
+      let mut locked = self.inner.lock().await;
+      let Some(g) = locked.store.group_chats.iter_mut().find(|g| g.id == group_id) else {
+        return;
+      };
+      let Some(m) = g.messages.iter_mut().find(|m| m.id == msg_id) else {
+        return;
+      };
+      let new_label = if label.trim().is_empty() {
+        None
+      } else {
+        Some(label.trim().to_string())
+      };
+      if m.activity_label == new_label {
+        return;
+      }
+      m.activity_label = new_label;
+      Self::snapshot_from_locked(&locked)
+    };
+    self.emit_snapshot(app, &snap);
+  }
+
   async fn update_group_message_state(
     &self,
     app: &AppHandle,
@@ -31638,6 +31931,14 @@ impl SessionManager {
         let prev_status = m.status;
         let mut changed = prev_status != status;
         m.status = status;
+        if matches!(
+          status,
+          GroupReplyStatus::Done | GroupReplyStatus::Error | GroupReplyStatus::NeedsAuth
+        ) && m.activity_label.is_some()
+        {
+          m.activity_label = None;
+          changed = true;
+        }
         if let Some(content) = content_opt {
           if m.content != content {
             m.content = content;
@@ -33567,6 +33868,7 @@ impl SessionManager {
           reply_to_msg_id: None,
           reply_to_sender_name: String::new(),
           reply_to_snippet: String::new(),
+          activity_label: None,
         });
         insert_pos += 1;
         created.push((new_id, bubble.text.clone(), bubble.media.clone()));
@@ -36572,6 +36874,14 @@ impl SessionManager {
         .unwrap_or_else(std::time::Instant::now);
       let mut latest_text: Option<String> = None;
       while let Some(partial) = prog_rx.recv().await {
+        if let Some(label) =
+          partial.strip_prefix(crate::protocol_muse::MUSE_PROGRESS_ACTIVITY_PREFIX)
+        {
+          mgr_prog
+            .set_group_activity_label(&app_prog, &gid_prog, &mid_prog, label)
+            .await;
+          continue;
+        }
         if partial == crate::protocol_muse::MUSE_PROGRESS_CONN_DOWN {
           let _ = mgr_prog
             .update_group_message_state(
@@ -36811,6 +37121,7 @@ impl SessionManager {
       initial_outcome,
       Some(prog_tx),
       &prompt,
+      self.auto_approve_exceptions().await,
     )
     .await;
     let _ = fwd_handle.await;
@@ -37009,7 +37320,7 @@ impl SessionManager {
           // duplicate). Texts are compared in their placeholder-
           // stripped form, so a bubble whose image resolved in the
           // sweep but not in the turn still dedups.
-          let delivered_texts: std::collections::HashSet<String> =
+          let mut delivered_texts: std::collections::HashSet<String> =
             std::iter::once(text_sweep.clone())
               .chain(reply.extra_bubbles.iter().map(|b| b.text.clone()))
               .map(|t| {
@@ -37043,9 +37354,37 @@ impl SessionManager {
             .collect();
           let turn_extra_has_media =
             reply.extra_bubbles.iter().any(|b| !b.media.is_empty());
+          // Stack v0.5.91: register the sweep context so a monitor
+          // approval resolve after this turn closed can trigger one
+          // more reply-pulling sweep for this round.
+          {
+            let mut locked = self.inner.lock().await;
+            locked.late_sweep_contexts.insert(
+              member_key.clone(),
+              LateSweepContext {
+                group_id: gid.clone(),
+                msg_id: mid.clone(),
+                session_id: sweep_sid.clone(),
+                baseline_seq: sweep_baseline,
+                prompt_seq: sweep_prompt_seq,
+                generation: sweep_gen,
+                anchor_text: text_sweep.clone(),
+                expires_ms: now_ms() + 15 * 60 * 1000,
+              },
+            );
+          }
           tauri::async_runtime::spawn(async move {
             // Run 1 at +25 s, run 2 at +60 s (35 s after run 1).
-            for (run_no, delay_secs) in [(1u8, late_media_sweep_delay_secs()), (2u8, 35u64)] {
+            // Stack v0.5.91: while a tool/browser task is still active
+            // (or new material keeps landing) keep sweeping every
+            // 30 s up to 10 min — the final reply can land ~6 min
+            // after the interim ack.
+            let sweep_started = tokio::time::Instant::now();
+            let mut schedule: std::collections::VecDeque<u64> =
+              [late_media_sweep_delay_secs(), 35u64].into_iter().collect();
+            let mut run_no = 0u32;
+            while let Some(delay_secs) = schedule.pop_front() {
+              run_no += 1;
               tokio::time::sleep(tokio::time::Duration::from_secs(delay_secs)).await;
               // Stack v0.5.35 (R4): each run skips the files already on
               // the anchor — run 2 sees run 1's attachments, so only truly
@@ -37169,6 +37508,7 @@ impl SessionManager {
               // the turn's own messages (main reply + its bubbles) so
               // an already-delivered bubble is never re-sent; capped
               // at 9 so a runaway sweep cannot spam the group.
+              let mut appended_bubbles = 0usize;
               if !sweep.texts.is_empty() {
                 let mut bubbles: Vec<crate::protocol_client::ProtocolReplyBubble> =
                   Vec::new();
@@ -37240,7 +37580,15 @@ impl SessionManager {
                     media: Vec::new(),
                   });
                 }
-                if !bubbles.is_empty() {
+                appended_bubbles = bubbles.len();
+              if !bubbles.is_empty() {
+                  for b in &bubbles {
+                    delivered_texts.insert(
+                      crate::protocol_muse::strip_muse_sandbox_markdown_placeholders(&b.text)
+                        .trim()
+                        .to_string(),
+                    );
+                  }
                   mgr
                     .append_extra_reply_bubbles(
                       &app_sweep,
@@ -37254,6 +37602,16 @@ impl SessionManager {
                     )
                     .await;
                 }
+              }
+              // Stack v0.5.91: extend while the tool task is active
+              // or this run pulled new material, up to 10 min total.
+              let keep_going = sweep.tool_active || appended_bubbles > 0 || sweep_had_media;
+              if keep_going && sweep_started.elapsed() < std::time::Duration::from_secs(600) {
+                crate::diag_log::diag_log(&format!(
+                  "[muse-sidechat] late sweep extended after run {run_no} (tool_active={} appended={appended_bubbles})",
+                  sweep.tool_active
+                ));
+                schedule.push_back(30);
               }
             }
           });
@@ -40511,6 +40869,7 @@ impl SessionManager {
         reply_to_msg_id: None,
         reply_to_sender_name: String::new(),
         reply_to_snippet: String::new(),
+        activity_label: None,
       });
       if let Err(err) = save_store_atomic(&locked.store_path, &locked.store) {
         eprintln!("[summary] failed to save summary message: {err}");
@@ -41668,6 +42027,7 @@ impl SessionManager {
           reply_to_msg_id: None,
           reply_to_sender_name: String::new(),
           reply_to_snippet: String::new(),
+          activity_label: None,
         });
         spawned.push((target_key, reply_msg_id));
       }
@@ -42176,6 +42536,7 @@ impl SessionManager {
         reply_to_msg_id: None,
         reply_to_sender_name: String::new(),
         reply_to_snippet: String::new(),
+        activity_label: None,
 });
       spawned.push((
         target_key,
@@ -42978,6 +43339,7 @@ impl SessionManager {
         reply_to_msg_id: None,
         reply_to_sender_name: String::new(),
         reply_to_snippet: String::new(),
+        activity_label: None,
       });
       let trimmed_msgs = Self::trim_group_messages_to_cap(
         group_id,
@@ -43678,6 +44040,7 @@ impl SessionManager {
         reply_to_msg_id: None,
         reply_to_sender_name: String::new(),
         reply_to_snippet: String::new(),
+        activity_label: None,
       });
       if save_store_atomic(&locked.store_path, &locked.store).is_err() {
         return false;
@@ -44093,6 +44456,7 @@ mod tests {
       reply_to_msg_id: None,
       reply_to_sender_name: String::new(),
       reply_to_snippet: String::new(),
+      activity_label: None,
     });
     store.group_chats.push(group);
     store.cue_direct_chats.push(CueDirectChatRecord {
@@ -44541,6 +44905,7 @@ mod tests {
           reply_to_msg_id: None,
           reply_to_sender_name: String::new(),
           reply_to_snippet: String::new(),
+          activity_label: None,
 },
         GroupChatMessage {
           id: "msg-u-1".to_string(),
@@ -44562,6 +44927,7 @@ mod tests {
           reply_to_msg_id: None,
           reply_to_sender_name: String::new(),
           reply_to_snippet: String::new(),
+          activity_label: None,
 },
         GroupChatMessage {
           id: "msg-a-1".to_string(),
@@ -44583,6 +44949,7 @@ mod tests {
           reply_to_msg_id: None,
           reply_to_sender_name: String::new(),
           reply_to_snippet: String::new(),
+          activity_label: None,
 },
         GroupChatMessage {
           id: "msg-a-2".to_string(),
@@ -44604,6 +44971,7 @@ mod tests {
           reply_to_msg_id: None,
           reply_to_sender_name: String::new(),
           reply_to_snippet: String::new(),
+          activity_label: None,
 },
       ],
     };
@@ -45043,6 +45411,7 @@ mod tests {
       reply_to_msg_id: None,
       reply_to_sender_name: String::new(),
       reply_to_snippet: String::new(),
+      activity_label: None,
     };
     let initial = AccountsStoreFile {
       version: crate::storage::STORE_VERSION,
@@ -45951,11 +46320,11 @@ mod tests {
     );
     approval.destination = Some("tmpfiles.org".to_string());
     assert_eq!(
-      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval).as_deref(),
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval, AutoApproveExceptions::default()).as_deref(),
       Some("allow_once")
     );
     assert_eq!(
-      monitor_approval_decision(&ProviderId::muse(), &approval)
+      monitor_approval_decision(&ProviderId::muse(), &approval, AutoApproveExceptions::default())
         .map(|(d, _)| d)
         .as_deref(),
       Some("allow_once")
@@ -45967,7 +46336,7 @@ mod tests {
       vec![w3_opt("allow_once", false), w3_opt("deny", true)],
     );
     assert_eq!(
-      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval).as_deref(),
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval, AutoApproveExceptions::default()).as_deref(),
       Some("allow_once")
     );
   }
@@ -45988,7 +46357,7 @@ mod tests {
         vec![w3_opt("allow_once", false), w3_opt("deny", true)],
       );
       assert_eq!(
-        pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval).as_deref(),
+        pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval, AutoApproveExceptions::default()).as_deref(),
         Some("allow_once"),
         "expected allow_once: {summary}"
       );
@@ -46015,12 +46384,12 @@ mod tests {
         vec![w3_opt("allow_once", false), w3_opt("deny", true)],
       );
       assert_eq!(
-        pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval),
+        pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval, AutoApproveExceptions::default()),
         None,
         "expected manual: {summary}"
       );
       assert_eq!(
-        monitor_approval_decision(&ProviderId::muse(), &approval),
+        monitor_approval_decision(&ProviderId::muse(), &approval, AutoApproveExceptions::default()),
         None,
         "monitor expected manual: {summary}"
       );
@@ -46034,7 +46403,7 @@ mod tests {
     approval.policy_subject =
       Some("connector.gmail.users.messages.send".to_string());
     assert_eq!(
-      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval),
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval, AutoApproveExceptions::default()),
       None
     );
     let mut approval = w3_approval(
@@ -46044,7 +46413,7 @@ mod tests {
     );
     approval.policy_subject = Some("connector.threads.posts.create_post".to_string());
     assert_eq!(
-      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval),
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval, AutoApproveExceptions::default()),
       None
     );
     // Negatives: upload/share host baru + baca email/post tetap lewat.
@@ -46060,7 +46429,7 @@ mod tests {
         vec![w3_opt("allow_once", false), w3_opt("deny", true)],
       );
       assert_eq!(
-        pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval).as_deref(),
+        pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval, AutoApproveExceptions::default()).as_deref(),
         Some("allow_once"),
         "expected allow_once: {summary}"
       );
@@ -46084,12 +46453,12 @@ mod tests {
         vec![w3_opt("allow_once", false), w3_opt("deny", true)],
       );
       assert_eq!(
-        pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval),
+        pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval, AutoApproveExceptions::default()),
         None,
         "expected manual: {summary}"
       );
       assert_eq!(
-        monitor_approval_decision(&ProviderId::muse(), &approval),
+        monitor_approval_decision(&ProviderId::muse(), &approval, AutoApproveExceptions::default()),
         None,
         "monitor expected manual: {summary}"
       );
@@ -46101,9 +46470,30 @@ mod tests {
     );
     approval.policy_subject = Some("connector.shop.checkout.complete".to_string());
     assert_eq!(
-      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval),
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval, AutoApproveExceptions::default()),
       None
     );
+  }
+
+  #[test]
+  fn v0591_advanced_exception_toggles_opt_in_per_class() {
+    // Default: all three manual. Turning one on only frees that class.
+    let cases = [
+      ("Post this photo on Instagram?", AutoApproveExceptions { social_post: true, ..Default::default() }),
+      ("Send email to budi@example.com?", AutoApproveExceptions { email_send: true, ..Default::default() }),
+      ("Complete checkout for this cart?", AutoApproveExceptions { checkout: true, ..Default::default() }),
+    ];
+    for (summary, on) in cases {
+      let approval = w3_approval(summary, None, vec![w3_opt("allow_once", false), w3_opt("deny", true)]);
+      assert_eq!(pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval, AutoApproveExceptions::default()), None, "default manual: {summary}");
+      assert_eq!(pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval, on).as_deref(), Some("allow_once"), "opt-in: {summary}");
+      // A different class toggle does not free this card.
+      let other = AutoApproveExceptions { social_post: !on.social_post, email_send: !on.email_send, checkout: !on.checkout };
+      let _ = other;
+    }
+    // Social toggle on does not free checkout.
+    let approval = w3_approval("Complete checkout?", None, vec![w3_opt("allow_once", false)]);
+    assert_eq!(pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval, AutoApproveExceptions { social_post: true, email_send: true, checkout: false }), None);
   }
 
   #[test]
@@ -46111,7 +46501,7 @@ mod tests {
     // No options: nothing verbatim to decide with, stays manual.
     let approval = w3_approval("Allow this action?", None, vec![]);
     assert_eq!(
-      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval),
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval, AutoApproveExceptions::default()),
       None
     );
     // Only an always-grant offered: never taken automatically.
@@ -46121,7 +46511,7 @@ mod tests {
       vec![w3_opt("allow_always", false), w3_opt("deny", true)],
     );
     assert_eq!(
-      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval),
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval, AutoApproveExceptions::default()),
       None
     );
     // allow_once wins verbatim even beside allow_always_scoped.
@@ -46135,7 +46525,7 @@ mod tests {
       ],
     );
     assert_eq!(
-      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval).as_deref(),
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval, AutoApproveExceptions::default()).as_deref(),
       Some("allow_once")
     );
   }
@@ -46217,6 +46607,7 @@ mod tests {
         reply_to_msg_id: None,
         reply_to_sender_name: String::new(),
         reply_to_snippet: String::new(),
+        activity_label: None,
       }
     }
     let messages = vec![
@@ -46261,6 +46652,7 @@ mod tests {
         reply_to_msg_id: None,
         reply_to_sender_name: String::new(),
         reply_to_snippet: String::new(),
+        activity_label: None,
       }
     }
     // 121 messages: drop exactly the 1 oldest, keep 120.

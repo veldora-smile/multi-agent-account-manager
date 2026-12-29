@@ -182,6 +182,16 @@ pub struct AppSettings {
   pub ui_zoom_percent: u16,
   #[serde(default = "default_true")]
   pub auto_approve: bool,
+  /// Stack v0.5.91 Advanced auto-approve: per-exception opt-ins.
+  /// Default OFF = social-post / email-send / checkout cards stay
+  /// manual (user decision 2026-12-29); the user may turn each on
+  /// in Settings to include that class in auto-approve.
+  #[serde(default)]
+  pub auto_approve_social_post: bool,
+  #[serde(default)]
+  pub auto_approve_email_send: bool,
+  #[serde(default)]
+  pub auto_approve_checkout: bool,
   /// Stack v0.5.70 (tahap 5): run-in-background toggle (mobile).
   /// Default ON = pre-0.5.70 behaviour. OFF only gates work that
   /// has not started yet (next group turn, approval monitor) while
@@ -251,6 +261,9 @@ impl Default for AppSettings {
       global_shortcut: default_global_shortcut(),
       ui_zoom_percent: default_ui_zoom_percent(),
       auto_approve: true,
+      auto_approve_social_post: false,
+      auto_approve_email_send: false,
+      auto_approve_checkout: false,
       run_in_background: true,
       isolate_same_proxy_keep_alive: true,
       silent_sync_interval_mins: default_silent_sync_interval_mins(),
@@ -1433,6 +1446,11 @@ pub struct GroupChatMessage {
   pub reply_to_sender_name: String,
   #[serde(default, skip_serializing_if = "String::is_empty")]
   pub reply_to_snippet: String,
+  /// Stack v0.5.91: ephemeral activity label while the member works
+  /// (server activity title/site, e.g. a browser task). Cleared on
+  /// terminal status; never part of the reply content.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub activity_label: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2486,6 +2504,19 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
     {
       settings.auto_approve = auto_approve;
     }
+    for (camel, snake, slot) in [
+      ("autoApproveSocialPost", "auto_approve_social_post", &mut settings.auto_approve_social_post),
+      ("autoApproveEmailSend", "auto_approve_email_send", &mut settings.auto_approve_email_send),
+      ("autoApproveCheckout", "auto_approve_checkout", &mut settings.auto_approve_checkout),
+    ] {
+      if let Some(v) = settings_obj
+        .get(camel)
+        .or_else(|| settings_obj.get(snake))
+        .and_then(|v| v.as_bool())
+      {
+        *slot = v;
+      }
+    }
     if let Some(run_in_background) = settings_obj
       .get("runInBackground")
       .or_else(|| settings_obj.get("run_in_background"))
@@ -3135,6 +3166,7 @@ fn migrate_from_value(root: Value) -> Result<(AccountsStoreFile, bool), String> 
             reply_to_msg_id,
             reply_to_sender_name,
             reply_to_snippet,
+            activity_label: None,
           });
         }
       }

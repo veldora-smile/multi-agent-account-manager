@@ -83,6 +83,9 @@ export interface AppSettings {
   minimizeToTray: boolean;
   globalShortcut: string;
   autoApprove: boolean;
+  autoApproveSocialPost?: boolean;
+  autoApproveEmailSend?: boolean;
+  autoApproveCheckout?: boolean;
   // Stack v0.5.70 (tahap 5): absent in old snapshots = on.
   runInBackground?: boolean;
   isolateSameProxyKeepAlive: boolean;
@@ -369,6 +372,7 @@ export interface GroupChatMessage {
     size: number;
   }>;
   pendingApproval?: DirectApprovalRequest | null;
+  activityLabel?: string | null;
   // Stack v0.5.6 (item 6): swipe-to-reply quote stored on the user's message.
   replyToMsgId?: string | null;
   replyToSenderName?: string;

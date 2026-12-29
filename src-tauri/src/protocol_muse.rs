@@ -6718,6 +6718,146 @@ fn muse_patch_thread_url(
 /// exactly one of these strings.
 pub const MUSE_PROGRESS_CONN_DOWN: &str = "__STACK_CONN_DOWN__";
 pub const MUSE_PROGRESS_CONN_OK: &str = "__STACK_CONN_OK__";
+/// Stack v0.5.91: activity-label signal on the progress channel —
+/// "__STACK_ACTIVITY__:<label>" where label is a server-provided
+/// activity title/site (never reply text). Forwarders store it as the
+/// bubble's activity_label; an empty label clears it.
+pub const MUSE_PROGRESS_ACTIVITY_PREFIX: &str = "__STACK_ACTIVITY__:";
+
+/// Stack v0.5.91: a tool/browser presentation event in this turn's
+/// history window (proven shape, phone log 2026-12-29 19:23 WIB:
+/// delta.presentation text="Browser", payload.data keys include
+/// browser_task_id/status/display_status/title/current_site). The
+/// interim ack before it is a done=1 assistant message, so without
+/// this signal the poller closed the turn while the browser task was
+/// still running and the final reply was never pulled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MuseToolActivity {
+  pub seq: i64,
+  pub terminal: bool,
+  pub failed: bool,
+  /// Human label from the server (activity_title / title /
+  /// current_site / display text), truncated; empty when none.
+  pub label: String,
+  pub status: String,
+}
+
+fn muse_tool_status_terminal(status: &str) -> Option<bool> {
+  // Some(true)=failed terminal, Some(false)=ok terminal, None=active.
+  match status.trim().to_ascii_lowercase().as_str() {
+    "completed" | "complete" | "done" | "success" | "succeeded" | "finished" => Some(false),
+    "failed" | "failure" | "error" | "errored" | "cancelled" | "canceled" | "stopped"
+    | "aborted" | "timeout" | "timed_out" => Some(true),
+    _ => None,
+  }
+}
+
+/// Latest tool/browser presentation after the baseline, if any. Pure.
+pub fn muse_latest_tool_activity(
+  msgs: &[MuseHistoryMessage],
+  baseline: &MuseHistoryBaseline,
+) -> Option<MuseToolActivity> {
+  let mut best: Option<MuseToolActivity> = None;
+  for m in msgs {
+    if m.event_name != "delta.presentation" || m.is_user {
+      continue;
+    }
+    if m.seq_real && baseline.max_seq > 0 && m.seq <= baseline.max_seq {
+      continue;
+    }
+    if let Some(id) = &m.id {
+      if baseline.ids.contains(id) {
+        continue;
+      }
+    }
+    let data = m.payload.get("data");
+    let has_browser_task = data
+      .and_then(|d| d.get("browser_task_id"))
+      .is_some_and(|v| !v.is_null() && v.as_str().map(|t| !t.trim().is_empty()).unwrap_or(true));
+    let kind = m
+      .payload
+      .get("kind")
+      .and_then(|v| v.as_str())
+      .unwrap_or("")
+      .to_ascii_lowercase();
+    if !has_browser_task && !kind.contains("browser") && !kind.contains("tool") {
+      continue;
+    }
+    let get_str = |key: &str| -> String {
+      data
+        .and_then(|d| d.get(key))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string()
+    };
+    let status = {
+      let st = get_str("status");
+      if st.is_empty() { get_str("display_status") } else { st }
+    };
+    let term = muse_tool_status_terminal(&status);
+    let mut label = get_str("activity_title");
+    if label.is_empty() {
+      label = get_str("current_site");
+    }
+    if label.is_empty() {
+      label = get_str("title");
+    }
+    if label.is_empty() {
+      label = m.text.trim().to_string();
+    }
+    // Strip bidi isolates the server wraps hosts in (log: \u{2068}).
+    label = label
+      .chars()
+      .filter(|c| !matches!(c, '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'))
+      .collect::<String>()
+      .trim()
+      .chars()
+      .take(80)
+      .collect();
+    let cand = MuseToolActivity {
+      seq: if m.seq_real { m.seq } else { 0 },
+      terminal: term.is_some(),
+      failed: term == Some(true),
+      label,
+      status,
+    };
+    if best.as_ref().map(|b| cand.seq >= b.seq).unwrap_or(true) {
+      best = Some(cand);
+    }
+  }
+  best
+}
+
+/// Stack v0.5.91: hold the turn open while a tool/browser task is
+/// still active AND no assistant text has landed after it. A final
+/// text after the tool event closes the turn even if the tool status
+/// never flipped terminal (stale status must not hang the turn).
+/// Pure, harness-tested.
+pub fn muse_should_hold_for_tool(
+  msgs: &[MuseHistoryMessage],
+  baseline: &MuseHistoryBaseline,
+) -> Option<MuseToolActivity> {
+  let act = muse_latest_tool_activity(msgs, baseline)?;
+  if act.terminal {
+    return None;
+  }
+  let text_after = msgs.iter().any(|m| {
+    !m.is_user
+      && m.event_name != "delta.presentation"
+      && muse_is_assistant_role(&m.role)
+      && !m.text.trim().is_empty()
+      && m.seq_real
+      && act.seq > 0
+      && m.seq > act.seq
+      && !(baseline.max_seq > 0 && m.seq <= baseline.max_seq)
+  });
+  if text_after {
+    None
+  } else {
+    Some(act)
+  }
+}
 
 /// Stack v0.5.30 (D7): is this history-fetch failure a TRANSPORT
 /// failure (dead Noise connection / sick gateway) rather than a rate
@@ -6754,7 +6894,7 @@ async fn poll_muse_side_chat_reply(
   // poller then derives the anchor from the text arms + seq fallback).
   known_prompt_seq: Option<i64>,
   progress_tx: &Option<tokio::sync::mpsc::UnboundedSender<String>>,
-  deadline: tokio::time::Instant,
+  mut deadline: tokio::time::Instant,
   stream_sid: u64,
   log_ctx: MusePollLogCtx,
 ) -> ProtocolOutcome<ProtocolReply> {
@@ -6842,6 +6982,13 @@ async fn poll_muse_side_chat_reply(
   // last fetched window, for the fallback arm (msgs is out of scope
   // there).
   let mut last_extra_texts: Vec<String> = Vec::new();
+  // Stack v0.5.91: tool/browser activity state — probe-log dedup,
+  // last label sent to the UI, and the hold cap (a browser task may
+  // run ~6 min past the interim ack; the 240 s deadline alone would
+  // close the turn before the final reply).
+  let mut tool_probe_logged: HashSet<String> = HashSet::new();
+  let mut last_activity_sent = String::new();
+  let hold_cap = poll_started_at + Duration::from_secs(900);
   loop {
     if tokio::time::Instant::now() >= deadline {
       break;
@@ -7001,6 +7148,68 @@ async fn poll_muse_side_chat_reply(
         continue;
       }
     };
+    // Stack v0.5.91 (probe Tahap 2 + status): log every new
+    // presentation event's name/kind/status/title/site once (values
+    // are server activity labels, no secrets), forward the activity
+    // label to the bubble, and extend the deadline while a tool task
+    // is active (capped at hold_cap).
+    {
+      for m in &msgs {
+        if m.event_name != "delta.presentation" || m.is_user {
+          continue;
+        }
+        if m.seq_real && baseline.max_seq > 0 && m.seq <= baseline.max_seq {
+          continue;
+        }
+        let data = m.payload.get("data");
+        let g = |k: &str| {
+          data
+            .and_then(|d| d.get(k))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .chars()
+            .take(60)
+            .collect::<String>()
+        };
+        let kind = m
+          .payload
+          .get("kind")
+          .and_then(|v| v.as_str())
+          .unwrap_or("")
+          .to_string();
+        let key = format!("{}:{}:{}:{}", m.seq, kind, g("status"), g("display_status"));
+        if tool_probe_logged.insert(key) {
+          crate::diag_log::diag_log(&format!(
+            "[muse-activity] presentation seq={} kind={} status={:?} display_status={:?} title={:?} site={:?} text={:?} (sid={})",
+            m.seq,
+            kind,
+            g("status"),
+            g("display_status"),
+            g("activity_title"),
+            g("current_site"),
+            m.text.chars().take(60).collect::<String>(),
+            log_ctx.sid8
+          ));
+        }
+      }
+      if let Some(act) = muse_should_hold_for_tool(&msgs, baseline) {
+        let extended = (tokio::time::Instant::now() + Duration::from_secs(240)).min(hold_cap);
+        if extended > deadline {
+          deadline = extended;
+        }
+        if act.label != last_activity_sent {
+          last_activity_sent = act.label.clone();
+          if let Some(ref tx) = progress_tx {
+            let _ = tx.send(format!("{MUSE_PROGRESS_ACTIVITY_PREFIX}{}", act.label));
+          }
+        }
+      } else if !last_activity_sent.is_empty() {
+        last_activity_sent.clear();
+        if let Some(ref tx) = progress_tx {
+          let _ = tx.send(MUSE_PROGRESS_ACTIVITY_PREFIX.to_string());
+        }
+      }
+    }
     // Stack v0.5.14 (P1-6): STREAM PRIMARY — drain this turn's stream
     // POST live deltas. The history fetch's unary_json reads every
     // pending frame and pushes non-target frames into queued_sub_lines;
@@ -7264,6 +7473,19 @@ async fn poll_muse_side_chat_reply(
       }
     } else {
       stable_polls += 1;
+    }
+    // Stack v0.5.91: an interim ack (done=1) followed by an active
+    // browser/tool presentation is NOT the final reply — keep
+    // polling (interim already streamed to the bubble) until a text
+    // lands after the tool event, the tool goes terminal, or the
+    // (extended) deadline passes; the timeout fallback then returns
+    // the interim and the extended late sweep pulls the final.
+    if (cand.done || stable_polls >= 2)
+      && muse_should_hold_for_tool(&msgs, baseline).is_some()
+      && tokio::time::Instant::now() < deadline
+    {
+      stable_polls = 0;
+      continue;
     }
     if cand.done || stable_polls >= 2 {
       // Stack v0.5.22 (F2): MULTI-BUBBLE — the reply is not one text.
@@ -7947,6 +8169,10 @@ pub struct LateSweepResult {
   pub media: Vec<GroupMediaAttachment>,
   pub texts: Vec<String>,
   pub fetch_failed: bool,
+  /// Stack v0.5.91: a tool/browser task in this round is still
+  /// active — the caller keeps sweeping (the final reply has not
+  /// landed yet).
+  pub tool_active: bool,
 }
 
 /// Stack v0.5.25 (F6): the sweep window for ONE round — the messages
@@ -8056,6 +8282,7 @@ async fn sweep_late_side_chat_media_with_conn(
     media: Vec::new(),
     texts: Vec::new(),
     fetch_failed,
+    tool_active: false,
   };
   let sid = session_id.trim();
   if sid.is_empty() || cookie_header.trim().is_empty() {
@@ -8145,6 +8372,7 @@ async fn sweep_late_side_chat_media_with_conn(
     media,
     texts,
     fetch_failed: false,
+    tool_active: muse_should_hold_for_tool(&msgs, &baseline).is_some(),
   }
 }
 
@@ -8171,6 +8399,7 @@ pub async fn sweep_late_side_chat_media(
     media: Vec::new(),
     texts: Vec::new(),
     fetch_failed,
+    tool_active: false,
   };
   if cookie_header.trim().is_empty() || session_id.trim().is_empty() {
     return empty(false);
@@ -10799,6 +11028,69 @@ pub async fn resolve_approval_and_resume(
 
 #[cfg(test)]
 mod tests {
+  // Stack v0.5.91: interim ack + active browser presentation holds
+  // the turn; final text after the tool event or a terminal tool
+  // status releases it.
+  fn tool_msg(seq: i64, status: &str) -> MuseHistoryMessage {
+    MuseHistoryMessage {
+      seq,
+      seq_real: true,
+      role: "assistant".to_string(),
+      text: "Browser".to_string(),
+      parts: Vec::new(),
+      done: false,
+      id: Some(format!("browser-{seq}")),
+      is_user: false,
+      event_name: "delta.presentation".to_string(),
+      reply_to: None,
+      text_src: String::new(),
+      has_preview_url: false,
+      payload: serde_json::json!({"kind":"browser","data":{"browser_task_id":"t1","status":status,"current_site":"www.swisstransfer.com"}}),
+      resources: Value::Null,
+    }
+  }
+  fn text_msg(seq: i64, text: &str) -> MuseHistoryMessage {
+    MuseHistoryMessage {
+      seq,
+      seq_real: true,
+      role: "assistant".to_string(),
+      text: text.to_string(),
+      parts: Vec::new(),
+      done: true,
+      id: Some(format!("m{seq}")),
+      is_user: false,
+      event_name: "message.assistant".to_string(),
+      reply_to: None,
+      text_src: String::new(),
+      has_preview_url: false,
+      payload: Value::Null,
+      resources: Value::Null,
+    }
+  }
+  #[test]
+  fn muse_tool_hold_interim_then_final() {
+    let base = MuseHistoryBaseline::from_max_seq(3100);
+    let interim = vec![text_msg(3104, "lagi kuupload"), tool_msg(3105, "working")];
+    let act = muse_should_hold_for_tool(&interim, &base).expect("hold");
+    assert_eq!(act.label, "www.swisstransfer.com");
+    let final_msgs = vec![
+      text_msg(3104, "lagi kuupload"),
+      tool_msg(3105, "working"),
+      text_msg(3110, "Sudah, host baru file.io"),
+    ];
+    assert!(muse_should_hold_for_tool(&final_msgs, &base).is_none());
+    let failed = vec![text_msg(3104, "lagi kuupload"), tool_msg(3105, "failed")];
+    assert!(muse_should_hold_for_tool(&failed, &base).is_none());
+    assert!(muse_latest_tool_activity(&failed, &base).unwrap().failed);
+    // Old tool event at/below baseline never holds a new turn.
+    let old = vec![tool_msg(3090, "working"), text_msg(3104, "halo")];
+    assert!(muse_should_hold_for_tool(&old, &base).is_none());
+    // Fast final with media presentation (no browser task) no hold.
+    let mut media_pres = tool_msg(3105, "working");
+    media_pres.payload = serde_json::json!({"kind":"presentation","data":{}});
+    let fast = vec![text_msg(3104, "Sudah"), media_pres];
+    assert!(muse_should_hold_for_tool(&fast, &base).is_none());
+  }
   use super::*;
 
   #[test]

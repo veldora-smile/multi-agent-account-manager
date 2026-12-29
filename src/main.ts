@@ -92,6 +92,101 @@ declare const __STACK_VERSION__: string;
 const TELEGRAM_COMMUNITY_URL = "https://t.me/A_FROOGIES";
 const STACK_GITHUB_URL = "https://github.com/veldora-smile/multi-agent-account-manager";
 
+/** Stack v0.5.91: one-time welcome popup (new + existing users) —
+ * transparent chibi character with the splash wave-in animation,
+ * Star on GitHub + Join @A_FROOGIES. Pure display layer outside #app
+ * (like the splash): it never touches turn/approval/media logic,
+ * waits until the app is fully open with no modal and no turn in
+ * flight, and "Don't show again" (or Star/Join) persists in
+ * localStorage. "Later" only dismisses this launch. */
+const WELCOME_POPUP_KEY = "maam.welcomePopupDone";
+let welcomePopupScheduled = false;
+function maybeShowWelcomePopup(attempt = 0): void {
+  if (welcomePopupScheduled && attempt === 0) return;
+  welcomePopupScheduled = true;
+  try {
+    if (localStorage.getItem(WELCOME_POPUP_KEY)) return;
+  } catch {
+    return;
+  }
+  const busy =
+    !snapshot ||
+    modal.kind !== "none" ||
+    document.querySelector(".launch-splash") !== null ||
+    snapshot.groupChats.some((g) =>
+      g.messages.some(
+        (m) =>
+          m.status === "sending" ||
+          m.status === "streaming" ||
+          m.status === "waiting_approval"
+      )
+    );
+  if (busy) {
+    if (attempt < 30) {
+      window.setTimeout(() => maybeShowWelcomePopup(attempt + 1), 2000);
+    }
+    return;
+  }
+  const reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const el = document.createElement("div");
+  el.className = "welcome-popup-backdrop";
+  el.innerHTML =
+    '<div class="welcome-popup" role="dialog" aria-modal="true">' +
+    '<img class="welcome-popup-icon" src="/stack-splash-wave.png" alt="" />' +
+    `<div class="welcome-popup-title">${escapeHtml(t("欢迎使用 Stack"))}</div>` +
+    '<div class="welcome-popup-tagline">your agents, one place</div>' +
+    `<div class="welcome-popup-desc">${escapeHtml(t("支持 Stack：给 GitHub 仓库点 Star，或加入 Telegram 频道获取更新。"))}</div>` +
+    `<button class="welcome-popup-btn primary" type="button" data-welcome="star">★ ${escapeHtml(t("在 GitHub 点 Star"))}</button>` +
+    `<button class="welcome-popup-btn" type="button" data-welcome="join">${escapeHtml(t("加入 @A_FROOGIES"))}</button>` +
+    '<div class="welcome-popup-row">' +
+    `<button class="welcome-popup-link" type="button" data-welcome="later">${escapeHtml(t("以后再说"))}</button>` +
+    `<button class="welcome-popup-link" type="button" data-welcome="never">${escapeHtml(t("不再显示"))}</button>` +
+    "</div></div>";
+  document.body.appendChild(el);
+  let closed = false;
+  const close = (done: boolean) => {
+    if (closed) return;
+    closed = true;
+    if (done) {
+      try {
+        localStorage.setItem(WELCOME_POPUP_KEY, "1");
+      } catch {
+        /* storage unavailable */
+      }
+    }
+    el.classList.add("welcome-popup-out");
+    window.setTimeout(() => el.remove(), reduced ? 60 : 200);
+    document.removeEventListener("keydown", onKey, true);
+  };
+  const onKey = (e: KeyboardEvent) => {
+    if (e.key === "Escape" || e.key === "GoBack") {
+      e.preventDefault();
+      e.stopPropagation();
+      close(false);
+    }
+  };
+  document.addEventListener("keydown", onKey, true);
+  el.addEventListener("pointerdown", (e) => {
+    if (e.target === el) close(false);
+  });
+  el.querySelectorAll<HTMLButtonElement>("[data-welcome]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const action = btn.dataset.welcome;
+      if (action === "star") {
+        void invoke("open_external_url", { url: STACK_GITHUB_URL }).catch(() => {});
+        close(true);
+      } else if (action === "join") {
+        void invoke("open_external_url", { url: TELEGRAM_COMMUNITY_URL }).catch(() => {});
+        close(true);
+      } else if (action === "never") {
+        close(true);
+      } else {
+        close(false);
+      }
+    });
+  });
+}
+
 type AccountDraft = {
   draft: string;
   proxyDraft: string;
@@ -495,6 +590,9 @@ interface SettingsModalState {
   minimizeToTray: boolean;
   globalShortcut: string;
   autoApprove: boolean;
+  autoApproveSocialPost: boolean;
+  autoApproveEmailSend: boolean;
+  autoApproveCheckout: boolean;
   runInBackground: boolean;
   isolateSameProxyKeepAlive: boolean;
   silentSyncIntervalMins: number;
@@ -16472,6 +16570,24 @@ function renderModal(state: ManagerSnapshot, provider: ProviderInfo): string {
           </label>
           <div class="modal-hint">${isMobile ? t("开启后，单聊/群聊协议模式的工具授权请求将自动允许，并跳过删除/退出/支付等高危操作。") : t("开启后，单聊/群聊协议模式与保活网页的工具授权请求将自动允许，并跳过删除/退出/支付等高危操作。")}</div>
           <div class="modal-hint auto-approve-risk">${t("自动审批会用已登录的账号自动轮询审批——账号可能被系统标记，仅在你了解风险时开启。")}</div>
+          <div class="setting-field">
+            <div class="setting-field-head">
+              <span class="modal-desc">${tHtml("高级自动审批")}</span>
+            </div>
+            <div class="modal-hint">${tHtml("默认关闭：以下卡片仍需手动确认。开启后将一并自动允许。")}</div>
+            <label class="setting-row" for="modal-auto-approve-social-checkbox">
+              <span class="setting-label">${tHtml("自动允许社交媒体发帖")}</span>
+              <input id="modal-auto-approve-social-checkbox" class="setting-checkbox" type="checkbox" ${modal.autoApproveSocialPost ? "checked" : ""} ${saving || !modal.autoApprove ? "disabled" : ""} />
+            </label>
+            <label class="setting-row" for="modal-auto-approve-email-checkbox">
+              <span class="setting-label">${tHtml("自动允许发送邮件")}</span>
+              <input id="modal-auto-approve-email-checkbox" class="setting-checkbox" type="checkbox" ${modal.autoApproveEmailSend ? "checked" : ""} ${saving || !modal.autoApprove ? "disabled" : ""} />
+            </label>
+            <label class="setting-row" for="modal-auto-approve-checkout-checkbox">
+              <span class="setting-label">${tHtml("自动允许结账/付款")}</span>
+              <input id="modal-auto-approve-checkout-checkbox" class="setting-checkbox" type="checkbox" ${modal.autoApproveCheckout ? "checked" : ""} ${saving || !modal.autoApprove ? "disabled" : ""} />
+            </label>
+          </div>
           ${isMobile ? `
           <label class="setting-row" for="modal-run-in-background-checkbox">
             <span class="setting-label">${tHtml("在后台继续运行")}</span>
@@ -20844,6 +20960,9 @@ function settingsDraftSnapshot(m: SettingsModalState): string {
     minimizeToTray: m.minimizeToTray,
     globalShortcut: m.globalShortcut.trim(),
     autoApprove: m.autoApprove,
+    autoApproveSocialPost: m.autoApproveSocialPost,
+    autoApproveEmailSend: m.autoApproveEmailSend,
+    autoApproveCheckout: m.autoApproveCheckout,
     runInBackground: m.runInBackground,
     isolateSameProxyKeepAlive: m.isolateSameProxyKeepAlive,
     silentSyncIntervalMins: m.silentSyncIntervalMins,
@@ -22889,6 +23008,26 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                         : msg.status === "error"
                           ? `<span class="group-status-pill err">${tHtml("发送受阻")}</span>`
                           : "";
+            // Stack v0.5.91: honest activity line under the member
+            // name — only real signals (status, approval summary,
+            // server activity label), never a guessed stage.
+            const activityText =
+              msg.status === "waiting_approval" && msg.pendingApproval
+                ? t(
+                    "等待授权：{0}",
+                    (msg.pendingApproval.summary || "").slice(0, 80)
+                  )
+                : (msg.status === "streaming" || msg.status === "sending") &&
+                    (msg.content.trim() || msg.activityLabel)
+                  ? msg.activityLabel
+                    ? t("正在工作：{0}", msg.activityLabel)
+                    : t("正在工作…")
+                  : msg.status === "error" && msg.content.trim()
+                    ? t("失败 — 查看错误卡")
+                    : "";
+            const activityLineHtml = activityText
+              ? `<div class="group-activity-line">${escapeHtml(activityText)}${thinkingDotsHtml()}</div>`
+              : "";
             const stagePill = msg.stageLabel
               ? `<span class="group-stage-pill">${escapeHtml(localizeStageLabel(msg.stageLabel))}</span>`
               : "";
@@ -23034,6 +23173,7 @@ function renderGroupRightStage(state: ManagerSnapshot): string {
                     ${collapseAgainBtnHtml}
                     ${statusPill}
                   </div>
+                  ${activityLineHtml}
                   <div class="group-bubble assistant ${msg.status === "needs_auth" || msg.status === "waiting_approval" ? "needs-auth" : msg.status === "error" ? "has-error" : ""}">
                     ${bodyContent}
                     ${relayEndNoticeHtml(msg)}
@@ -30197,6 +30337,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       minimizeToTray: state.settings.minimizeToTray,
       globalShortcut: state.settings.globalShortcut,
       autoApprove: Boolean(state.settings.autoApprove),
+      autoApproveSocialPost: Boolean(state.settings.autoApproveSocialPost),
+      autoApproveEmailSend: Boolean(state.settings.autoApproveEmailSend),
+      autoApproveCheckout: Boolean(state.settings.autoApproveCheckout),
       runInBackground: state.settings.runInBackground ?? true,
       isolateSameProxyKeepAlive: state.settings.isolateSameProxyKeepAlive ?? true,
       silentSyncIntervalMins: state.settings.silentSyncIntervalMins ?? 15,
@@ -33640,6 +33783,22 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     }
   });
 
+  document.querySelector<HTMLInputElement>("#modal-auto-approve-social-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.autoApproveSocialPost = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+  document.querySelector<HTMLInputElement>("#modal-auto-approve-email-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.autoApproveEmailSend = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+  document.querySelector<HTMLInputElement>("#modal-auto-approve-checkout-checkbox")?.addEventListener("change", (ev) => {
+    if (modal.kind === "settings") {
+      modal.autoApproveCheckout = (ev.currentTarget as HTMLInputElement).checked;
+    }
+  });
+
   document.querySelector<HTMLInputElement>("#modal-run-in-background-checkbox")?.addEventListener("change", (ev) => {
     if (modal.kind === "settings") {
       modal.runInBackground = (ev.currentTarget as HTMLInputElement).checked;
@@ -34961,6 +35120,9 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           minimizeToTray: currentModal.minimizeToTray,
           globalShortcut: currentModal.globalShortcut.trim(),
           autoApprove: currentModal.autoApprove,
+          autoApproveSocialPost: currentModal.autoApproveSocialPost,
+          autoApproveEmailSend: currentModal.autoApproveEmailSend,
+          autoApproveCheckout: currentModal.autoApproveCheckout,
           runInBackground: currentModal.runInBackground,
           isolateSameProxyKeepAlive: currentModal.isolateSameProxyKeepAlive,
           silentSyncIntervalMins: currentModal.silentSyncIntervalMins,
@@ -36916,6 +37078,8 @@ async function bootstrap(): Promise<void> {
 
   acceptSnapshot(await invoke<ManagerSnapshot>("get_manager_state"));
   if (!snapshot) return;
+  // Stack v0.5.91: welcome popup once the app is fully open.
+  window.setTimeout(() => maybeShowWelcomePopup(), 1600);
   document.documentElement.dataset.platform = snapshot.platform;
   syncAndroidDocumentZoom(clampUiZoomPercent(snapshot.settings.uiZoomPercent));
   applyTheme();
