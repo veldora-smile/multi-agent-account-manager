@@ -564,6 +564,7 @@ fn extract_hark_pending_approval_inner(
               command: None,
               destination: None,
               approval_type: None,
+              policy_subject: None,
               summary,
               options,
             });

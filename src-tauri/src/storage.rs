@@ -1378,6 +1378,12 @@ pub struct DirectApprovalRequest {
   pub destination: Option<String>,
   #[serde(default, skip_serializing_if = "Option::is_none")]
   pub approval_type: Option<String>,
+  /// Stack v0.5.90: Muse permission type (`policySubject`, e.g.
+  /// `connector.gmail.users.messages.send`), kept so the
+  /// social-post/email-send auto-approve exception can recognize
+  /// the card from structured data, not only its text.
+  #[serde(default, skip_serializing_if = "Option::is_none")]
+  pub policy_subject: Option<String>,
   pub summary: String,
   #[serde(default)]
   pub options: Vec<DirectApprovalOption>,

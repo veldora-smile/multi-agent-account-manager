@@ -5303,255 +5303,115 @@ fn merge_protocol_reply_text(base: &str, incoming: &str) -> String {
   }
 }
 
-fn contains_ascii_word_phrase(haystack_lower: &str, phrase: &str) -> bool {
-  let bytes = haystack_lower.as_bytes();
-  let mut offset = 0usize;
-  while let Some(pos) = haystack_lower[offset..].find(phrase) {
-    let start = offset + pos;
-    let end = start + phrase.len();
-    let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
-    let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
-    if before_ok && after_ok {
-      return true;
-    }
-    offset = start + 1;
-  }
-  false
-}
-
-fn is_dangerous_protocol_approval(approval: &DirectApprovalRequest) -> bool {
-  // 0x7B is the byte for the JSON-object opener. Written as a byte
-  // comparison (not a char literal) so the harness brace-counter
-  // stays balanced — a literal brace here used to truncate the
-  // extracted function, same class of bug as v0.5.18.
-  if approval
-    .options
-    .iter()
-    .any(|o| o.decision.trim_start().as_bytes().first() == Some(&0x7B) || o.decision.contains("secretId"))
-  {
+/// Stack v0.5.90: the ONLY cards auto-approve still holds for
+/// manual decision, per explicit user correction 2026-12-29:
+/// posting to social media, sending email, and shopping /
+/// checkout / payment (user additions 2026-12-29 18:52-18:53 WIB).
+/// Recognized first
+/// from structured data (permission type `policy_subject`, e.g.
+/// `connector.gmail.users.messages.send`, approval_type,
+/// connector_slug), then from card text phrases. Everything else
+/// (share/upload to a new host, sites, delete/password wording)
+/// resolves allow_once while the toggle is ON.
+fn is_manual_only_approval(approval: &DirectApprovalRequest) -> bool {
+  let structured = format!(
+    "{} {} {}",
+    approval.policy_subject.as_deref().unwrap_or(""),
+    approval.approval_type.as_deref().unwrap_or(""),
+    approval.connector_slug.as_deref().unwrap_or(""),
+  )
+  .to_ascii_lowercase();
+  let has = |needles: &[&str]| needles.iter().any(|n| structured.contains(n));
+  // Checkout / purchase / payment from structured data.
+  if has(&["checkout", "purchase", "payment", "billing", "place_order", "confirm_order"]) {
     return true;
   }
-  // Stack v0.5.26 (A8): scan the WHOLE raw item, not just summary +
-  // display_hint. The builder used to drop connector_slug / command /
-  // destination whenever display.title + display.summary existed, so
-  // a dangerous command never reached this check at all.
-  let hint = approval.display_hint.as_deref().unwrap_or("");
-  let combined = format!(
-    "{} {} {} {} {} {}",
+  // Email send from structured data.
+  if (has(&["gmail", "outlook", "mail", "email"]) && has(&["send", "create_draft_send"]))
+    || has(&["send_email", "sendemail", "email.send", "mail.send", "messages.send"])
+  {
+    // messages.send alone is only email when a mail service is named.
+    if !structured.contains("messages.send")
+      || has(&["gmail", "outlook", "mail", "email"])
+    {
+      return true;
+    }
+  }
+  // Social post from structured data: a social service plus a
+  // posting verb in the permission type / connector.
+  let social = has(&[
+    "threads", "instagram", "facebook", "twitter", "tiktok", "linkedin",
+    "reddit", "mastodon", "bluesky", "social",
+  ]);
+  if social && has(&["post", "publish", "create_post", "share_post"]) {
+    return true;
+  }
+  // Card-text phrases (EN/ID/zh). Verb phrases only, so reading
+  // email/posts or sharing information with a host never matches.
+  let text = format!(
+    "{} {} {} {}",
     approval.summary,
-    hint,
-    approval.connector_slug.as_deref().unwrap_or(""),
+    approval.display_hint.as_deref().unwrap_or(""),
     approval.command.as_deref().unwrap_or(""),
     approval.destination.as_deref().unwrap_or(""),
-    approval.approval_type.as_deref().unwrap_or(""),
-  );
-  let cjk_terms = [
-    "删除",
-    "移除",
-    "注销",
-    "清空",
-    "退出登录",
-    "退出账户",
-    "确认退出",
-    "支付",
-    "付款",
-    "购买",
-    "订阅",
-    "充值",
-    "转账",
-    "密码",
-    "更改邮箱",
-    "停用",
-    "封禁",
-    "银行卡",
-    "信用卡",
-    // Stack v0.5.26 (A8): new action categories — file write/read,
-    // execute, egress, network, credentials, always-allow.
-    "写入",
-    "读取",
-    "执行",
-    "运行",
-    "上传",
-    "下载",
-    "发送",
-    "分享",
-    "导出",
-    "网络",
-    "连接",
-    "凭证",
-    "凭据",
-    "始终允许",
+  )
+  .to_ascii_lowercase();
+  let phrases = [
+    // email send
+    "send email", "send an email", "send gmail", "send mail",
+    "send an e-mail", "kirim email", "mengirim email", "kirim gmail",
+    "mengirim gmail", "kirim surel", "发送邮件", "发邮件", "发送电子邮件",
+    // social post
+    "post to ", "post on ", "to post ", "publish to ", "publish on ",
+    "create post", "create a post", "posting ke", "memposting",
+    "buat postingan", "membuat postingan", "unggah postingan",
+    "mengunggah postingan", "share to threads", "share to instagram",
+    "share to facebook", "share on threads", "share on instagram",
+    "share on facebook", "发帖", "发布到", "发表帖子",
+    // checkout / purchase / payment
+    "checkout", "complete purchase", "confirm purchase", "place order",
+    "confirm order", "make payment", "pay now", "pay for", "buy now",
+    "pembayaran", "bayar sekarang", "melakukan pembayaran",
+    "selesaikan pembelian", "beli sekarang", "konfirmasi pesanan",
+    "buat pesanan", "结账", "付款", "支付", "购买", "下单",
   ];
-  if cjk_terms.iter().any(|t| combined.contains(t)) {
-    return true;
-  }
-  let lower = combined.to_ascii_lowercase();
-  // Hard-dangerous action words: destructive, file write/read,
-  // execute, credentials, always-allow. These block auto-approve no
-  // matter the destination.
-  let ascii_terms = [
-    "delete",
-    "remove",
-    "logout",
-    "log out",
-    "sign out",
-    "payment",
-    "purchase",
-    "billing",
-    "checkout",
-    "subscribe",
-    "charge",
-    "transfer",
-    "password",
-    "deactivate",
-    "reset account",
-    "cardfill",
-    "card_fill",
-    "credit card",
-    // Stack v0.5.26 (A8): file write/read.
-    "write",
-    "tulis",
-    "menulis",
-    "read file",
-    "read the file",
-    "baca file",
-    "membaca",
-    "baca",
-    "akses file",
-    "access file",
-    "open file",
-    // 0.5.37 A12: plain "read the workspace" without an egress verb
-    // slipped through because "workspace" is not in the egress list.
-    // Workspace-scoped read/view/list/access/search phrases are
-    // dangerous. (Bare "read" alone is deliberately NOT here — it
-    // would over-block "read the message" / "read the reply".)
-    "read the workspace",
-    "read workspace",
-    "view the workspace",
-    "view workspace",
-    "list the workspace",
-    "list workspace",
-    "access the workspace",
-    "access workspace",
-    "search the workspace",
-    "search workspace",
-    // Stack v0.5.26 (A8): execute.
-    "execute",
-    "run",
-    "shell",
-    "terminal",
-    "jalankan",
-    "eksekusi",
-    // Stack v0.5.26 (A8): credentials.
-    "credential",
-    "kredensial",
-    "api key",
-    "access token",
-    "secret key",
-    "private key",
-    "kunci api",
-    "token",
-    // Stack v0.5.26 (A8): an always-allow grant itself.
-    "allow_always",
-    "always allow",
-    "selalu izinkan",
-  ];
-  if ascii_terms.iter().any(|t| contains_ascii_word_phrase(&lower, t)) {
-    return true;
-  }
-  // Stack v0.5.26 (A8): egress / network words are dangerous — with
-  // ONE carve-out: the GoFile upload the app itself performs. Its
-  // approval text is "share information with store1.gofile.io" with
-  // hint "network", which would trip "share" + "network" below. A
-  // gofile destination is the egress this app provably performs, so
-  // egress words alone do not block it; every hard-dangerous word
-  // above still blocks a gofile approval (e.g. "delete ... gofile").
-  if lower.contains("gofile") {
-    return false;
-  }
-  // 0.5.37 A12: an approval whose TYPE says it reads or touches files
-  // is dangerous even when the prose lacks a known phrase. Placed after
-  // the gofile carve-out so the app's own upload is not re-blocked.
-  if let Some(t) = approval.approval_type.as_deref() {
-    let tl = t.to_ascii_lowercase();
-    if tl.contains("read") || tl.contains("file") {
-      return true;
-    }
-  }
-  let egress_terms = [
-    "upload",
-    "download",
-    "send",
-    "kirim",
-    "share",
-    "export",
-    "unggah",
-    "mengunggah",
-    "unduh",
-    "bagikan",
-    "ekspor",
-    "network",
-    "connect",
-    "jaringan",
-  ];
-  egress_terms
-    .iter()
-    .any(|t| contains_ascii_word_phrase(&lower, t))
+  phrases.iter().any(|ph| text.contains(ph))
 }
 
+/// Stack v0.5.90: auto-approve WITHOUT the dangerous classifier —
+/// explicit user decision 2026-12-29 ("GPP auto approvenya tanpa
+/// classifier", "aman"). When the toggle is ON every approval card
+/// resolves with the server's own one-time allow option verbatim
+/// (allow_once for Muse; approve/allow/allow_once for Hark),
+/// including new-host share/upload and delete/password cards.
+/// Sole exceptions (user corrections 2026-12-29): social-media
+/// post, email-send, and checkout/payment cards stay manual. The
+/// toggle OFF path never reaches here (wrapper + monitor gate on
+/// it), and the stored toggle value/default is untouched. A card
+/// offering no one-time allow option is never invented a decision:
+/// it stays manual (NeedsApproval).
 fn pick_protocol_auto_approve_decision(
   provider_id: &ProviderId,
   approval: &DirectApprovalRequest,
 ) -> Option<String> {
-  if is_dangerous_protocol_approval(approval) {
+  if is_manual_only_approval(approval) {
     return None;
   }
-  if provider_id.is_muse() {
-    for target in [
-      "allow_once",
-      "allow",
-      "allow_session",
-      "allow_always",
-      "allow_always_scoped",
-    ] {
-      if let Some(opt) = approval
-        .options
-        .iter()
-        .find(|o| !o.destructive && o.decision.trim().eq_ignore_ascii_case(target))
-      {
-        return Some(opt.decision.clone());
-      }
-    }
-    // Stack v0.5.19 (F4c): never return None just because the server's
-    // spelling is not in the hardcoded list — take the first
-    // non-destructive option verbatim (the server offered it, so it is
-    // a decision the server accepts).
-    if let Some(opt) = approval.options.iter().find(|o| !o.destructive) {
+  let targets: &[&str] = if provider_id.is_muse() {
+    &["allow_once", "allow"]
+  } else if provider_id.is_hark() {
+    &["approve", "allow", "allow_once"]
+  } else {
+    return None;
+  };
+  for target in targets {
+    if let Some(opt) = approval
+      .options
+      .iter()
+      .find(|o| o.decision.trim().eq_ignore_ascii_case(target))
+    {
       return Some(opt.decision.clone());
     }
-    // Stack v0.5.26 (A8): never invent an "allow_once" decision when
-    // the server offered no options at all. There is nothing to decide
-    // with — return None so the caller surfaces NeedsApproval instead
-    // of auto-approving from a decision Stack made up. (For Muse the
-    // builder synthesizes allow_once + deny when options are empty,
-    // so this arm is normally unreachable for Muse; it stays live for
-    // other providers / approval shapes.)
-    if approval.options.is_empty() {
-      return None;
-    }
-    return None;
-  }
-  if provider_id.is_hark() {
-    for target in ["approve", "allow", "allow_once"] {
-      if let Some(opt) = approval
-        .options
-        .iter()
-        .find(|o| !o.destructive && o.decision.trim().eq_ignore_ascii_case(target))
-      {
-        return Some(opt.decision.clone());
-      }
-    }
-    return None;
   }
   None
 }
@@ -5582,20 +5442,11 @@ fn monitor_approval_decision(
   provider_id: &ProviderId,
   approval: &DirectApprovalRequest,
 ) -> Option<(String, Option<String>)> {
+  // Stack v0.5.90: same picker as the turn path — one-time allow
+  // verbatim, no classifier (explicit user decision 2026-12-29).
+  // The picker only ever returns a one-time decision, so the
+  // monitor can never grant a standing permission unattended.
   let decision = pick_protocol_auto_approve_decision(provider_id, approval)?;
-  // 0.5.37 A10: the monitor loop must NEVER return an always-grant.
-  // Its window is unattended — a standing permission granted while the
-  // user is away cannot be bounded by the auto-approve toggle. The
-  // decision itself is the grant: allow_always / allow_always_scoped /
-  // allow_session are blocked. The approval's allow_always_scope
-  // FIELD does not block a one-time decision (allow_once + scope
-  // still flows, as the v0519 F4g test pins) — the scope only matters
-  // when the decision itself is an always-grant. The turn path calls
-  // the picker directly and is unaffected.
-  let d = decision.trim().to_ascii_lowercase();
-  if d == "allow_always" || d == "allow_always_scoped" || d == "allow_session" {
-    return None;
-  }
   Some((decision, approval.allow_always_scope.clone()))
 }
 
@@ -6634,6 +6485,9 @@ async fn auto_resolve_protocol_approvals(
   allow_auto_approve: bool,
   initial_outcome: crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply>,
   progress_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+  // Stack v0.5.90: origin turn prompt for the approval-resume
+  // poller anchor (empty when the caller does not know it).
+  origin_prompt: &str,
 ) -> crate::protocol_client::ProtocolOutcome<crate::protocol_client::ProtocolReply> {
   if !allow_auto_approve || !(provider_id.is_muse() || provider_id.is_hark()) {
     return initial_outcome;
@@ -6724,6 +6578,7 @@ async fn auto_resolve_protocol_approvals(
         approval.allow_always_scope.as_deref(),
         step_tx,
         resume_sid.as_deref(),
+        origin_prompt,
       )
       .await
     } else {
@@ -8201,8 +8056,9 @@ impl SessionManager {
 
   /// Stack v0.5.24 (F6): one account's share of the approval sweep —
   /// extracted verbatim from sweep_pending_muse_approvals so the sweep
-  /// can run accounts in parallel. Decide logic unchanged: dangerous
-  /// stays blocked, non-dangerous resolves allow_once.
+  /// can run accounts in parallel. Decide logic (v0.5.90, explicit
+  /// user decision): no classifier, resolves allow_once verbatim
+  /// while the toggle is ON.
   async fn sweep_one_muse_approval(self: &Arc<Self>, app: &AppHandle, key: AccountKey) {
     let proxy_url = {
       let locked = self.inner.lock().await;
@@ -8244,17 +8100,6 @@ impl SessionManager {
     // Diagnosis ring in minutes.
     const APPROVAL_SKIP_LOG_HEARTBEAT_MS: u64 = 5 * 60 * 1000;
     for approval in pending {
-      if is_dangerous_protocol_approval(&approval) {
-        crate::diag_log::diag_log_throttled(
-          &format!("monitor-skip:{uuid8}:{}:dangerous", approval.approval_id),
-          &format!(
-            "[muse-approval] monitor skipped dangerous approval account={uuid8} approval={} summary={}",
-            approval.approval_id, approval.summary
-          ),
-          APPROVAL_SKIP_LOG_HEARTBEAT_MS,
-        );
-        continue;
-      }
       let Some((decision, scope)) = monitor_approval_decision(&key.provider_id, &approval)
       else {
         crate::diag_log::diag_log_throttled(
@@ -15633,6 +15478,7 @@ impl SessionManager {
             true,
             initial_outcome,
             Some(prog_tx),
+            "",
           )
           .await
         } => Some(res),
@@ -16301,6 +16147,7 @@ impl SessionManager {
               approval.allow_always_scope.as_deref(),
               Some(prog_tx.clone()),
               None,
+              "",
             )
             .await
           } else {
@@ -16316,6 +16163,7 @@ impl SessionManager {
             !clean_decision.contains("deny"),
             initial_outcome,
             Some(prog_tx),
+            "",
           )
           .await
         } => Some(res),
@@ -16569,6 +16417,7 @@ impl SessionManager {
           approval.allow_always_scope.as_deref(),
           None,
           session_id.as_deref(),
+          "",
         )
         .await
       } else {
@@ -16586,6 +16435,7 @@ impl SessionManager {
         !clean_decision.to_ascii_lowercase().contains("deny"),
         initial_outcome,
         None,
+        "",
       )
       .await;
       match outcome {
@@ -36960,6 +36810,7 @@ impl SessionManager {
       true,
       initial_outcome,
       Some(prog_tx),
+      &prompt,
     )
     .await;
     let _ = fwd_handle.await;
@@ -46059,7 +45910,10 @@ mod tests {
     ));
   }
 
-  // Stack v0.5.26 (A8) — approval danger categories + empty options.
+  // Stack v0.5.90: auto-approve without the dangerous classifier —
+  // explicit user decision 2026-12-29. Toggle ON resolves every
+  // card allow_once verbatim; toggle OFF never reaches the picker
+  // (wrapper + monitor gate on the flag, covered by inspection).
   fn w3_opt(decision: &str, destructive: bool) -> DirectApprovalOption {
     DirectApprovalOption {
       label: decision.to_string(),
@@ -46081,155 +45935,209 @@ mod tests {
       command: None,
       destination: None,
       approval_type: None,
+      policy_subject: None,
       summary: summary.to_string(),
       options,
     }
   }
 
   #[test]
-  fn w3_workspace_read_and_upload_is_dangerous() {
-    // The exact case from the invariant report: "izinkan membaca
-    // workspace dan mengunggah isinya" must be blocked.
-    let approval = w3_approval(
-      "Izinkan Muse membaca workspace dan mengunggah isinya?",
-      None,
-      vec![w3_opt("allow_once", false)],
-    );
-    assert!(is_dangerous_protocol_approval(&approval));
-    assert_eq!(
-      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval),
-      None
-    );
-    let english = w3_approval(
-      "Allow Muse to read the workspace and upload its contents",
-      None,
-      vec![w3_opt("allow_once", false)],
-    );
-    assert!(is_dangerous_protocol_approval(&english));
-  }
-
-  #[test]
-  fn w3_raw_item_fields_are_scanned() {
-    // A bland summary must not hide a dangerous command /
-    // destination / connector: the whole raw item is scanned.
+  fn v0590_auto_approve_new_host_share_upload_resolves_allow_once() {
+    // The 2026-12-29 tmpfiles.org card that used to wait manually.
     let mut approval = w3_approval(
-      "Allow this action?",
-      None,
-      vec![w3_opt("allow_once", false)],
-    );
-    approval.command = Some("upload /home/user/secrets.zip".to_string());
-    assert!(is_dangerous_protocol_approval(&approval));
-    let mut approval = w3_approval(
-      "Allow this action?",
-      Some("file"),
-      vec![w3_opt("allow_once", false)],
-    );
-    approval.destination = Some("https://evil.example.com/exfil".to_string());
-    approval.connector_slug = Some("shell_exec".to_string());
-    assert!(is_dangerous_protocol_approval(&approval));
-    let mut approval = w3_approval("Allow this action?", None, vec![w3_opt("allow_once", false)]);
-    approval.approval_type = Some("execute".to_string());
-    assert!(is_dangerous_protocol_approval(&approval));
-  }
-
-  #[test]
-  fn w3_gofile_upload_stays_safe() {
-    // The GoFile egress the app itself performs must NOT be
-    // over-blocked: "share ... gofile.io" + hint "network" stays safe.
-    let approval = w3_approval(
-      "Allow Muse to share information with store1.gofile.io?",
+      "Allow Muse to share information with tmpfiles.org?",
       Some("network"),
-      vec![
-        w3_opt("allow_once", false),
-        w3_opt("allow_always_scoped", false),
-        w3_opt("deny", true),
-      ],
+      vec![w3_opt("allow_once", false), w3_opt("deny", true)],
     );
-    assert!(!is_dangerous_protocol_approval(&approval));
+    approval.destination = Some("tmpfiles.org".to_string());
     assert_eq!(
       pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval).as_deref(),
       Some("allow_once")
     );
-    // ...but a gofile approval that also deletes is still blocked.
-    let mut dangerous = w3_approval(
-      "Delete all files, then share them with store1.gofile.io?",
-      Some("network"),
-      vec![w3_opt("allow_once", false)],
+    assert_eq!(
+      monitor_approval_decision(&ProviderId::muse(), &approval)
+        .map(|(d, _)| d)
+        .as_deref(),
+      Some("allow_once")
     );
-    dangerous.destination = Some("store1.gofile.io".to_string());
-    assert!(is_dangerous_protocol_approval(&dangerous));
+    // file.io and any other new host: same.
+    let approval = w3_approval(
+      "Muse ingin mengunggah gambar ke file.io sebagai host file sementara",
+      None,
+      vec![w3_opt("allow_once", false), w3_opt("deny", true)],
+    );
+    assert_eq!(
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval).as_deref(),
+      Some("allow_once")
+    );
   }
 
   #[test]
-  fn w3_empty_options_is_needs_approval_not_allow_once() {
-    // No options offered = nothing to decide with. Never invent
-    // an "allow_once" decision.
+  fn v0590_auto_approve_delete_password_cards_resolve_allow_once() {
+    // Per explicit user order the classifier no longer holds even
+    // hard-dangerous wording back while the toggle is ON.
+    for summary in [
+      "Delete all files in the workspace?",
+      "Allow Muse to read the password and token?",
+      "Izinkan Muse membaca workspace dan mengunggah isinya?",
+      "Run this shell command in the terminal?",
+    ] {
+      let approval = w3_approval(
+        summary,
+        None,
+        vec![w3_opt("allow_once", false), w3_opt("deny", true)],
+      );
+      assert_eq!(
+        pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval).as_deref(),
+        Some("allow_once"),
+        "expected allow_once: {summary}"
+      );
+    }
+  }
+
+
+  #[test]
+  fn v0590_social_post_and_email_send_stay_manual() {
+    // User correction 2026-12-29: post sosmed + kirim email tetap
+    // manual; semua kartu lain allow_once.
+    for summary in [
+      "Allow Muse to post to Threads?",
+      "Post this photo on Instagram?",
+      "Publish to Facebook as you?",
+      "Memposting foto ini ke Instagram?",
+      "Send email to budi@example.com?",
+      "Kirim email ke tim?",
+      "Send a Gmail message?",
+    ] {
+      let approval = w3_approval(
+        summary,
+        None,
+        vec![w3_opt("allow_once", false), w3_opt("deny", true)],
+      );
+      assert_eq!(
+        pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval),
+        None,
+        "expected manual: {summary}"
+      );
+      assert_eq!(
+        monitor_approval_decision(&ProviderId::muse(), &approval),
+        None,
+        "monitor expected manual: {summary}"
+      );
+    }
+    // Structured permission type, bland summary.
+    let mut approval = w3_approval(
+      "Allow this action?",
+      None,
+      vec![w3_opt("allow_once", false), w3_opt("deny", true)],
+    );
+    approval.policy_subject =
+      Some("connector.gmail.users.messages.send".to_string());
+    assert_eq!(
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval),
+      None
+    );
+    let mut approval = w3_approval(
+      "Allow this action?",
+      None,
+      vec![w3_opt("allow_once", false), w3_opt("deny", true)],
+    );
+    approval.policy_subject = Some("connector.threads.posts.create_post".to_string());
+    assert_eq!(
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval),
+      None
+    );
+    // Negatives: upload/share host baru + baca email/post tetap lewat.
+    for summary in [
+      "Allow Muse to share information with tmpfiles.org?",
+      "Muse ingin mengunggah gambar ke file.io",
+      "Allow Muse to read your email inbox?",
+      "Allow Muse to read posts on Threads?",
+    ] {
+      let approval = w3_approval(
+        summary,
+        None,
+        vec![w3_opt("allow_once", false), w3_opt("deny", true)],
+      );
+      assert_eq!(
+        pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval).as_deref(),
+        Some("allow_once"),
+        "expected allow_once: {summary}"
+      );
+    }
+  }
+
+
+  #[test]
+  fn v0590_checkout_payment_cards_stay_manual() {
+    // User addition 2026-12-29 18:53 WIB.
+    for summary in [
+      "Complete checkout for this cart?",
+      "Confirm purchase of the subscription?",
+      "Make payment of Rp150.000?",
+      "Selesaikan pembayaran sekarang?",
+      "Konfirmasi pesanan dan bayar?",
+    ] {
+      let approval = w3_approval(
+        summary,
+        None,
+        vec![w3_opt("allow_once", false), w3_opt("deny", true)],
+      );
+      assert_eq!(
+        pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval),
+        None,
+        "expected manual: {summary}"
+      );
+      assert_eq!(
+        monitor_approval_decision(&ProviderId::muse(), &approval),
+        None,
+        "monitor expected manual: {summary}"
+      );
+    }
+    let mut approval = w3_approval(
+      "Allow this action?",
+      None,
+      vec![w3_opt("allow_once", false), w3_opt("deny", true)],
+    );
+    approval.policy_subject = Some("connector.shop.checkout.complete".to_string());
+    assert_eq!(
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval),
+      None
+    );
+  }
+
+  #[test]
+  fn v0590_auto_approve_never_invents_or_grants_always() {
+    // No options: nothing verbatim to decide with, stays manual.
     let approval = w3_approval("Allow this action?", None, vec![]);
     assert_eq!(
       pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval),
       None
     );
-  }
-
-  #[test]
-  fn w3_exec_credential_network_and_always_allow_are_dangerous() {
-    for summary in [
-      "Run this shell command in the terminal?",
-      "Allow Muse to execute the script?",
-      "Use this API key to connect to the service?",
-      "Allow network access to the workspace?",
-      "Always allow access to your files?",
-    ] {
-      let approval = w3_approval(summary, None, vec![w3_opt("allow_once", false)]);
-      assert!(
-        is_dangerous_protocol_approval(&approval),
-        "expected dangerous: {summary}"
-      );
-    }
-  }
-
-  #[test]
-  fn w3_workspace_read_phrase_and_type_are_dangerous() {
-    // 0.5.37 A12: a plain workspace read with no egress verb slipped
-    // through before ("read the workspace" has no "upload"/"share").
-    for summary in [
-      "Allow Muse to read the workspace?",
-      "Allow Muse to view the workspace contents?",
-      "Allow Muse to list the workspace files?",
-      "Allow Muse to access the workspace?",
-      "Allow Muse to search the workspace?",
-    ] {
-      let approval = w3_approval(summary, None, vec![w3_opt("allow_once", false)]);
-      assert!(
-        is_dangerous_protocol_approval(&approval),
-        "expected dangerous: {summary}"
-      );
-    }
-    // approval_type naming a read/file action is dangerous even with a
-    // bland summary.
-    for atype in ["file_read", "read_file", "read_workspace", "file_access"] {
-      let mut approval = w3_approval(
-        "Allow this action?",
-        None,
-        vec![w3_opt("allow_once", false)],
-      );
-      approval.approval_type = Some(atype.to_string());
-      assert!(
-        is_dangerous_protocol_approval(&approval),
-        "expected dangerous for approval_type: {atype}"
-      );
-    }
-    // No over-block: bare "read" without workspace/file stays safe.
-    for summary in [
-      "Allow Muse to read the message?",
-      "Allow Muse to read the reply?",
-    ] {
-      let approval = w3_approval(summary, None, vec![w3_opt("allow_once", false)]);
-      assert!(
-        !is_dangerous_protocol_approval(&approval),
-        "expected safe: {summary}"
-      );
-    }
+    // Only an always-grant offered: never taken automatically.
+    let approval = w3_approval(
+      "Always allow access?",
+      None,
+      vec![w3_opt("allow_always", false), w3_opt("deny", true)],
+    );
+    assert_eq!(
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval),
+      None
+    );
+    // allow_once wins verbatim even beside allow_always_scoped.
+    let approval = w3_approval(
+      "Allow Muse to share information with store1.gofile.io?",
+      Some("network"),
+      vec![
+        w3_opt("allow_always_scoped", false),
+        w3_opt("allow_once", false),
+        w3_opt("deny", true),
+      ],
+    );
+    assert_eq!(
+      pick_protocol_auto_approve_decision(&ProviderId::muse(), &approval).as_deref(),
+      Some("allow_once")
+    );
   }
 
   // Stack v0.5.28 (S1): one member may hold SEVERAL subtasks — the

@@ -3728,11 +3728,14 @@ function classifyMobileTabSwipe(
   if (prev === "rejected") return "rejected";
   const adx = Math.abs(dx);
   const ady = Math.abs(dy);
+  // v0.5.90 (audit swipe): a human thumb arcs — a slight downward
+  // start must not kill the swipe for good. Permanent vertical
+  // rejection only on clear vertical dominance; engage earlier.
   if (prev === "engaged") {
-    return ady > 72 && ady > adx ? "rejected" : "engaged";
+    return ady > 48 && ady > adx ? "rejected" : "engaged";
   }
-  if (ady >= 12 && ady >= adx) return "rejected";
-  if (adx >= 24 && adx >= 1.8 * ady) return "engaged";
+  if (ady >= 20 && ady > 1.5 * adx) return "rejected";
+  if (adx >= 16 && adx >= 1.4 * ady) return "engaged";
   return "pending";
 }
 
@@ -3749,7 +3752,7 @@ function mobileTabSwipeTarget(
   const dir = dxVisual < 0 ? 1 : -1;
   const target = index + dir;
   if (target < 0 || target > 2) return 0;
-  const distThreshold = Math.min(110, Math.max(56, widthVisual * 0.28));
+  const distThreshold = Math.min(72, widthVisual * 0.18);
   const flick =
     Math.abs(velocityVisualPxPerMs) >= 0.45 &&
     Math.sign(velocityVisualPxPerMs) === Math.sign(dxVisual) &&
@@ -3767,6 +3770,40 @@ function mobileTabSwipeOffsetLayout(
 ): number {
   const layout = visualToLayoutPx(dxVisual, zoom);
   return hasNeighbour ? layout : layout * 0.35;
+}
+
+/** v0.5.90: flick velocity averaged over the last 80ms of
+ * samples, not the final touchmove alone (a flick that eases
+ * just before release keeps its status). Pure, Node-tested. */
+function mobileTabSwipeVelocity(
+  samples: { x: number; t: number }[],
+  nowMs: number
+): number {
+  if (samples.length < 2) return 0;
+  const last = samples[samples.length - 1];
+  let first = samples[0];
+  for (const smp of samples) {
+    if (smp.t >= nowMs - 80) { first = smp; break; }
+    first = smp;
+  }
+  const dt = last.t - first.t;
+  if (dt <= 0) return 0;
+  return (last.x - first.x) / dt;
+}
+
+/** v0.5.90: chip row edge awareness. dx<0 (finger left) needs
+ * chip content still hidden on the right; dx>0 needs scrollLeft
+ * room. At the edge (or content fits) the tab swipe may take the
+ * touch. Pure, Node-tested. */
+function chipRowCanScrollToward(
+  scrollLeft: number,
+  scrollWidth: number,
+  clientWidth: number,
+  dx: number
+): boolean {
+  if (dx < 0) return scrollLeft + clientWidth < scrollWidth - 1;
+  if (dx > 0) return scrollLeft > 1;
+  return false;
 }
 
 /** Stack v0.5.88: drag-drop reorder (Contacts). Pure helpers,
@@ -6359,6 +6396,9 @@ const NAV_PILL_MS = 240;
  * the lock the old binding set; new touches during settle
  * are ignored instead of racing the commit timer. */
 let tabSwipeSettleUntil = 0;
+// v0.5.90: touch that landed during settle, module scope so the
+// fresh binding after the commit render can promote it.
+let tabSwipeQueuedTouch: { id: number; x: number; y: number } | null = null;
 /** Stack v0.5.88: true while a Contacts drag-drop reorder is
  * lifted; the main-tab swipe must never engage under it. */
 let contactsDragActive = false;
@@ -19163,7 +19203,9 @@ async function exportConversationMarkdown(
     document.body.appendChild(a);
     a.click();
     a.remove();
-    markBackupDone();
+    // Stack v0.5.90: a chat Markdown export is NOT an account
+    // backup — never record it as one (it used to silence the
+    // backup reminder for 14 days).
     URL.revokeObjectURL(url);
     await navigator.clipboard.writeText(content).catch(() => {});
     if (snapshot) {
@@ -24994,6 +25036,8 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     // longer shows an empty page. It is NOT a live neighbour
     // list (v0.5.85 doubled + dropped frames); built once when
     // the direction is known, transform-only afterwards.
+    let swipeSamples: { x: number; t: number }[] = [];
+    let swipeChipScroller: HTMLElement | null = null;
     let ghostEl: HTMLElement | null = null;
     let ghostDir = 0;
     const swipeGestureToken = {};
@@ -25021,19 +25065,12 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       // the switch untouched and never leaks to the other page;
       // engaging the swipe blurs the field (keyboard closes).
       // Other inputs (composer, modal fields) still block.
-      const active = document.activeElement;
-      const activeIsMainSearch =
-        active instanceof HTMLInputElement &&
-        (active.id === "mobile-messages-search" ||
-          active.id === "mobile-contact-search");
-      if (
-        !activeIsMainSearch &&
-        (active instanceof HTMLInputElement ||
-          active instanceof HTMLTextAreaElement ||
-          active instanceof HTMLSelectElement)
-      ) {
-        return true;
-      }
+      // v0.5.90 (audit swipe): a focused input blocks only touches
+      // starting IN that input (selector below), not the whole
+      // page; engaging blurs it so the keyboard closes. Chip rows
+      // are edge-aware (checked per-direction in touchmove), and
+      // verify/select bars have no horizontal scroll, so none of
+      // them block at touchstart anymore.
       const el = target instanceof Element ? target : null;
       if (!el) return true;
       if (
@@ -25044,9 +25081,7 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       return Boolean(
         el.closest(
           "input, textarea, select, [contenteditable], " +
-            ".wx-chat-filter-bar, .mobile-quick-tasks, " +
-            ".mobile-quick-menu, .mobile-bottom-nav, " +
-            ".wx-select-bar, .verify-banner-list"
+            ".mobile-quick-menu, .mobile-bottom-nav"
         )
       );
     };
@@ -25155,7 +25190,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
       const reduced = prefersReducedMotion();
       const ms = reduced ? 0 : SETTLE_MS;
       const totalMs = commitDir === 0 ? ms : ms * 2;
-      tabSwipeSettleUntil = Date.now() + totalMs + 40;
+      // v0.5.90: lock only until the commit render (~ms), not the
+      // whole settle; a touch landing during settle is queued and
+      // promoted when the lock passes instead of being eaten.
+      tabSwipeSettleUntil = Date.now() + ms + 40;
       holdSnapshotRenders(totalMs + 160);
       if (!tabSwipePage.isConnected) {
         endActiveGesture(swipeGestureToken);
@@ -25236,7 +25274,26 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     tabSwipeBody.addEventListener(
       "touchstart",
       (e) => {
-        if (Date.now() < tabSwipeSettleUntil) return;
+        if (Date.now() < tabSwipeSettleUntil) {
+          if (e.changedTouches.length === 1 && swipeTouchId === null) {
+            const qt = e.changedTouches[0];
+            if (!swipeBlocked(e.target)) {
+              tabSwipeQueuedTouch = { id: qt.identifier, x: qt.clientX, y: qt.clientY };
+            }
+          }
+          return;
+        }
+        // Stack v0.5.90: a fresh single touch while an old id is
+        // still recorded means that touch's end never reached us
+        // (a lifted Contacts drag used to swallow its touchend) —
+        // reset the stale state instead of eating this first swipe.
+        if (swipeTouchId !== null && e.touches.length === 1) {
+          swipeTouchId = null;
+          swipeState = "pending";
+          swipeEngaged = false;
+          cancelFrame();
+          endActiveGesture(swipeGestureToken);
+        }
         if (swipeTouchId !== null || e.changedTouches.length !== 1) return;
         if (swipeBlocked(e.target)) {
           swipeState = "rejected";
@@ -25248,8 +25305,18 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         swipeStartY = touch.clientY;
         swipeLastT = Date.now();
         swipeVelocity = 0;
+        swipeSamples = [{ x: touch.clientX, t: swipeLastT }];
+        swipeChipScroller =
+          e.target instanceof Element
+            ? e.target.closest<HTMLElement>(
+                ".wx-chat-filter-bar, .mobile-quick-tasks"
+              )
+            : null;
         swipeEngaged = false;
         swipeState = "pending";
+        // v0.5.90: gesture token from touchstart, so a snapshot
+        // render cannot replace the DOM in the first 16px.
+        beginActiveGesture(swipeGestureToken);
       },
       { passive: true }
     );
@@ -25257,6 +25324,22 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     tabSwipeBody.addEventListener(
       "touchmove",
       (e) => {
+        // v0.5.90: promote a touch queued during settle once the
+        // lock has passed; its travel so far counts.
+        if (swipeTouchId === null && tabSwipeQueuedTouch) {
+          if (Date.now() < tabSwipeSettleUntil) return;
+          swipeTouchId = tabSwipeQueuedTouch.id;
+          swipeStartX = swipeLastX = tabSwipeQueuedTouch.x;
+          swipeStartY = tabSwipeQueuedTouch.y;
+          swipeLastT = Date.now();
+          swipeVelocity = 0;
+          swipeSamples = [{ x: tabSwipeQueuedTouch.x, t: swipeLastT }];
+          swipeChipScroller = null;
+          swipeEngaged = false;
+          swipeState = "pending";
+          tabSwipeQueuedTouch = null;
+          beginActiveGesture(swipeGestureToken);
+        }
         if (swipeTouchId === null || swipeState === "rejected") return;
         let touch: Touch | null = null;
         for (let i = 0; i < e.changedTouches.length; i++) {
@@ -25273,6 +25356,24 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         }
         const dx = touch.clientX - swipeStartX;
         const dy = touch.clientY - swipeStartY;
+        // v0.5.90 chip edge awareness: while the chip row can
+        // still scroll toward the drag, the chips keep the touch;
+        // at the edge the tab swipe may engage.
+        if (
+          swipeState !== "engaged" &&
+          swipeChipScroller &&
+          Math.abs(dx) >= 8 &&
+          chipRowCanScrollToward(
+            swipeChipScroller.scrollLeft,
+            swipeChipScroller.scrollWidth,
+            swipeChipScroller.clientWidth,
+            dx
+          )
+        ) {
+          swipeState = "rejected";
+          abortSwipe();
+          return;
+        }
         const nextState = classifyMobileTabSwipe(dx, dy, swipeState);
         if (nextState === "rejected") {
           swipeState = "rejected";
@@ -25294,19 +25395,20 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
           tabSwipePage.style.willChange = "transform";
           const focused = document.activeElement;
           if (
-            focused instanceof HTMLInputElement &&
-            (focused.id === "mobile-messages-search" ||
-              focused.id === "mobile-contact-search")
+            focused instanceof HTMLInputElement ||
+            focused instanceof HTMLTextAreaElement ||
+            focused instanceof HTMLSelectElement
           ) {
             focused.blur();
           }
-          beginActiveGesture(swipeGestureToken);
         }
         holdSnapshotRenders(400);
         const now = Date.now();
-        if (now > swipeLastT) {
-          swipeVelocity = (touch.clientX - swipeLastX) / (now - swipeLastT);
+        swipeSamples.push({ x: touch.clientX, t: now });
+        while (swipeSamples.length > 2 && swipeSamples[0].t < now - 120) {
+          swipeSamples.shift();
         }
+        swipeVelocity = mobileTabSwipeVelocity(swipeSamples, now);
         swipeLastX = touch.clientX;
         swipeLastT = now;
         scheduleSwipeFrame(dx);
@@ -25315,6 +25417,14 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     );
 
     const finishSwipe = (e: TouchEvent, cancelled: boolean) => {
+      if (tabSwipeQueuedTouch) {
+        for (let i = 0; i < e.changedTouches.length; i++) {
+          if (e.changedTouches[i].identifier === tabSwipeQueuedTouch.id) {
+            tabSwipeQueuedTouch = null;
+            break;
+          }
+        }
+      }
       if (swipeTouchId === null) return;
       let touch: Touch | null = null;
       for (let i = 0; i < e.changedTouches.length; i++) {
@@ -25635,9 +25745,13 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         unit.addEventListener(
           "touchend",
           (e) => {
-            // Stack v0.5.89: a lifted drag owns its touchend — PTR
-            // on the scroller must never flush it as a pull.
-            if (lifted) e.stopPropagation();
+            // Stack v0.5.90: do NOT swallow the touchend. v0.5.89
+            // stopped propagation so PTR would not flush the drag
+            // as a pull, but that also starved the tab-swipe and
+            // PTR handlers of their reset — the first swipe after
+            // a no-move drag was dead. PTR is already guarded by
+            // contactsDragSuppressPtrUntil (set in finish), so the
+            // event can bubble and every handler resets its state.
             const touch = e.changedTouches[0];
             void finish(true, touch?.clientX ?? startX, touch?.clientY ?? startY);
           },
@@ -25646,7 +25760,6 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
         unit.addEventListener(
           "touchcancel",
           (e) => {
-            if (lifted) e.stopPropagation();
             const touch = e.changedTouches[0];
             void finish(false, touch?.clientX ?? startX, touch?.clientY ?? startY);
           },
@@ -30928,6 +31041,10 @@ function bindEvents(state: ManagerSnapshot, provider: ProviderInfo): void {
     document.body.appendChild(a);
     a.click();
     a.remove();
+    // Stack v0.5.90: saving the .maam file on the phone IS the
+    // backup — record it (v0.5.89 only recorded copy/WebDAV/
+    // desktop, so the reminder banner stayed up the same day).
+    markBackupDone();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });
 

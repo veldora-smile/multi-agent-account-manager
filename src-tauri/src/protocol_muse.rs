@@ -2239,6 +2239,17 @@ fn build_muse_approval_request(item: &Value, approval_id: String) -> DirectAppro
     command: raw_str_field("command"),
     destination: raw_str_field("destination"),
     approval_type: raw_str_field("approval_type"),
+    policy_subject: raw_str_field("policySubject")
+      .or_else(|| raw_str_field("policy_subject"))
+      .or_else(|| {
+        item
+          .get("server_presentation")
+          .and_then(|sp| sp.get("policySubject").or_else(|| sp.get("policy_subject")))
+          .and_then(|v| v.as_str())
+          .map(str::trim)
+          .filter(|s| !s.is_empty())
+          .map(ToString::to_string)
+      }),
     summary,
     options,
   }
@@ -5343,6 +5354,95 @@ impl MuseHistoryBaseline {
   }
 }
 
+/// Stack v0.5.90: index of the turn's prompt anchor in history — the
+/// origin prompt when it can be located, else the newest user
+/// message. None when neither exists (no safe anchor).
+fn muse_prompt_anchor_idx(
+  msgs: &[MuseHistoryMessage],
+  prompt_text: &str,
+  allow_substring: bool,
+) -> Option<usize> {
+  if !prompt_text.trim().is_empty() {
+    if let (Some(idx), _) = muse_find_prompt_idx(msgs, prompt_text, allow_substring) {
+      return Some(idx);
+    }
+    return None;
+  }
+  let mut chrono: Vec<usize> = (0..msgs.len()).collect();
+  if msgs.iter().filter(|m| m.seq_real).count() >= 2 {
+    chrono.sort_by_key(|&i| (msgs[i].seq, i as i64));
+  }
+  chrono.iter().rev().copied().find(|&i| msgs[i].is_user)
+}
+
+/// Stack v0.5.90: a done assistant reply that ALREADY sits after the
+/// prompt anchor in a history snapshot (the 2026-12-29 Blocked case:
+/// the approval monitor decided first, the agent finished, and the
+/// resume baseline swallowed seq 3081-3083). Chronological scan,
+/// stops at the next user message. Pure, fixture-tested.
+fn muse_existing_done_reply_idx(
+  msgs: &[MuseHistoryMessage],
+  prompt_text: &str,
+  allow_substring: bool,
+) -> Option<usize> {
+  let anchor = muse_prompt_anchor_idx(msgs, prompt_text, allow_substring)?;
+  let mut chrono: Vec<usize> = (0..msgs.len()).collect();
+  if msgs.iter().filter(|m| m.seq_real).count() >= 2 {
+    chrono.sort_by_key(|&i| (msgs[i].seq, i as i64));
+  }
+  let anchor_pos = chrono.iter().position(|&i| i == anchor)?;
+  for &i in &chrono[anchor_pos + 1..] {
+    let m = &msgs[i];
+    if m.is_user {
+      break;
+    }
+    if muse_is_assistant_role(&m.role)
+      && m.done
+      && (!m.text.trim().is_empty() || !m.parts.is_empty())
+      && !muse_is_self_referential_echo(m)
+    {
+      return Some(i);
+    }
+  }
+  None
+}
+
+/// Stack v0.5.90: the resume baseline snapshot. Normally the full
+/// pre-decide history. When the approval was ALREADY decided
+/// elsewhere (monitor) before this resume started, the final reply
+/// may already be inside that snapshot — truncate the baseline at
+/// the prompt anchor so the poller fetches/detects everything after
+/// the prompt instead of waiting forever past the reply. Pure.
+fn muse_resume_baseline_msgs(
+  msgs: &[MuseHistoryMessage],
+  prompt_text: &str,
+  already_decided: bool,
+) -> Vec<MuseHistoryMessage> {
+  if !already_decided {
+    return msgs.to_vec();
+  }
+  let Some(anchor) = muse_prompt_anchor_idx(msgs, prompt_text, true) else {
+    return msgs.to_vec();
+  };
+  let anchor_seq = msgs[anchor].seq;
+  if msgs[anchor].seq_real {
+    return msgs
+      .iter()
+      .filter(|m| !m.seq_real || m.seq <= anchor_seq)
+      .cloned()
+      .collect();
+  }
+  // No real seqs: keep everything up to and including the anchor in
+  // array order (newest-first histories put the anchor near the
+  // front; the id/text exclusion in the poller covers the rest).
+  let newest_first = anchor <= 1 && msgs.len() > 2;
+  if newest_first {
+    msgs[anchor..].to_vec()
+  } else {
+    msgs[..=anchor].to_vec()
+  }
+}
+
 /// Stack v0.5.12 (P0-1): collapse all whitespace runs (the prompt is a
 /// long multi-section text; the history may store it with different
 /// line breaks) so matching is insensitive to wrapping.
@@ -7647,6 +7747,28 @@ pub async fn fetch_muse_side_chat_reply_once(
     }
   };
   let (prompt_idx, arm) = muse_find_prompt_idx(&msgs, user_question, true);
+  // Stack v0.5.90: Sync must not stay blind to a reply that already
+  // exists after the prompt but sits at/below the stored baseline
+  // (the approval-resume baseline used to swallow the final reply,
+  // and the stored seq then hid it from every later Sync). When the
+  // strict detect finds nothing, retry once with the baseline
+  // truncated at the prompt anchor.
+  let mut effective_baseline;
+  let baseline = match muse_detect_reply(&msgs, baseline, user_question, true, sent_id) {
+    Some(_) => baseline,
+    None
+      if muse_existing_done_reply_idx(&msgs, user_question, true).is_some()
+        && prompt_idx.is_some() =>
+    {
+      let anchor_seq = msgs[prompt_idx.unwrap()].seq;
+      crate::diag_log::diag_log(&format!(
+        "[muse-sidechat] sync guard: done reply already after prompt, baseline truncated to prompt seq={anchor_seq}"
+      ));
+      effective_baseline = MuseHistoryBaseline::from_max_seq(anchor_seq);
+      &effective_baseline
+    }
+    None => baseline,
+  };
   let Some(idx) = muse_detect_reply(&msgs, baseline, user_question, true, sent_id) else {
     // Stack v0.5.13 (P0-7): an empty history is a different failure from
     // a history that has the prompt but no reply — say which one it is.
@@ -10528,6 +10650,10 @@ pub async fn resolve_approval_and_resume(
   // The resumed reply is collected by history polling, not the live
   // stream (side-chat replies never arrive as live events).
   session_id: Option<&str>,
+  // Stack v0.5.90: the origin turn's prompt, threaded so the resume
+  // poller anchors on it instead of an empty prompt. Empty when the
+  // caller does not know it (manual approval resolve).
+  origin_prompt: &str,
 ) -> ProtocolOutcome<ProtocolReply> {
   if cookie_header.trim().is_empty() {
     return ProtocolOutcome::NeedsAuth("Missing Muse login cookies".to_string());
@@ -10565,66 +10691,43 @@ pub async fn resolve_approval_and_resume(
   }
   conn.await_subscribe_ack(Duration::from_secs(2)).await;
 
-  if let Err(e) = submit_muse_approval_decision(
-    &mut conn,
-    clean_aid,
-    decision,
-    expected_message_revision,
-    allow_always_scope,
-  )
-  .await
-  {
-    return match e {
-      MuseApprovalDecideError::AuthExpired => {
-        ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Muse login expired"))
-      }
-      MuseApprovalDecideError::Failed(msg) => ProtocolOutcome::FallbackWebView(msg),
-    };
-  }
-
-  let mut ignored_ids = HashSet::new();
-  ignored_ids.insert(clean_aid.to_string());
-  // Stack v0.5.11 (item 1): a side-chat approval resumes into the side
-  // chat — collect the resumed reply by polling history. The baseline is
-  // taken after the decide call (the resumed message appears after it);
-  // if the baseline cannot be read, fall back to the live stream.
-  if let Some(sid) = session_id.map(str::trim).filter(|s| !s.is_empty()) {
-    let started_at = tokio::time::Instant::now();
-    // Stack v0.5.14 (P0-5/P1-6): the approval-resume path has no stream
-    // POST of its own, so the poller gets stream_sid 0 (no stream
-    // drain) and a sid-only log context.
+  // Stack v0.5.90 (Blocked 2026-12-29): the side-chat baseline is
+  // taken BEFORE the decide call. It used to be taken after, and
+  // when the approval monitor decided first the agent finished the
+  // final reply before the snapshot — the baseline swallowed it
+  // (seq 3081-3083) and 98 polls past it found nothing. Also check
+  // whether the approval is still pending: if the monitor already
+  // decided it, do not decide again, and truncate the baseline at
+  // the prompt anchor so an already-finished reply is detected.
+  let sid_opt = session_id.map(str::trim).filter(|s| !s.is_empty());
+  let mut resume_baseline: Option<MuseHistoryBaseline> = None;
+  let mut already_decided = false;
+  if let Some(sid) = sid_opt {
     let log_ctx = MusePollLogCtx::sid_only(sid);
-    // Stack v0.5.13 (P0-5): same 429 retry as the send baseline — a
-    // rate limit must not silently drop the resumed reply to the live
-    // stream (main chat).
     match fetch_muse_baseline_with_retry(&mut conn, sid, &log_ctx).await {
       Ok(msgs) => {
-        let baseline = MuseHistoryBaseline::from_messages(&msgs);
-        // Stack v0.5.12 (P0-1): no prompt text is threaded here (the
-        // approval-resume path has none) — the poller falls back to the
-        // newest assistant message not in the baseline.
-        // Stack v0.5.24 (F7): this path also carries no attachment
-        // info, so it keeps the 240 s deadline (see the re-poll
-        // note above); only the fresh send path gets 600 s.
-        return poll_muse_side_chat_reply(
-          &mut conn,
-          &client,
-          cookie_header,
-          proxy_url,
-          sid,
-          &baseline,
-          "",
-          None,
-          &progress_tx,
-          started_at + Duration::from_secs(muse_poll_deadline_secs(false)),
-          0,
-          log_ctx,
-        )
-        .await;
+        already_decided = match conn.fetch_approvals_value().await {
+          Ok(val) => !muse_all_pending_approvals(&val, &HashSet::new())
+            .iter()
+            .any(|a| a.approval_id == clean_aid),
+          // Cannot tell: assume still pending (old behaviour).
+          Err(_) => false,
+        };
+        let baseline_msgs =
+          muse_resume_baseline_msgs(&msgs, origin_prompt, already_decided);
+        resume_baseline = Some(MuseHistoryBaseline::from_messages(&baseline_msgs));
+        crate::diag_log::diag_log(&format!(
+          "[muse-sidechat] approval-resume baseline before decide sid={} baseline_max_seq={} already_decided={}",
+          log_ctx.sid8,
+          resume_baseline.as_ref().map(|b| b.max_seq).unwrap_or(0),
+          already_decided
+        ));
       }
       Err(e) => {
         // Stack v0.5.20 (A4): same abort as the send baseline — the
         // resumed reply must not land in the main-chat live stream.
+        // The approval is still pending (decide not sent yet), so
+        // the user can retry the card.
         crate::diag_log::diag_log(&format!(
           "[muse-sidechat] approval-resume baseline fetch failed, aborting turn (no live-stream fallback): {e}"
         ));
@@ -10633,6 +10736,53 @@ pub async fn resolve_approval_and_resume(
         ));
       }
     }
+  }
+
+  if !already_decided {
+    if let Err(e) = submit_muse_approval_decision(
+      &mut conn,
+      clean_aid,
+      decision,
+      expected_message_revision,
+      allow_always_scope,
+    )
+    .await
+    {
+      return match e {
+        MuseApprovalDecideError::AuthExpired => {
+          ProtocolOutcome::NeedsAuth(crate::ui_strings::tr("Muse login expired"))
+        }
+        MuseApprovalDecideError::Failed(msg) => ProtocolOutcome::FallbackWebView(msg),
+      };
+    }
+  }
+
+  let mut ignored_ids = HashSet::new();
+  ignored_ids.insert(clean_aid.to_string());
+  // Stack v0.5.11 (item 1): a side-chat approval resumes into the side
+  // chat — collect the resumed reply by polling history from the
+  // pre-decide baseline above.
+  if let (Some(sid), Some(baseline)) = (sid_opt, resume_baseline.as_ref()) {
+    let started_at = tokio::time::Instant::now();
+    let log_ctx = MusePollLogCtx::sid_only(sid);
+    // Stack v0.5.24 (F7): this path carries no attachment info, so
+    // it keeps the 240 s deadline; only the fresh send path gets
+    // 600 s.
+    return poll_muse_side_chat_reply(
+      &mut conn,
+      &client,
+      cookie_header,
+      proxy_url,
+      sid,
+      baseline,
+      origin_prompt,
+      None,
+      &progress_tx,
+      started_at + Duration::from_secs(muse_poll_deadline_secs(false)),
+      0,
+      log_ctx,
+    )
+    .await;
   }
   stream_muse_reply(
     &mut conn,
@@ -10751,6 +10901,66 @@ mod tests {
     let baseline = MuseHistoryBaseline::from_messages(&base);
     let msgs = muse_parse_history(&val).0;
     muse_detect_reply(&msgs, &baseline, prompt, false, sent_id).map(|i| msgs[i].text.clone())
+  }
+
+
+  // Stack v0.5.90: fixture of the 2026-12-29 Blocked log. History
+  // 3075-3083, prompt "mana" seq 3080, final reply seq 3081 done.
+  fn v0590_blocked_history() -> Vec<MuseHistoryMessage> {
+    let val = serde_json::json!({"messages": [
+      {"role": "user", "text": "tolong buatin gambar upload ke gofile", "seq": 3075},
+      {"role": "assistant", "text": "Siap, kubaca konteks grupnya dulu", "seq": 3076, "status": "completed"},
+      {"role": "user", "text": "mana", "seq": 3080},
+      {"role": "assistant", "text": "Ini King, sudah kuupload ke Gofile:", "seq": 3081, "status": "completed"},
+    ]});
+    muse_parse_history(&val).0
+  }
+
+  #[test]
+  fn v0590_resume_baseline_before_decide_keeps_reply_detectable() {
+    // Baseline snapshot taken before decide (history up to the
+    // prompt, seq 3080): the final reply 3081 is outside it.
+    let msgs = v0590_blocked_history();
+    let pre: Vec<MuseHistoryMessage> =
+      msgs.iter().filter(|m| m.seq <= 3080).cloned().collect();
+    let baseline = MuseHistoryBaseline::from_messages(&pre);
+    assert_eq!(baseline.max_seq, 3080);
+    let idx = muse_detect_reply(&msgs, &baseline, "mana", true, None)
+      .expect("final reply must be detected");
+    assert_eq!(msgs[idx].seq, 3081);
+  }
+
+  #[test]
+  fn v0590_resume_already_decided_truncates_baseline_at_prompt() {
+    // Monitor decided first: snapshot already contains 3081. The
+    // truncated baseline stops at the prompt so the poller sees it.
+    let msgs = v0590_blocked_history();
+    let truncated = muse_resume_baseline_msgs(&msgs, "mana", true);
+    let baseline = MuseHistoryBaseline::from_messages(&truncated);
+    assert_eq!(baseline.max_seq, 3080);
+    let idx = muse_detect_reply(&msgs, &baseline, "mana", true, None)
+      .expect("already-finished reply must be detected");
+    assert_eq!(msgs[idx].seq, 3081);
+    // Still pending: full snapshot, nothing truncated.
+    let full = muse_resume_baseline_msgs(&msgs, "mana", false);
+    assert_eq!(MuseHistoryBaseline::from_messages(&full).max_seq, 3081);
+  }
+
+  #[test]
+  fn v0590_existing_done_reply_guard_for_sync() {
+    let msgs = v0590_blocked_history();
+    let idx = muse_existing_done_reply_idx(&msgs, "mana", true)
+      .expect("done reply after prompt");
+    assert_eq!(msgs[idx].seq, 3081);
+    // No reply after the newest prompt yet: guard stays quiet, and
+    // the previous turn's ack is never taken for the new prompt.
+    let pending = serde_json::json!({"messages": [
+      {"role": "user", "text": "tolong buatin gambar", "seq": 3075},
+      {"role": "assistant", "text": "Siap", "seq": 3076, "status": "completed"},
+      {"role": "user", "text": "mana", "seq": 3080},
+    ]});
+    let pending = muse_parse_history(&pending).0;
+    assert_eq!(muse_existing_done_reply_idx(&pending, "mana", true), None);
   }
 
   #[test]
